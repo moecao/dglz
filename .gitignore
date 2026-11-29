@@ -1,0 +1,9 @@
+target/
+node_modules/
+dist/
+*.exe
+*.log
+.DS_Store
+Thumbs.db
+.git_bak_hktv/
+.alma-snapshots/

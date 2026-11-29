@@ -1,0 +1,8 @@
+HOME {"cards":162,"imgs":163,"loaded":19,"broken":0,"title":"四叶草TV"}
+SEARCH {"cards":2,"progress":"共 2 部结果","empty":false,"firstImg":""}
+DETAIL {"open":true,"title":"庆余年 第二季","lines":2,"eps":36,"lineStatus":"2 条线路","epStatus":"36 集 · ukm3u8","pic":0,"picSrc":"http://tauri.localhost/","picDone":true}
+PLAY {"ttff_ms":null,"t":0,"rs":0,"paused":true,"w":0,"h":0,"err":null}
+ADVANCING {"before":0,"after":0,"paused":true}
+EP_SWITCH {"from":0,"to":1,"ttff_ms":null,"t":0,"w":0,"err":null,"active":1}
+LINE_SWITCH {"lines":2,"ttff_ms":null,"t":0,"w":0,"err":null,"line":"ukyun"}
+JS_ERRORS []

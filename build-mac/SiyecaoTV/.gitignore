@@ -1,0 +1,9 @@
+# macOS
+.DS_Store
+
+# 构建中间产物（安装包单独放在 dist/）
+build/
+dmg-stage/
+*.swiftmodule
+*.o
+*.dSYM/

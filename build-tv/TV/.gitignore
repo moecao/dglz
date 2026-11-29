@@ -1,0 +1,14 @@
+# 构建产物
+build/
+*/build/
+.gradle/
+captures/
+.trae/
+
+# 本机配置（含签名口令，切勿提交）
+local.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store

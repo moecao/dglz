@@ -1,0 +1,11 @@
+{
+  "name": "siyecao-tv-win",
+  "version": "6.1.4",
+  "description": "四叶草TV Windows 客户端",
+  "main": "main.js",
+  "author": "SiyecaoTV",
+  "license": "MIT",
+  "dependencies": {
+    "hls.js": "^1.7.4"
+  }
+}

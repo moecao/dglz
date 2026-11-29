@@ -1,0 +1,79 @@
+{
+  "exe": "D:\\siyecao-bench-target\\release\\siyecao-tv.exe",
+  "home": {
+    "cards": 22,
+    "loaded": 16
+  },
+  "switchPage": {
+    "sync": {
+      "median": 2,
+      "max": 51.3
+    },
+    "toFrame": {
+      "median": 22.9,
+      "max": 54.3
+    },
+    "scrollBefore": 700,
+    "scrollAfterRoundTrip": 700
+  },
+  "nav": {
+    "hiddenAfterScrollDown": true,
+    "revealedImmediately": true,
+    "revealMs": 0.2,
+    "stillVisibleAt300ms": true,
+    "hiddenAfter750ms": true,
+    "pinned": true,
+    "visibleWhilePinned": true,
+    "pinPersisted": null
+  },
+  "scrollFps": {
+    "fps": 56.6,
+    "framesOver33ms": 1,
+    "frames": 170
+  },
+  "tv": {
+    "topChips": [
+      "电影",
+      "电视剧",
+      "综艺",
+      "动漫",
+      "纪录片",
+      "动作片",
+      "喜剧片",
+      "爱情片",
+      "科幻片",
+      "恐怖片",
+      "剧情片",
+      "战争片",
+      "港澳剧",
+      "动漫电影",
+      "伦理片",
+      "资讯",
+      "新闻资讯",
+      "预告资讯",
+      "影视资讯",
+      "明星资讯",
+      "短剧",
+      "奇幻片",
+      "犯罪片"
+    ],
+    "subChips": [
+      "国产剧",
+      "韩剧",
+      "日剧",
+      "欧美剧",
+      "台剧",
+      "泰剧"
+    ],
+    "hkFirst": false,
+    "cardsAfterTv": 155,
+    "firstSubCards": 20,
+    "firstSubActive": "国产剧"
+  },
+  "cover": {
+    "coverHost": 15,
+    "loaded": 16
+  },
+  "cspProblems": [],
+  "consoleProblems": []
+}

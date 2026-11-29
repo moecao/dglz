@@ -1,0 +1,4 @@
+hd.lz-cdn18.com dns_ms=0 send_ms=1961
+hd.lz-cdn18.com dns_ms=0 send_ms=836
+hd.lz-cdn18.com dns_ms=0 send_ms=226
+hd.lz-cdn18.com dns_ms=0 send_ms=2057

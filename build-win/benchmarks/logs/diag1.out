@@ -1,0 +1,10 @@
+IPC_KEYS {"keys":["app","core","dpi","event","image","menu","mocks","path","tray","webview","webviewWindow","window"],"hasApi":"object","apiKeys":["getState","setState","loadConfig","configMirrors","pickConfigFile","listSites","home","list","aggregateHome","aggregateQuickHome","aggregateList","doubanHome","doubanList","doubanResolve","searchAll","searchCancel","aggregate","resolveParse","loadLive","fetchDanmaku","proxyBase","openExternal","syncLogin","syncRegister","syncLogout","syncPush","syncPull","syncNow","deviceInfo","devicesList","remotePlay","ackRemote","reportPlaying","updateCheck","updateDownload","onSearchProgress","onDetailPartial","onRemoteCommand","onSyncUpdated"]}
+CARDS [{"t":"\n    \n      \n      \n      2 源\n","img":null},{"t":"\n    \n      \n      \n      1 源\n","img":null}]
+DETAIL_STATE {"state":"no detailState var","picEl":"<img id=\"detail-pic\" alt=\"\" src=\"\" style=\"display: none;\">"}
+T+3s {"t":0,"rs":0,"ns":0,"paused":true,"w":0,"err":null,"src":"","status":"","line":"ukyun"}
+T+10s {"t":0,"rs":0,"ns":0,"paused":true,"w":0,"err":null,"src":"","status":"","line":"ukyun"}
+T+20s {"t":0,"rs":0,"ns":0,"paused":true,"w":0,"err":null,"src":"","status":"","line":"ukyun"}
+T+40s {"t":0,"rs":0,"ns":0,"paused":true,"w":0,"err":null,"src":"","status":"","line":"ukyun"}
+T+60s {"t":0,"rs":0,"ns":0,"paused":true,"w":0,"err":null,"src":"","status":"","line":"ukyun"}
+NET []
+DONE

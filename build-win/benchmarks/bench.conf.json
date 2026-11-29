@@ -1,0 +1,1 @@
+{"app":{"windows":[{"label":"main","title":"SiyecaoTV-bench","width":1440,"height":900,"minWidth":520,"minHeight":360,"backgroundColor":"#0b0d10","additionalBrowserArgs":"--remote-debugging-port=9222 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"}]}}

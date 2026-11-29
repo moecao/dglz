@@ -1,0 +1,30 @@
+
+    #[tokio::test]
+    async fn etag_roundtrip_returns_304() {
+        let target = "https://img.test.invalid/etag-case.png";
+        let k = key_of(target, "");
+        let png: Vec<u8> = b"\x89PNG\r\n\x1a\nxxxxxxxx".to_vec();
+        mem_put(&k, Arc::new((png.clone(), "image/png")));
+        let enc: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
+        let uri = format!("cover://localhost/?url={}", enc);
+        let r1 = serve(Request::builder().uri(&uri).body(Vec::new()).unwrap()).await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.body(), &png);
+        let etag = r1.headers().get("ETag").unwrap().to_str().unwrap().to_string();
+        assert!(r1.headers().get("Access-Control-Expose-Headers").is_some());
+        let r2 = serve(Request::builder().uri(&uri).header("If-None-Match", etag.as_str()).body(Vec::new()).unwrap()).await;
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert!(r2.body().is_empty());
+        let r3 = serve(Request::builder().uri(&uri).header("If-None-Match", "\"other\"").body(Vec::new()).unwrap()).await;
+        assert_eq!(r3.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn failed_cover_serves_svg_200_with_title() {
+        let uri = "cover://localhost/?url=http%3A%2F%2F127.0.0.1%2Fx.jpg&t=%E4%B8%89%E4%BD%93";
+        let r = serve(Request::builder().uri(uri).body(Vec::new()).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get("Content-Type").unwrap(), "image/svg+xml");
+        assert!(String::from_utf8_lossy(r.body()).contains("三体"));
+    }
+}

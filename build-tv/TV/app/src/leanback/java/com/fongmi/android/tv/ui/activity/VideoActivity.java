@@ -1,0 +1,1874 @@
+package com.fongmi.android.tv.ui.activity;
+
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.drawable.Drawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.TextUtils;
+import android.text.style.ClickableSpan;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.RelativeLayout;
+import android.widget.TextView;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.fragment.app.FragmentActivity;
+import androidx.leanback.widget.OnChildViewHolderSelectedListener;
+import androidx.lifecycle.ViewModelProvider;
+import androidx.media3.common.C;
+import androidx.media3.common.DiscMenuState;
+import androidx.media3.common.MediaMetadata;
+import androidx.media3.common.Player;
+import androidx.media3.ui.PlayerSeekView;
+import androidx.media3.ui.PlayerView;
+import androidx.recyclerview.widget.RecyclerView;
+import androidx.viewbinding.ViewBinding;
+
+import com.bumptech.glide.request.transition.Transition;
+import com.fongmi.android.tv.App;
+import com.fongmi.android.tv.Constant;
+import com.fongmi.android.tv.R;
+import com.fongmi.android.tv.api.DanmakuApi;
+import com.fongmi.android.tv.api.SiteApi;
+import com.fongmi.android.tv.api.config.VodConfig;
+import com.fongmi.android.tv.bean.Danmaku;
+import com.fongmi.android.tv.bean.Episode;
+import com.fongmi.android.tv.bean.Flag;
+import com.fongmi.android.tv.bean.History;
+import com.fongmi.android.tv.bean.Keep;
+import com.fongmi.android.tv.bean.Parse;
+import com.fongmi.android.tv.bean.Result;
+import com.fongmi.android.tv.bean.Site;
+import com.fongmi.android.tv.bean.Sub;
+import com.fongmi.android.tv.bean.Vod;
+import com.fongmi.android.tv.databinding.ActivityVideoBinding;
+import com.fongmi.android.tv.db.AppDatabase;
+import com.fongmi.android.tv.event.RefreshEvent;
+import com.fongmi.android.tv.impl.CustomTarget;
+import com.fongmi.android.tv.model.VideoViewModel;
+import com.fongmi.android.tv.playback.ExternalPlayback;
+import com.fongmi.android.tv.playback.PlaybackAction;
+import com.fongmi.android.tv.playback.PlaybackIntent;
+import com.fongmi.android.tv.playback.PlaybackReset;
+import com.fongmi.android.tv.playback.PlaybackResult;
+import com.fongmi.android.tv.playback.vod.AggregateSourceStash;
+import com.fongmi.android.tv.playback.vod.VodDetailResult;
+import com.fongmi.android.tv.playback.vod.VodPlayRequest;
+import com.fongmi.android.tv.playback.vod.VodPlaybackController;
+import com.fongmi.android.tv.playback.vod.VodPlaybackHost;
+import com.fongmi.android.tv.playback.vod.VodPlaybackMedia;
+import com.fongmi.android.tv.player.media.MediaItemFactory;
+import com.fongmi.android.tv.player.media.PlaySpec;
+import com.fongmi.android.tv.service.PlaybackService;
+import com.fongmi.android.tv.setting.DanmakuSetting;
+import com.fongmi.android.tv.sync.RemoteDeviceDialog;
+import com.fongmi.android.tv.sync.SyncManager;
+import com.fongmi.android.tv.setting.PlayerSetting;
+import com.fongmi.android.tv.ui.adapter.ArrayAdapter;
+import com.fongmi.android.tv.ui.adapter.EpisodeAdapter;
+import com.fongmi.android.tv.ui.adapter.FlagAdapter;
+import com.fongmi.android.tv.ui.adapter.PartAdapter;
+import com.fongmi.android.tv.ui.adapter.QualityAdapter;
+import com.fongmi.android.tv.ui.adapter.QuickAdapter;
+import com.fongmi.android.tv.ui.custom.VodInput;
+import com.fongmi.android.tv.ui.custom.CustomMovement;
+import com.fongmi.android.tv.ui.dialog.ChapterDialog;
+import com.fongmi.android.tv.ui.dialog.ContentDialog;
+import com.fongmi.android.tv.ui.dialog.DanmakuDialog;
+import com.fongmi.android.tv.ui.dialog.DecoderSettingDialog;
+import com.fongmi.android.tv.ui.dialog.EditionDialog;
+import com.fongmi.android.tv.ui.dialog.ParseDialog;
+import com.fongmi.android.tv.ui.dialog.PlayerEngineDialog;
+import com.fongmi.android.tv.ui.dialog.SpeedSettingDialog;
+import com.fongmi.android.tv.ui.dialog.TrackDialog;
+import com.fongmi.android.tv.utils.Clock;
+import com.fongmi.android.tv.utils.FileChooser;
+import com.fongmi.android.tv.utils.FileUtil;
+import com.fongmi.android.tv.utils.ImgUtil;
+import com.fongmi.android.tv.utils.KeyUtil;
+import com.fongmi.android.tv.utils.Notify;
+import com.fongmi.android.tv.utils.PartUtil;
+import com.fongmi.android.tv.utils.ResUtil;
+import com.fongmi.android.tv.utils.Sniffer;
+import com.fongmi.android.tv.utils.Traffic;
+import com.fongmi.android.tv.utils.Util;
+import com.github.bassaer.library.MDColor;
+import com.github.catvod.utils.UriUtil;
+
+import org.greenrobot.eventbus.Subscribe;
+import org.greenrobot.eventbus.ThreadMode;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+
+public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, VodInput.Listener, ParseDialog.Listener, ArrayAdapter.OnClickListener, FlagAdapter.OnClickListener, EpisodeAdapter.OnClickListener, QualityAdapter.OnClickListener, QuickAdapter.OnClickListener, Clock.Callback {
+
+    private ActivityVideoBinding mBinding;
+    private VideoViewModel mViewModel;
+    private VodPlaybackController mVod;
+    private FlagAdapter mFlagAdapter;
+    private EpisodeAdapter mEpisodeAdapter;
+    private QualityAdapter mQualityAdapter;
+    private ArrayAdapter mArrayAdapter;
+    private PartAdapter mPartAdapter;
+    private QuickAdapter mQuickAdapter;
+    private ViewGroup.LayoutParams mFrameParams;
+    private VodInput mInput;
+    private Clock mClock;
+    private View mFocus1;
+    private View mFocus2;
+    private Runnable mR1;
+    private Runnable mR2;
+    private Runnable mR3;
+    private Runnable mR4;
+    // 详情/历史尚未加载时也可能触发列表回调，默认实例避免空指针
+    private History mHistory = new History();
+    private boolean fullscreen;
+    private boolean webFullscreen;
+    private boolean autoFullscreenEntered;
+    private boolean externalPlaybackCompleted;
+    private boolean useParse;
+
+    public static void push(Context context, String text) {
+        if (TextUtils.isEmpty(text)) return;
+        Uri uri = UriUtil.uri(text);
+        if (FileChooser.isFileSource(uri)) file(context, uri);
+        else start(context, Sniffer.getUrl(text));
+    }
+
+    public static void file(Context context, Uri fileUri) {
+        if (fileUri == null) return;
+        if (context instanceof Activity && (((Activity) context).isFinishing() || ((Activity) context).isDestroyed())) return;
+        start(context, SiteApi.LOCAL, fileUri.toString(), FileUtil.getDisplayName(fileUri));
+    }
+
+    public static void cast(Context context, History history) {
+        history = history.copy();
+        history.setVodPic(ImgUtil.cache(history.getVodPic()));
+        Intent intent = new Intent(context, VideoActivity.class);
+        intent.putExtra("key", history.getSiteKey()).putExtra("id", history.getVodId());
+        intent.putExtra("name", history.getVodName()).putExtra("history", history.toString());
+        intent.putExtra("cast", true);
+        putPic(intent, history.getVodPic());
+        launch(context, intent);
+    }
+
+    /**
+     * 从历史记录（含云端同步）进入：带上完整 History 对象，恢复原线路、原集数、原进度；
+     * 同时按片名聚合全部源线路，保证多线路可用与卡顿自动换线。
+     */
+    public static void startAggregateByName(Context context, History history) {
+        if (context == null || history == null || TextUtils.isEmpty(history.getVodName())) return;
+        String pic = ImgUtil.cache(history.getVodPic());
+        Intent intent = new Intent(context, VideoActivity.class);
+        intent.putExtra("collect", false);
+        intent.putExtra("cast", false);
+        intent.putExtra("aggregate_by_name", history.getVodName());
+        intent.putExtra("name", history.getVodName());
+        intent.putExtra("key", history.getSiteKey());
+        intent.putExtra("id", history.getVodId());
+        intent.putExtra("mark", history.getVodRemarks());
+        intent.putExtra("history", history.toString());
+        putPic(intent, pic);
+        launch(context, intent);
+    }
+
+    public static void collect(Activity activity, String key, String id, String name, String pic) {
+        start(activity, key, id, name, pic, null, true, false);
+    }
+
+    public static void startAggregate(Activity activity, List<Vod> candidates) {
+        if (activity == null || candidates == null || candidates.isEmpty()) return;
+        Vod first = candidates.get(0);
+        Intent intent = new Intent(activity, VideoActivity.class);
+        intent.putExtra("collect", true);
+        intent.putExtra("key", first.getSiteKey());
+        intent.putExtra("id", first.getId());
+        intent.putExtra("name", first.getName());
+        putPic(intent, first.getPic());
+        if (candidates.size() > 1) intent.putExtra("aggregate_token", AggregateSourceStash.put(candidates.subList(1, candidates.size())));
+        activity.startActivity(intent);
+    }
+
+    public static void start(Context context, String url) {
+        start(context, SiteApi.PUSH, url, url);
+    }
+
+    /**
+     * 首页推荐/分类进入：先按当前源立即播放，同时后台按片名聚合全部源线路。
+     */
+    public static void startAggregateByName(Context context, String key, String id, String name, String pic) {
+        startAggregateByName(context, key, id, name, pic, null);
+    }
+
+    public static void startAggregateByName(Context context, String key, String id, String name, String pic, String mark) {
+        if (context == null || TextUtils.isEmpty(name)) return;
+        Intent intent = new Intent(context, VideoActivity.class);
+        intent.putExtra("collect", false);
+        intent.putExtra("cast", false);
+        intent.putExtra("aggregate_by_name", name);
+        intent.putExtra("name", name);
+        intent.putExtra("key", key);
+        intent.putExtra("id", id);
+        intent.putExtra("mark", mark);
+        putPic(intent, pic);
+        launch(context, intent);
+    }
+
+    public static void startCatalog(Context context, Vod item) {
+        if (context == null || item == null || TextUtils.isEmpty(item.getName())) return;
+        Intent intent = new Intent(context, VideoActivity.class);
+        intent.putExtra("collect", false);
+        intent.putExtra("cast", false);
+        intent.putExtra("aggregate_by_name", item.getName());
+        intent.putExtra("name", item.getName());
+        intent.putExtra("key", "douban");
+        intent.putExtra("id", item.getId());
+        intent.putExtra("mark", item.getRemarks());
+        intent.putExtra("year", item.getYear());
+        intent.putExtra("type", item.getTypeName());
+        intent.putExtra("catalog", true);
+        putPic(intent, item.getPic());
+        launch(context, intent);
+    }
+
+    public static void start(Context context, String key, String id, String name) {
+        start(context, key, id, name, null);
+    }
+
+    public static void start(Context context, String key, String id, String name, String pic) {
+        start(context, key, id, name, pic, null);
+    }
+
+    public static void start(Context context, String key, String id, String name, String pic, String mark) {
+        start(context, key, id, name, pic, mark, false, false);
+    }
+
+    public static void start(Context context, String key, String id, String name, String pic, String mark, boolean collect, boolean cast) {
+        Intent intent = new Intent(context, VideoActivity.class);
+        intent.putExtra("collect", collect);
+        intent.putExtra("cast", cast);
+        intent.putExtra("mark", mark);
+        intent.putExtra("name", name);
+        intent.putExtra("key", key);
+        intent.putExtra("id", id);
+        putPic(intent, pic);
+        launch(context, intent);
+    }
+
+    /** 前台界面可直接跳转；后台服务没有 Activity 上下文，需要 NEW_TASK 才能拉起播放页 */
+    private static void launch(Context context, Intent intent) {
+        if (!(context instanceof Activity)) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        context.startActivity(intent);
+    }
+
+    private static void putPic(Intent intent, String pic) {
+        intent.removeExtra("pic");
+        pic = ImgUtil.cache(pic);
+        if (!TextUtils.isEmpty(pic)) intent.putExtra("pic", pic);
+    }
+
+    private boolean isCast() {
+        return getIntent().getBooleanExtra("cast", false);
+    }
+
+    private String getName() {
+        return Objects.toString(getIntent().getStringExtra("name"), "");
+    }
+
+    private String getPic() {
+        return Objects.toString(getIntent().getStringExtra("pic"), "");
+    }
+
+    private String getMark() {
+        return Objects.toString(getIntent().getStringExtra("mark"), "");
+    }
+
+    private String getKey() {
+        return Objects.toString(getIntent().getStringExtra("key"), "");
+    }
+
+    private String getId() {
+        return Objects.toString(getIntent().getStringExtra("id"), "");
+    }
+
+    private boolean isSameVideo(Intent intent) {
+        String key = Objects.toString(intent.getStringExtra("key"), "");
+        String id = Objects.toString(intent.getStringExtra("id"), "");
+        return TextUtils.equals(key, getKey()) && TextUtils.equals(id, getId());
+    }
+
+    @Override
+    public String getHistoryKey() {
+        return getKey().concat(AppDatabase.SYMBOL).concat(getId()).concat(AppDatabase.SYMBOL) + VodConfig.getCid();
+    }
+
+    @Override
+    public History takeCastHistory() {
+        History history = History.objectFrom(getIntent().getStringExtra("history"));
+        getIntent().removeExtra("history");
+        return history;
+    }
+
+    private Site getSite() {
+        Site site = VodConfig.get().getSite(getKey());
+        if (site != null) return site;
+        // 豆瓣目录条目没有对应的 CMS 站点，用占位站点避免详情页空指针
+        Site stub = new Site();
+        stub.setKey(getKey());
+        stub.setName("douban".equals(getKey()) ? "豆瓣" : "");
+        return stub;
+    }
+
+    private Episode getEpisode() {
+        return mEpisodeAdapter.getActivated();
+    }
+
+    private int getScale() {
+        return mHistory != null && mHistory.getScale() != -1 ? Math.clamp(mHistory.getScale(), PlayerSetting.MIN_SCALE, PlayerSetting.MAX_SCALE) : PlayerSetting.getScale();
+    }
+
+    private void setScale(int scale) {
+        mVod.setScale(scale);
+        mBinding.player.setResizeMode(PlayerSetting.getScaleMode(scale));
+        mBinding.control.action.scale.setText(ResUtil.getStringArray(R.array.select_scale)[scale]);
+    }
+
+    @Override
+    public boolean isFromCollect() {
+        return getIntent().getBooleanExtra("collect", false);
+    }
+
+    @Override
+    protected ViewBinding getBinding() {
+        return mBinding = ActivityVideoBinding.inflate(getLayoutInflater());
+    }
+
+    @Override
+    protected PlaybackService.NavigationCallback getNavigationCallback() {
+        return mNavigationCallback;
+    }
+
+    @Override
+    protected PlayerView getPlayerView() {
+        return mBinding.player;
+    }
+
+    @Override
+    protected PlayerSeekView getSeekView() {
+        return mBinding.control.seek;
+    }
+
+    @Override
+    protected void onServiceConnected() {
+        mVod.onPlaybackServiceReady();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (TextUtils.isEmpty(intent.getStringExtra("id")) || (isSameVideo(intent) && !intent.hasExtra("history"))) return;
+        mInput.cancelSeek();
+        externalPlaybackCompleted = false;
+        saveHistory(true);
+        mVod.reset();
+        setIntent(intent);
+        // 复用播放页时也要重新按片名聚合线路，否则新片只有单一线路、卡顿不会自动切线
+        mVod.startAggregateByName(getAggregateName());
+        renderFallbackName(getName());
+        updateNavigationKey();
+        checkId();
+    }
+
+    private String getAggregateName() {
+        String name = getIntent().getStringExtra("aggregate_by_name");
+        if (!TextUtils.isEmpty(name)) return name;
+        // 所有影视入口（首页推荐/分类/搜索/收藏/最近观看/投屏/同步记录）都按片名聚合全部线路
+        if (SiteApi.PUSH.equals(getKey()) || SiteApi.LOCAL.equals(getKey())) return "";
+        return getName();
+    }
+
+    @Override
+    protected void initView(Bundle savedInstanceState) {
+        super.initView(savedInstanceState);
+        mFrameParams = mBinding.video.getLayoutParams();
+        mClock = Clock.create(mBinding.widget.clock);
+        mInput = VodInput.create(this, this);
+        mR1 = this::hideControl;
+        mR2 = this::updateFocus;
+        mR3 = this::setTraffic;
+        mR4 = this::showEmpty;
+        setRecyclerView();
+        setVideoView();
+        setViewModel();
+        renderFallbackName(getName());
+        checkCast();
+        mVod.startAggregateByName(getAggregateName());
+        checkId();
+    }
+
+    @Override
+    @SuppressLint("ClickableViewAccessibility")
+    protected void initEvent() {
+        mBinding.keep.setOnClickListener(view -> onKeep());
+        mBinding.video.setOnClickListener(view -> onVideo());
+        mBinding.change.setOnClickListener(view -> onChange());
+        mBinding.content.setOnClickListener(view -> onContent());
+        mBinding.control.action.text.setOnClickListener(this::onTrack);
+        mBinding.control.action.audio.setOnClickListener(this::onTrack);
+        mBinding.control.action.video.setOnClickListener(this::onTrack);
+        mBinding.control.action.ending.setUpListener(this::onEndingAdd);
+        mBinding.control.action.ending.setDownListener(this::onEndingSub);
+        mBinding.control.action.opening.setUpListener(this::onOpeningAdd);
+        mBinding.control.action.opening.setDownListener(this::onOpeningSub);
+        mBinding.control.action.next.setOnClickListener(view -> checkNext());
+        mBinding.control.action.prev.setOnClickListener(view -> checkPrev());
+        mBinding.control.action.scale.setOnClickListener(view -> onScale());
+        mBinding.control.action.speed.setOnClickListener(view -> onSpeed());
+        mBinding.control.action.reset.setOnClickListener(view -> onReset());
+        mBinding.control.action.replay.setOnClickListener(view -> onReplay());
+        mBinding.control.action.parse.setOnClickListener(view -> onParse());
+        mBinding.control.action.player.setOnClickListener(view -> onPlayer());
+        mBinding.control.action.decoder.setOnClickListener(view -> onDecoder());
+        mBinding.control.action.ending.setOnClickListener(view -> onEnding());
+        mBinding.control.action.repeat.setOnClickListener(view -> onRepeat());
+        mBinding.control.action.danmaku.setOnClickListener(view -> onDanmaku());
+        mBinding.control.action.edition.setOnClickListener(view -> onEdition());
+        mBinding.control.action.chapter.setOnClickListener(view -> onChapter());
+        mBinding.control.action.discMenu.setOnClickListener(this::onDiscMenu);
+        mBinding.control.action.discMenu.setOnLongClickListener(this::onDiscMenuLong);
+        mBinding.control.action.opening.setOnClickListener(view -> onOpening());
+        mBinding.control.action.speed.setOnLongClickListener(view -> onSpeedLong());
+        mBinding.control.action.ending.setOnLongClickListener(view -> onEndingReset());
+        mBinding.control.action.opening.setOnLongClickListener(view -> onOpeningReset());
+        mBinding.video.setOnTouchListener((view, event) -> mInput.onTouchEvent(event));
+        mBinding.remote.setOnClickListener(view -> onRemote());
+        mBinding.flag.addOnChildViewHolderSelectedListener(new OnChildViewHolderSelectedListener() {
+            @Override
+            public void onChildViewHolderSelected(@NonNull RecyclerView parent, @Nullable RecyclerView.ViewHolder child, int position, int subposition) {
+                if (mFlagAdapter.getItemCount() > 0) onItemClick(mFlagAdapter.get(position));
+            }
+        });
+        mBinding.episode.addOnChildViewHolderSelectedListener(new OnChildViewHolderSelectedListener() {
+            @Override
+            public void onChildViewHolderSelected(@NonNull RecyclerView parent, @Nullable RecyclerView.ViewHolder child, int position, int subposition) {
+                if (child != null && mBinding.video != mFocus1) mFocus1 = child.itemView;
+            }
+        });
+        mBinding.array.addOnChildViewHolderSelectedListener(new OnChildViewHolderSelectedListener() {
+            @Override
+            public void onChildViewHolderSelected(@NonNull RecyclerView parent, @Nullable RecyclerView.ViewHolder child, int position, int subposition) {
+                if (mEpisodeAdapter.getItemCount() > 20 && position > 1) mBinding.episode.setSelectedPosition((position - 2) * 20);
+            }
+        });
+    }
+
+    private void setRecyclerView() {
+        mBinding.flag.setHorizontalSpacing(ResUtil.dp2px(8));
+        mBinding.flag.setRowHeight(ViewGroup.LayoutParams.WRAP_CONTENT);
+        mBinding.flag.setAdapter(mFlagAdapter = new FlagAdapter(this));
+        mBinding.episode.setHorizontalSpacing(ResUtil.dp2px(8));
+        mBinding.episode.setRowHeight(ViewGroup.LayoutParams.WRAP_CONTENT);
+        mBinding.episode.setAdapter(mEpisodeAdapter = new EpisodeAdapter(this));
+        mBinding.quality.setHorizontalSpacing(ResUtil.dp2px(8));
+        mBinding.quality.setRowHeight(ViewGroup.LayoutParams.WRAP_CONTENT);
+        mBinding.quality.setAdapter(mQualityAdapter = new QualityAdapter(this));
+        mBinding.array.setHorizontalSpacing(ResUtil.dp2px(8));
+        mBinding.array.setRowHeight(ViewGroup.LayoutParams.WRAP_CONTENT);
+        mBinding.array.setAdapter(mArrayAdapter = new ArrayAdapter(this));
+        mBinding.part.setHorizontalSpacing(ResUtil.dp2px(8));
+        mBinding.part.setRowHeight(ViewGroup.LayoutParams.WRAP_CONTENT);
+        mBinding.part.setAdapter(mPartAdapter = new PartAdapter(item -> mVod.search(item)));
+        mBinding.quick.setHorizontalSpacing(ResUtil.dp2px(8));
+        mBinding.quick.setRowHeight(ViewGroup.LayoutParams.WRAP_CONTENT);
+        mBinding.quick.setAdapter(mQuickAdapter = new QuickAdapter(this));
+    }
+
+    private void setVideoView() {
+        setSeekNextFocusDown(R.id.next);
+        setActionFocusBoundary(mBinding.control.action.getRoot());
+        PlayerEngineDialog.setText(mBinding.control.action.player);
+        mBinding.control.action.danmaku.setVisibility(DanmakuSetting.isLoad() ? View.VISIBLE : View.GONE);
+    }
+
+    private void setPlaybackMode() {
+        if (isWebPlaybackActive()) return;
+        PlaybackAction.setPlaybackMode(player(), mBinding.control.action.player);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void setViewModel() {
+        mViewModel = new ViewModelProvider(this).get(VideoViewModel.class);
+        mVod = mViewModel.createPlaybackController(this);
+        List<Vod> sources = AggregateSourceStash.get(getIntent().getStringExtra("aggregate_token"));
+        if (sources != null && !sources.isEmpty()) mVod.setAggregateSources(sources);
+        observeWhenServiceReady(mViewModel.getDetail(), this::onDetailObserved);
+        observeWhenServiceReady(mViewModel.getSearch(), this::onSearchObserved);
+        observeWhenServiceReady(mViewModel.getPreload(), this::onPreloadObserved);
+        observeWhenServiceReady(mViewModel.getPlayback(), this::onPlaybackObserved);
+    }
+
+    private void onDetailObserved(VodDetailResult result) {
+        ExternalPlayback.applyTitle(result.result(), getIntent());
+        mVod.onDetailResult(result);
+    }
+
+    private void onPlaybackObserved(PlaybackResult<VodPlayRequest> result) {
+        mVod.onPlaybackResult(result);
+    }
+
+    private void onPreloadObserved(PlaybackResult<VodPlayRequest> result) {
+        mVod.onPreloadResult(result);
+    }
+
+    private void onSearchObserved(Result result) {
+        mVod.onSearchResult(result);
+    }
+
+    @Override
+    public String getVodKey() {
+        return getKey();
+    }
+
+    @Override
+    public String getVodId() {
+        return getId();
+    }
+
+    @Override
+    public void setVodId(String id) {
+        String oldKey = getHistoryKey();
+        boolean owned = isPlaybackCurrent();
+        getIntent().putExtra("id", id);
+        if (owned) player().updateKey(oldKey, getHistoryKey());
+    }
+
+    @Override
+    public String getVodName() {
+        return getName();
+    }
+
+    @Override
+    public String getVodPic() {
+        return getPic();
+    }
+
+    @Override
+    public String getVodMark() {
+        return getMark();
+    }
+
+    @Override
+    public String getVodYear() {
+        return Objects.toString(getIntent().getStringExtra("year"), "");
+    }
+
+    @Override
+    public String getVodType() {
+        return Objects.toString(getIntent().getStringExtra("type"), "");
+    }
+
+    @Override
+    public boolean isCatalog() {
+        return getIntent().getBooleanExtra("catalog", false);
+    }
+
+    @Override
+    public boolean isSiteChangeable() {
+        return isAggregateMode() || getSite().isChangeable();
+    }
+
+    public boolean isAggregateMode() {
+        return !TextUtils.isEmpty(getIntent().getStringExtra("aggregate_token"));
+    }
+
+    @Override
+    public boolean isHostFinishing() {
+        return isFinishing() || isDestroyed();
+    }
+
+    @Override
+    public boolean isPlayerEmpty() {
+        return !isWebPlaybackActive() && player().isEmpty();
+    }
+
+    @Override
+    public boolean hasPlaybackSession() {
+        return hasActivePlaybackSession();
+    }
+
+    @Override
+    public boolean isPlaybackServiceReady() {
+        return service() != null;
+    }
+
+    @Override
+    public boolean isLivePlayback() {
+        return service() != null && isOwner() && player().isLive();
+    }
+
+    @Override
+    public boolean canTrackPlaybackProgress() {
+        return isWebPlaybackActive() ? canTrackActivePlaybackProgress() : isPlaybackCurrent() && player().isVod() && !isIsoNavigationPlayback();
+    }
+
+    @Override
+    public boolean isIsoNavigationPlayback() {
+        return super.isIsoNavigationPlayback();
+    }
+
+    @Override
+    public boolean canPreloadNext() {
+        return isPlaybackCurrent() && !ExternalPlayback.returnsResult(getIntent()) && player().canPreloadNext();
+    }
+
+    @Override
+    public boolean isPlayerPlaying() {
+        return isPlaybackCurrent() && !isWebPlaybackActive() && player().isPlaying();
+    }
+
+    @Override
+    public long getPlayerPosition() {
+        return getActivePlaybackPosition();
+    }
+
+    @Override
+    public long getPlayerDuration() {
+        return getActivePlaybackDuration();
+    }
+
+    @Override
+    public void usePushId(String id) {
+        getIntent().putExtra("key", SiteApi.PUSH).putExtra("id", id);
+    }
+
+    @Override
+    public void onPlaybackRequested() {
+        mInput.cancelSeek();
+        showProgress();
+    }
+
+    @Override
+    public void prepareSource(Vod item) {
+        mInput.cancelSeek();
+        ExternalPlayback.clearOptions(getIntent());
+        getIntent().putExtra("key", item.getSiteKey());
+        getIntent().putExtra("id", item.getId());
+        putPic(getIntent(), item.getPic());
+        mBinding.scroll.scrollTo(0, 0);
+        mClock.setCallback(null);
+        updateNavigationKey();
+        player().reset();
+        player().stop();
+    }
+
+    @Override
+    public void stopPlaybackForRefresh() {
+        mInput.cancelSeek();
+        if (!isBindingOwner()) return;
+        stopWebPlayback();
+        service().stopPlayback(getNavigationCallback());
+        player().clear();
+        mClock.setCallback(null);
+    }
+
+    @Override
+    public void resetPlaybackForError(String msg) {
+        PlaybackReset.afterError(player(), () -> mClock.setCallback(null));
+        showError(msg);
+    }
+
+    @Override
+    public void replay(long position) {
+        if (replayWebPlayback(position)) return;
+        player().replay(position);
+    }
+
+    @Override
+    public void seekPlayback(long position) {
+        mInput.cancelSeek();
+        long current = getPlayerPosition();
+        if (current >= 0) seekTo(position - current);
+    }
+
+    @Override
+    protected long endingDurationMs() {
+        return mHistory == null ? 0 : mHistory.getEnding();
+    }
+
+    @Override
+    public void setPlaybackEnding(long endingMs) {
+        if (!isWebPlaybackActive() && isPlaybackCurrent()) player().setEnding(endingMs);
+    }
+
+    @Override
+    public boolean isPlaybackEndingManaged() {
+        return !isWebPlaybackActive() && isPlaybackCurrent() && player().isEndingManaged();
+    }
+
+    @Override
+    public void startPlayback(Result result, boolean useParse, long startPositionMs, MediaMetadata metadata) {
+        mInput.cancelSeek();
+        ExternalPlayback.apply(result, getIntent());
+        startPositionMs = ExternalPlayback.takePosition(getIntent(), startPositionMs);
+        if (startWebPlayback(mBinding.video, result)) return;
+        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+    }
+
+    @Override
+    public boolean preloadPlayback(Result result, long startPositionMs, MediaMetadata metadata, VodPlayRequest request) {
+        return !isWebPlayback(result) && player().preload(PlaySpec.from(result, getHistoryKey(), metadata).setEnding(endingDurationMs()), startPositionMs, request);
+    }
+
+    @Override
+    public boolean seekToPreloaded(VodPlayRequest request) {
+        return isBindingOwner() && player().seekToPreloaded(request);
+    }
+
+    @Override
+    public void clearPreload() {
+        if (service() != null && isOwner() && isBindingOwner()) player().clearPreload();
+    }
+
+    @Override
+    public void loadDanmaku(Result result, History history, Episode episode) {
+        VodPlaybackMedia.searchDanmaku(result, history, episode, player()::setDanmaku, player()::addDanmaku);
+    }
+
+    @Override
+    public void renderDetail(Vod item, History history) {
+        mHistory = history;
+        mBinding.progressLayout.showContent();
+        renderFallbackName(item.getName());
+        mBinding.video.requestFocus();
+        App.removeCallbacks(mR4);
+        setArtwork(item.getPic());
+        checkKeepImg();
+        setText(item);
+        updateKeep();
+    }
+
+    @Override
+    public void renderVodUpdate(Vod item) {
+        if (!item.getId().isEmpty()) updateNavigationKey();
+        renderVodMetadata(item.getName(), item.getPic());
+        setText(item);
+    }
+
+    private void renderVodMetadata(String name, String pic) {
+        if (name.isEmpty() && pic.isEmpty()) return;
+        if (!name.isEmpty()) renderFallbackName(name);
+        if (!name.isEmpty()) setPartAdapter();
+        if (!pic.isEmpty()) setArtwork();
+        updateKeep();
+    }
+
+    @Override
+    public void renderEmptyDetail() {
+        showEmpty();
+    }
+
+    @Override
+    public void renderFallbackName(String name) {
+        getIntent().putExtra("name", name);
+        mBinding.name.setText(name);
+    }
+
+    @Override
+    public void renderFlags(List<Flag> items) {
+        mBinding.flag.setVisibility(items.isEmpty() ? View.GONE : View.VISIBLE);
+        mFlagAdapter.addAll(items);
+    }
+
+    @Override
+    public void renderEpisodes(List<Episode> items) {
+        setEpisodeAdapter(items);
+    }
+
+    @Override
+    public void renderFlagSelection(Flag item) {
+        mBinding.flag.setSelectedPosition(mFlagAdapter.indexOf(item));
+        notifyItemChanged(mBinding.flag, mFlagAdapter);
+    }
+
+    @Override
+    public void renderEpisodeSelection(Episode item) {
+        notifyItemChanged(mBinding.episode, mEpisodeAdapter);
+        mBinding.episode.setSelectedPosition(mEpisodeAdapter.getPosition());
+    }
+
+    @Override
+    public void renderReverseEpisodes(List<Episode> items, boolean scroll) {
+        setEpisodeAdapter(items);
+        if (scroll) mBinding.episode.setSelectedPosition(mEpisodeAdapter.getPosition());
+    }
+
+    @Override
+    public void renderQuality(Result result, boolean visible) {
+        mQualityAdapter.addAll(result);
+        setQualityVisible(visible);
+    }
+
+    @Override
+    public void renderQualityVisible(boolean visible) {
+        setQualityVisible(visible);
+    }
+
+    @Override
+    public void renderSources(List<Vod> items) {
+        mQuickAdapter.addAll(items);
+        mBinding.quick.setVisibility(mQuickAdapter.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    @Override
+    public void renderHistory(History history) {
+        mHistory = history;
+        mBinding.control.action.opening.setText(openingText(history.getOpening()));
+        mBinding.control.action.ending.setText(endingText(history.getEnding()));
+        setScale(getScale());
+        setPartAdapter();
+    }
+
+    @Override
+    public void renderUseParse(boolean useParse) {
+        setUseParse(useParse);
+        mBinding.control.action.parse.setVisibility(isUseParse() ? View.VISIBLE : View.GONE);
+    }
+
+    @Override
+    public void renderArtwork(String url) {
+        setArtwork(url);
+    }
+
+    @Override
+    public void renderDescription(String desc) {
+        mBinding.content.setTag(desc);
+    }
+
+    @Override
+    public void renderPlaybackMetadata(MediaMetadata metadata) {
+        if (isPlaybackCurrent()) player().setMetadata(metadata);
+        mBinding.widget.title.setText(MediaItemFactory.getDisplayTitle(metadata));
+        mBinding.widget.title.setSelected(true);
+        mBinding.widget.subtitle.setText(metadata.subtitle);
+        mBinding.widget.subtitle.setVisibility(TextUtils.isEmpty(metadata.subtitle) ? View.GONE : View.VISIBLE);
+    }
+
+    @Override
+    public void onDetailFallbackScheduled() {
+        App.post(mR4, 10000);
+    }
+
+    @Override
+    public void onDetailFallbackCancelled() {
+        App.removeCallbacks(mR4);
+    }
+
+    @Override
+    public void onSearchStarted(String keyword) {
+        mBinding.part.setTag(keyword);
+        mQuickAdapter.clear();
+    }
+
+    @Override
+    public void onSearchResult() {
+        App.removeCallbacks(mR4);
+    }
+
+    @Override
+    public void showDetailMessage(String msg) {
+        Notify.show(msg);
+    }
+
+    @Override
+    public void showSwitchLine(Flag flag) {
+        Notify.show(getString(R.string.play_switch_flag, flag.getShow()));
+    }
+
+    @Override
+    public void showSwitchSource(Vod item) {
+        Notify.show(getString(R.string.play_switch_site, item.getSiteName()));
+    }
+
+    @Override
+    public void showSourceUnstable() {
+        // 与桌面端一致：只用会自动消失的轻提示，并收起加载遮罩，避免提示/转圈一直盖在画面上
+        Notify.show(R.string.play_source_unstable);
+        hideProgress();
+    }
+
+    @Override
+    public void showNoNext(boolean reversed) {
+        Notify.show(reversed ? R.string.error_play_prev : R.string.error_play_next);
+    }
+
+    @Override
+    public void showNoPrev(boolean reversed) {
+        Notify.show(reversed ? R.string.error_play_next : R.string.error_play_prev);
+    }
+
+    @Override
+    public void finishVod() {
+        finish();
+    }
+
+    private void checkCast() {
+        if (isCast() && !isFullscreen()) enterFullscreen();
+        else mBinding.progressLayout.showProgress();
+    }
+
+    private void checkId() {
+        mVod.checkId();
+    }
+
+    private void showEmpty() {
+        mBinding.progressLayout.showEmpty();
+    }
+
+    private void setText(Vod item) {
+        mBinding.content.setTag(item.getContent());
+        setText(mBinding.year, R.string.detail_year, item.getYear());
+        setText(mBinding.area, R.string.detail_area, item.getArea());
+        setText(mBinding.type, R.string.detail_type, item.getTypeName());
+        setText(mBinding.site, R.string.detail_site, getSite().getName());
+        setText(mBinding.director, R.string.detail_director, item.getDirector());
+        setText(mBinding.actor, R.string.detail_actor, item.getActor());
+        setText(mBinding.remark, 0, item.getRemarks());
+    }
+
+    private void setText(TextView view, int resId, String text) {
+        if (TextUtils.isEmpty(text) && !TextUtils.isEmpty(view.getText())) return;
+        view.setText(Sniffer.buildClickable(resId > 0 ? getString(resId, text) : text, this::clickableSpan), TextView.BufferType.SPANNABLE);
+        view.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
+        view.setLinkTextColor(MDColor.YELLOW_500);
+        CustomMovement.bind(view);
+    }
+
+    private ClickableSpan clickableSpan(Result result) {
+        return new ClickableSpan() {
+            @Override
+            public void onClick(@NonNull View view) {
+                VodActivity.start(getActivity(), getKey(), result);
+                setRedirect(true);
+            }
+        };
+    }
+
+    @Override
+    public void onItemClick(Flag item) {
+        mVod.selectFlag(item);
+    }
+
+    private void setEpisodeAdapter(List<Episode> items) {
+        mBinding.episode.setVisibility(items.isEmpty() ? View.GONE : View.VISIBLE);
+        mEpisodeAdapter.addAll(items);
+        setArrayAdapter(items.size());
+        setR2Callback();
+    }
+
+    @Override
+    public void onItemClick(Episode item) {
+        if (shouldEnterFullscreen(item)) return;
+        mVod.selectEpisode(item);
+    }
+
+    private void setQualityVisible(boolean visible) {
+        mBinding.quality.setVisibility(visible ? View.VISIBLE : View.GONE);
+        setR2Callback();
+    }
+
+    @Override
+    public void onItemClick(Result result) {
+        mVod.selectQuality(result);
+    }
+
+    private void setArrayAdapter(int size) {
+        List<String> items = new ArrayList<>();
+        items.add(getString(R.string.play_reverse));
+        items.add(getString(mHistory.getRevPlayText()));
+        mBinding.array.setVisibility(size > 1 ? View.VISIBLE : View.GONE);
+        if (mHistory.isRevSort()) for (int i = size; i > 0; i -= 20) items.add(i + "-" + Math.max(i - 19, 1));
+        else for (int i = 0; i < size; i += 20) items.add((i + 1) + "-" + Math.min(i + 20, size));
+        mArrayAdapter.addAll(items);
+    }
+
+    private int findFocusDown(int index) {
+        List<Integer> orders = Arrays.asList(R.id.flag, R.id.quality, R.id.episode, R.id.array, R.id.part, R.id.quick);
+        for (int i = 0; i < orders.size(); i++) if (i > index) if (isVisible(findViewById(orders.get(i)))) return orders.get(i);
+        return 0;
+    }
+
+    private int findFocusUp(int index) {
+        List<Integer> orders = Arrays.asList(R.id.flag, R.id.quality, R.id.episode, R.id.array, R.id.part, R.id.quick);
+        for (int i = orders.size() - 1; i >= 0; i--) if (i < index) if (isVisible(findViewById(orders.get(i)))) return orders.get(i);
+        return 0;
+    }
+
+    private void updateFocus() {
+        mPartAdapter.setNextFocusUp(findFocusUp(4));
+        mEpisodeAdapter.setNextFocusUp(findFocusUp(2));
+        mFlagAdapter.setNextFocusDown(findFocusDown(0));
+        mEpisodeAdapter.setNextFocusDown(findFocusDown(2));
+        notifyItemChanged(mBinding.episode, mEpisodeAdapter);
+        notifyItemChanged(mBinding.part, mPartAdapter);
+        notifyItemChanged(mBinding.flag, mFlagAdapter);
+    }
+
+    @Override
+    public void onRevSort() {
+        mVod.setRevSort(!mHistory.isRevSort());
+        mVod.reverseEpisode(false);
+    }
+
+    @Override
+    public void onRevPlay(TextView view) {
+        mVod.setRevPlay(!mHistory.isRevPlay());
+        view.setText(mHistory.getRevPlayText());
+        Notify.show(mHistory.getRevPlayHint());
+    }
+
+    private boolean shouldEnterFullscreen(Episode item) {
+        boolean enter = !isFullscreen() && item.isSelected();
+        if (enter) enterFullscreen();
+        return enter;
+    }
+
+    private void enterFullscreen() {
+        mFocus1 = getCurrentFocus();
+        mBinding.video.requestFocus();
+        mBinding.video.setForeground(null);
+        mBinding.video.setLayoutParams(new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT));
+        refreshVideoSurface();
+        mBinding.flag.setSelectedPosition(mFlagAdapter.getPosition());
+        mInput.setFullscreen(true);
+        setFullscreen(true);
+        mFocus2 = null;
+    }
+
+    private void exitFullscreen() {
+        mBinding.video.setForeground(ResUtil.getDrawable(R.drawable.selector_video));
+        mBinding.video.setLayoutParams(mFrameParams);
+        refreshVideoSurface();
+        getFocus1().requestFocus();
+        mInput.setFullscreen(false);
+        setFullscreen(false);
+        mFocus2 = null;
+        hideInfo();
+    }
+
+    /**
+     * Android 5/6 的 SurfaceView 在尺寸剧变后不会重建 surface 窗口，画面会停留在旧的小尺寸位置。
+     * 这里在布局完成后按当前渲染方式重建一次 surface，保证全屏/还原后画面铺满。
+     */
+    private void refreshVideoSurface() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) return;
+        PlayerView view = mBinding.player;
+        view.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            view.refreshSurface();
+        });
+    }
+
+    private void onContent() {
+        if (mBinding.content.getTag() == null) return;
+        ContentDialog.create().content(mBinding.content.getTag().toString()).show(this);
+    }
+
+    private void onKeep() {
+        Keep keep = Keep.find(getHistoryKey());
+        Notify.show(keep != null ? R.string.keep_del : R.string.keep_add);
+        if (keep != null) keep.delete();
+        else createKeep();
+        checkKeepImg();
+        RefreshEvent.keep();
+    }
+
+    private void onVideo() {
+        if (!isFullscreen()) enterFullscreen();
+    }
+
+    private void onChange() {
+        mVod.manualSwitchSource();
+    }
+
+    private void onRepeat() {
+        player().setRepeatOne(!player().isRepeatOne());
+        mBinding.control.action.repeat.setSelected(player().isRepeatOne());
+    }
+
+    @Override
+    public void onRepeatModeChanged(int repeatMode) {
+        mBinding.control.action.repeat.setSelected(player().isRepeatOne());
+    }
+
+    private void checkNext() {
+        checkNext(true);
+    }
+
+    private void checkNext(boolean notify) {
+        mVod.nextEpisode(notify);
+    }
+
+    private void checkPrev() {
+        mVod.prevEpisode(true);
+    }
+
+    private void onNext(boolean notify) {
+        Episode item = mEpisodeAdapter.getNext();
+        if (!item.isSelected()) onItemClick(item);
+        else if (notify) Notify.show(mHistory.isRevPlay() ? R.string.error_play_prev : R.string.error_play_next);
+    }
+
+    private void onPrev(boolean notify) {
+        Episode item = mEpisodeAdapter.getPrev();
+        if (!item.isSelected()) onItemClick(item);
+        else if (notify) Notify.show(mHistory.isRevPlay() ? R.string.error_play_next : R.string.error_play_prev);
+    }
+
+    private void onScale() {
+        setScale((getScale() + 1) % ResUtil.getStringArray(R.array.select_scale).length);
+    }
+
+    private void onSpeed() {
+        SpeedSettingDialog.create().show(this);
+        hideControl();
+    }
+
+    private boolean onSpeedLong() {
+        PlaybackAction.toggleSpeed(player(), mBinding.widget.message);
+        return true;
+    }
+
+    private void onReset() {
+        onRefresh();
+    }
+
+    private void onParse() {
+        ParseDialog.create().show(this);
+        hideControl();
+    }
+
+    private void onReplay() {
+        mVod.replay();
+    }
+
+    @Override
+    protected boolean onRefresh() {
+        mVod.refresh();
+        return true;
+    }
+
+    private void onOpening() {
+        long position = player().getPosition();
+        long duration = player().getDuration();
+        if (player().canSetOpening(position, duration)) setOpening(position);
+    }
+
+    private void onOpeningAdd() {
+        setOpening(Math.max(0, Math.max(0, mHistory.getOpening()) + 1000));
+    }
+
+    private void onOpeningSub() {
+        setOpening(Math.max(0, Math.max(0, mHistory.getOpening()) - 1000));
+    }
+
+    private boolean onOpeningReset() {
+        setOpening(History.AUTO_SKIP);
+        return true;
+    }
+
+    private void setOpening(long opening) {
+        mVod.setOpening(opening);
+        mBinding.control.action.opening.setText(openingText(opening));
+    }
+
+    private String openingText(long opening) {
+        return opening <= 0 ? getString(R.string.play_op) : Util.timeMs(opening);
+    }
+
+    private void onEnding() {
+        long position = player().getPosition();
+        long duration = player().getDuration();
+        if (player().canSetEnding(position, duration)) setEnding(duration - position);
+    }
+
+    private void onEndingAdd() {
+        setEnding(Math.max(0, Math.max(0, mHistory.getEnding()) + 1000));
+    }
+
+    private void onEndingSub() {
+        setEnding(Math.max(0, Math.max(0, mHistory.getEnding()) - 1000));
+    }
+
+    private boolean onEndingReset() {
+        setEnding(History.AUTO_SKIP);
+        return true;
+    }
+
+    private void setEnding(long ending) {
+        mVod.setEnding(ending);
+        mBinding.control.action.ending.setText(endingText(ending));
+    }
+
+    private String endingText(long ending) {
+        return ending <= 0 ? getString(R.string.play_ed) : Util.timeMs(ending);
+    }
+
+    private void onPlayer() {
+        PlayerEngineDialog.show(this);
+        hideControl();
+    }
+
+    private void onDecoder() {
+        DecoderSettingDialog.create().show(this);
+        hideControl();
+    }
+
+    private void onTrack(View view) {
+        TrackDialog.create().type(Integer.parseInt(view.getTag().toString())).show(this);
+        hideControl();
+    }
+
+    private void onEdition() {
+        EditionDialog.create().player(player()).show(this);
+        hideControl();
+    }
+
+    private void onChapter() {
+        ChapterDialog.create().show(this);
+        hideControl();
+    }
+
+    private void onDiscMenu(View view) {
+        openDiscMenu();
+        hideControl();
+    }
+
+    private boolean onDiscMenuLong(View view) {
+        if (openDiscPopupMenu()) hideControl();
+        return true;
+    }
+
+    private void onDanmaku() {
+        DanmakuDialog.create().show(this);
+        hideControl();
+    }
+
+    private void onToggle() {
+        if (isVisible(mBinding.control.getRoot())) hideControl();
+        else showControl(getFocus2());
+    }
+
+    private void showProgress() {
+        mBinding.progress.getRoot().setVisibility(View.VISIBLE);
+        App.post(mR3, 0);
+        hideCenter();
+        hideError();
+    }
+
+    private void hideProgress() {
+        mBinding.progress.getRoot().setVisibility(View.GONE);
+        App.removeCallbacks(mR3);
+        Traffic.reset();
+    }
+
+    private void showError(String text) {
+        PlaybackAction.hideSpeedHint(mBinding.widget.message);
+        mBinding.widget.error.setVisibility(View.VISIBLE);
+        mBinding.widget.text.setText(text);
+        hideProgress();
+    }
+
+    private void hideError() {
+        mBinding.widget.error.setVisibility(View.GONE);
+        mBinding.widget.text.setText("");
+    }
+
+    private void showInfo() {
+        mBinding.widget.top.setVisibility(View.VISIBLE);
+        mBinding.widget.center.setVisibility(View.VISIBLE);
+        setSeekPreviewTime(mBinding.widget.duration, mBinding.widget.position, 0);
+    }
+
+    private void hideInfo() {
+        mBinding.widget.top.setVisibility(View.GONE);
+        mBinding.widget.center.setVisibility(View.GONE);
+    }
+
+    private void showControl(View view) {
+        mInput.cancelSeek();
+        updateDiscMenuVisibility();
+        mBinding.control.getRoot().setVisibility(View.VISIBLE);
+        view.requestFocus();
+        setR1Callback();
+    }
+
+    private void hideControl() {
+        mBinding.control.getRoot().setVisibility(View.GONE);
+        App.removeCallbacks(mR1);
+    }
+
+    private void hideCenter() {
+        mBinding.widget.statusIcon.setImageResource(R.drawable.ic_widget_play);
+        hideInfo();
+    }
+
+    private void setTraffic() {
+        Traffic.setSpeed(mBinding.progress.traffic);
+        App.post(mR3, 1000);
+    }
+
+    private void setR1Callback() {
+        if (isScrubbing()) return;
+        App.post(mR1, Constant.INTERVAL_HIDE);
+    }
+
+    @Override
+    protected void onScrubbingChanged(boolean scrubbing) {
+        if (scrubbing) App.removeCallbacks(mR1);
+        else if (isVisible(mBinding.control.getRoot())) setR1Callback();
+    }
+
+    private void setR2Callback() {
+        App.post(mR2, 500);
+    }
+
+    private void setArtwork(String url) {
+        mHistory.setVodPic(url);
+        setArtwork();
+    }
+
+    private void setArtwork() {
+        ImgUtil.load(this, mHistory.getVodPic(), mArtworkTarget);
+    }
+
+    private final CustomTarget<Drawable> mArtworkTarget = new CustomTarget<>() {
+        @Override
+        public void onResourceReady(@NonNull Drawable resource, @Nullable Transition<? super Drawable> transition) {
+            mBinding.player.setDefaultArtwork(resource);
+        }
+
+        @Override
+        public void onLoadFailed(@Nullable Drawable errorDrawable) {
+            mBinding.player.setDefaultArtwork(errorDrawable);
+        }
+
+        @Override
+        public void onLoadCleared(@Nullable Drawable placeholder) {
+            mBinding.player.setDefaultArtwork(null);
+        }
+    };
+
+    private void setPartAdapter() {
+        mPartAdapter.addAll(PartUtil.split(mHistory.getVodName()));
+        mBinding.part.setVisibility(View.VISIBLE);
+        setR2Callback();
+    }
+
+    private void saveHistory(boolean exit) {
+        if (!isWebPlaybackActive() && !isPlaybackCurrent()) return;
+        long position = getActivePlaybackPosition();
+        long duration = getActivePlaybackDuration();
+        if (mVod != null) mVod.saveHistory(exit, System.currentTimeMillis(), position, duration);
+    }
+
+    private void checkKeepImg() {
+        mBinding.keep.setCompoundDrawablesWithIntrinsicBounds(Keep.find(getHistoryKey()) == null ? R.drawable.ic_detail_keep_off : R.drawable.ic_detail_keep_on, 0, 0, 0);
+    }
+
+    private void createKeep() {
+        Keep keep = new Keep();
+        keep.setKey(getHistoryKey());
+        keep.setCid(VodConfig.getCid());
+        keep.setVodPic(mHistory.getVodPic());
+        keep.setVodName(mHistory.getVodName());
+        keep.setSiteName(getSite().getName());
+        keep.setCreateTime(System.currentTimeMillis());
+        keep.save();
+    }
+
+    private void updateKeep() {
+        Keep keep = Keep.find(getHistoryKey());
+        if (keep != null) {
+            keep.setVodName(mHistory.getVodName());
+            keep.setVodPic(mHistory.getVodPic());
+            keep.save();
+        }
+    }
+
+    private final PlaybackService.NavigationCallback mNavigationCallback = new PlaybackService.NavigationCallback() {
+
+        @Override
+        public Boolean isKept() {
+            return mHistory == null ? null : Keep.find(getHistoryKey()) != null;
+        }
+
+        @Override
+        public boolean onKeep() {
+            if (mHistory == null) return false;
+            VideoActivity.this.onKeep();
+            return true;
+        }
+
+        @Override
+        public void onSaveProgress() {
+            saveHistory(true);
+        }
+
+        @Override
+        public boolean onPush(String url) {
+            if (isFinishing() || isDestroyed()) return false;
+            mVod.redirectPush(url);
+            return true;
+        }
+
+        @Override
+        public boolean isExternalPlaybackActive() {
+            return isWebPlaybackActive();
+        }
+
+        @Override
+        public void onPlay() {
+            VideoActivity.this.onPlay();
+        }
+
+        @Override
+        public void onPause() {
+            VideoActivity.this.onPaused();
+        }
+
+        @Override
+        public void onNext() {
+            checkNext();
+        }
+
+        @Override
+        public void onPrev() {
+            checkPrev();
+        }
+
+        @Override
+        public void onStop() {
+            finish();
+        }
+
+        @Override
+        public void onReplay() {
+            VideoActivity.this.onReplay();
+        }
+    };
+
+    @Override
+    protected String getPlaybackKey() {
+        return getHistoryKey();
+    }
+
+    @Override
+    protected void onPrepare() {
+        setPlaybackMode();
+    }
+
+    @Override
+    protected void onDecodeChanged() {
+        setPlaybackMode();
+    }
+
+    @Override
+    protected void onTracksChanged() {
+        setTrackVisible();
+    }
+
+    @Override
+    protected void onMediaOptionsChanged() {
+        setMediaOptionVisible();
+    }
+
+    @Override
+    protected void onError(String msg) {
+        mVod.playbackError(msg);
+    }
+
+    @Override
+    protected void onReclaim() {
+        mVod.refresh();
+    }
+
+    @Override
+    public void onDiscMenuStateChanged(@NonNull DiscMenuState state) {
+        if (!isNativePlaybackCurrent()) return;
+        super.onDiscMenuStateChanged(state);
+        updateDiscMenuVisibility();
+        if (isDiscMenuTransition()) hideProgress();
+    }
+
+    private void updateDiscMenuVisibility() {
+        View button = mBinding.control.action.discMenu;
+        boolean focused = button.hasFocus();
+        boolean available = hasDiscMenu();
+        button.setVisibility(available ? View.VISIBLE : View.GONE);
+        if (!available && focused && mBinding.control.getRoot().getVisibility() == View.VISIBLE) mBinding.control.action.opening.requestFocus();
+    }
+
+    @Override
+    protected void onStateChanged(int state) {
+        mVod.onPlaybackState(state);
+        switch (state) {
+            case Player.STATE_BUFFERING:
+                if (isDiscMenuTransition()) hideProgress();
+                else showProgress();
+                mClock.setCallback(null);
+                break;
+            case Player.STATE_READY:
+                hideProgress();
+                player().reset();
+                mClock.setCallback(this);
+                break;
+            case Player.STATE_ENDED:
+                hideProgress();
+                if (isDiscMenuActive()) hideInfo();
+                mClock.setCallback(null);
+                if (isWebPlaybackActive()) onPlaybackEnded();
+                break;
+        }
+    }
+
+    @Override
+    protected void onPreloadError(Object tag) {
+        if (tag instanceof VodPlayRequest request) mVod.onPreloadError(request);
+    }
+
+    @Override
+    protected void onPreloadTransition(Object tag, long oldPositionMs, long oldDurationMs) {
+        mInput.cancelSeek();
+        if (tag instanceof VodPlayRequest request) mVod.onPreloadTransition(request, oldPositionMs, oldDurationMs);
+    }
+
+    @Override
+    protected void onPlaybackEnded() {
+        if (ExternalPlayback.returnsResult(getIntent())) {
+            externalPlaybackCompleted = true;
+            finish();
+            return;
+        }
+        mVod.playbackEnded();
+    }
+
+    @Override
+    public void finish() {
+        if (ExternalPlayback.returnsResult(getIntent())) ExternalPlayback.setResult(this, externalPlaybackCompleted ? getActivePlaybackDuration() : getActivePlaybackPosition(), externalPlaybackCompleted);
+        super.finish();
+    }
+
+    @Override
+    protected void onPlayingChanged(boolean isPlaying) {
+        mVod.onPlayingChanged(isPlaying && isPlayerPlaying());
+        // TV 端：播放开始后自动进入全屏，避免视频只显示在左上角预览窗
+        if (isPlaying && !autoFullscreenEntered && !isFullscreen()) {
+            autoFullscreenEntered = true;
+            enterFullscreen();
+        }
+        if (isDiscMenuActive()) {
+            hideInfo();
+        } else if (isPlaying) {
+            hideCenter();
+        } else if (isPaused() || isWebPlaybackActive()) {
+            if (isFullscreen()) showInfo();
+            else hideInfo();
+        }
+    }
+
+    @Override
+    public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+        if (!playWhenReady && isOwner()) mInput.cancelSeek();
+    }
+
+    @Override
+    public void onPositionDiscontinuity(Player.PositionInfo oldPosition, Player.PositionInfo newPosition, int reason) {
+        if (isPlaybackCurrent() && oldPosition.mediaItemIndex == newPosition.mediaItemIndex && (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)) mVod.onPlaybackSeek();
+    }
+
+    @Override
+    public void onTimeChanged(long time) {
+        if (!canTrackPlaybackProgress()) return;
+        long position = getPlayerPosition();
+        long duration = getPlayerDuration();
+        if (position < 0) return;
+        mVod.onTimeChanged(time, position, duration);
+        if (mHistory != null) SyncManager.setPlaying(mHistory.getVodName(), mHistory.getVodRemarks(), position);
+    }
+
+    /** 详情页「投屏」：把当前影片/集/进度发送到同账号的其它在线设备 */
+    private void onRemote() {
+        if (mHistory == null || TextUtils.isEmpty(mHistory.getVodName())) return;
+        History copy = mHistory.copy();
+        if (copy == null) copy = mHistory;
+        long position = getPlayerPosition();
+        if (position > 0) copy.setPosition(position);
+        RemoteDeviceDialog.show(this, copy, copy.getPosition());
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    public void onRefreshEvent(RefreshEvent event) {
+        if (isRedirect()) return;
+        if (event.getType() == RefreshEvent.Type.DETAIL) mVod.requestDetail();
+        else if (event.getType() == RefreshEvent.Type.PLAYER) mVod.refresh();
+        else if (event.getType() == RefreshEvent.Type.KEEP) checkKeepImg();
+        else if (event.getType() == RefreshEvent.Type.SUBTITLE) player().setSub(Sub.from(event.getPath()));
+        else if (event.getType() == RefreshEvent.Type.DANMAKU) player().setDanmaku(Danmaku.from(event.getPath()));
+    }
+
+    @Override
+    protected long startPositionMs() {
+        return mVod == null ? C.TIME_UNSET : mVod.startPositionMs();
+    }
+
+    @Override
+    protected boolean supportsWebSeek() {
+        return true;
+    }
+
+    @Override
+    protected void onWebProgressChanged(boolean visible) {
+        if (visible) showProgress();
+        else hideProgress();
+    }
+
+    @Override
+    protected void onWebPlaybackChanged(boolean active) {
+        PlaybackAction.setWebPlaybackMode(active, mBinding.control.action.player, mBinding.control.action.decoder, mBinding.control.action.reset, mBinding.control.action.replay, mBinding.control.action.repeat, mBinding.control.action.speed, mBinding.control.action.scale, mBinding.control.action.text, mBinding.control.action.audio, mBinding.control.action.video, mBinding.control.action.danmaku, mBinding.control.action.edition, mBinding.control.action.chapter, mBinding.control.action.opening, mBinding.control.action.ending);
+        if (!active) {
+            setPlaybackMode();
+            setTrackVisible();
+            setMediaOptionVisible();
+            mBinding.control.action.danmaku.setVisibility(DanmakuSetting.isLoad() ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    @Override
+    protected void onWebFullscreenChanged(boolean fullscreen) {
+        if (fullscreen) {
+            webFullscreen = !isFullscreen();
+            if (webFullscreen) enterFullscreen();
+        } else if (webFullscreen) {
+            webFullscreen = false;
+            if (isFullscreen()) exitFullscreen();
+        }
+    }
+
+    private void setTrackVisible() {
+        if (isWebPlaybackActive()) return;
+        PlaybackAction.setTracks(player(), mBinding.control.action.text, mBinding.control.action.audio, mBinding.control.action.video);
+    }
+
+    private void setMediaOptionVisible() {
+        if (isWebPlaybackActive()) return;
+        PlaybackAction.setMediaOptions(player(), mBinding.control.action.edition, mBinding.control.action.chapter);
+    }
+
+    @Override
+    public void onItemClick(Vod item) {
+        mVod.selectSource(item);
+    }
+
+    @Override
+    public void onParse(Parse item) {
+        mVod.selectParse(item);
+    }
+
+    private void onPaused() {
+        mInput.cancelSeek();
+        if (pauseWebPlayback()) return;
+        controller().pause();
+    }
+
+    private void onPlay() {
+        mInput.cancelSeek();
+        if (resumeWebPlayback()) return;
+        if (mHistory != null && isEnded() && !isDiscMenuActive() && !isIsoPlaybackOngoing()) controller().seekTo(mVod.openingPositionMs());
+        if (!player().isEmpty() && isIdle()) controller().prepare();
+        if (isEnded() && isIsoPlaybackOngoing()) controller().setPlayWhenReady(true);
+        else controller().play();
+    }
+
+    private boolean isPlayingForControls() {
+        if (isWebPlaybackActive()) return isWebPlaybackPlaying();
+        return player().isPlaying() || ((isDiscMenuActive() || (isEnded() && isIsoPlaybackOngoing())) && controller().getPlayWhenReady());
+    }
+
+    private boolean onSeekBack() {
+        mInput.cancelSeek();
+        controller().seekBack();
+        return true;
+    }
+
+    private boolean onSeekForward() {
+        mInput.cancelSeek();
+        controller().seekForward();
+        return true;
+    }
+
+    private boolean isFullscreen() {
+        return fullscreen;
+    }
+
+    private void setFullscreen(boolean fullscreen) {
+        this.fullscreen = fullscreen;
+    }
+
+    public boolean isUseParse() {
+        return useParse;
+    }
+
+    public void setUseParse(boolean useParse) {
+        this.useParse = useParse;
+    }
+
+    private View getFocus1() {
+        return mFocus1 == null || mFocus1.getVisibility() != View.VISIBLE ? mBinding.video : mFocus1;
+    }
+
+    private View getFocus2() {
+        return mFocus2 == null || !mFocus2.isAttachedToWindow() || mFocus2.getVisibility() != View.VISIBLE || mFocus2 == mBinding.control.action.opening || mFocus2 == mBinding.control.action.ending ? mBinding.control.action.next : mFocus2;
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        if (keyCode == KeyEvent.KEYCODE_MENU && KeyUtil.isActionDown(event)) mInput.cancelSeek();
+        boolean discMenuShortcut = keyCode == KeyEvent.KEYCODE_MEDIA_TOP_MENU || keyCode == KeyEvent.KEYCODE_TV_CONTENTS_MENU;
+        boolean discMenuNavigation = keyCode != KeyEvent.KEYCODE_MENU && isFullscreen() && isGone(mBinding.control.getRoot());
+        if ((discMenuShortcut || discMenuNavigation) && dispatchDiscMenuKey(event)) {
+            mInput.cancelSeek();
+            hideControl();
+            return true;
+        }
+        if (isFullscreen() && KeyUtil.isMenuKey(event)) onToggle();
+        if (isVisible(mBinding.control.getRoot())) setR1Callback();
+        if (isVisible(mBinding.control.getRoot())) mFocus2 = getCurrentFocus();
+        if (isFullscreen() && isGone(mBinding.control.getRoot()) && service() != null && mInput.onKeyEvent(event)) return true;
+        if (KeyUtil.isMediaFastForward(event)) return onSeekForward();
+        if (KeyUtil.isMediaRewind(event)) return onSeekBack();
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public void onSeeking(long time) {
+        mBinding.widget.center.setVisibility(View.VISIBLE);
+        setSeekPreviewTime(mBinding.widget.duration, mBinding.widget.position, time);
+        mBinding.widget.statusIcon.setImageResource(time > 0 ? R.drawable.ic_widget_forward : R.drawable.ic_widget_rewind);
+        hideProgress();
+    }
+
+    @Override
+    public void onSeekEnd(long time) {
+        if (seekTo(time)) hideCenter();
+    }
+
+    @Override
+    public void onSeekCancel() {
+        hideCenter();
+    }
+
+    @Override
+    public boolean onSpeedPressStart() {
+        if (!player().isPlaying()) return false;
+        return PlaybackAction.startSpeedPress(player(), mBinding.widget.message);
+    }
+
+    @Override
+    public void onSpeedPressEnd() {
+        PlaybackAction.endSpeedPress(player(), mBinding.widget.message);
+    }
+
+    @Override
+    public void onKeyUp() {
+        long position = player().getPosition();
+        long duration = player().getDuration();
+        if (player().canSetOpening(position, duration)) showControl(mBinding.control.action.opening);
+        else if (player().canSetEnding(position, duration)) showControl(mBinding.control.action.ending);
+        else showControl(getFocus2());
+    }
+
+    @Override
+    public void onKeyDown() {
+        showControl(getFocus2());
+    }
+
+    @Override
+    public void onKeyCenter() {
+        if (isPlayingForControls()) onPaused();
+        else if (!isWebPlaybackActive() && player().isEmpty()) onRefresh();
+        else onPlay();
+        hideControl();
+    }
+
+    @Override
+    public void onSingleTap() {
+        if (isFullscreen()) onToggle();
+    }
+
+    @Override
+    public void onDoubleTap() {
+        if (isFullscreen()) onKeyCenter();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode == RESULT_OK && requestCode == 1001) PlaybackIntent.onExternalResult(data, service()::dispatchNext, controller()::seekTo);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        mClock.stop().start();
+    }
+
+    @Override
+    protected void onStop() {
+        mInput.cancelSeek();
+        super.onStop();
+        saveHistory(false);
+        if (PlayerSetting.isBackgroundOff()) mClock.stop();
+    }
+
+    @Override
+    protected void onBackInvoked() {
+        if (handleWebViewNavigation()) {
+            return;
+        } else if (isVisible(mBinding.control.getRoot())) {
+            hideControl();
+        } else if (handleDiscMenuBack()) {
+            return;
+        } else if (isVisible(mBinding.widget.center)) {
+            mInput.cancelSeek();
+            hideCenter();
+        } else if (isFullscreen()) {
+            exitFullscreen();
+        } else {
+            mViewModel.stopSearch();
+            if (isTaskRoot()) startActivity(new Intent(this, HomeActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            super.onBackInvoked();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        mInput.cancelSeek();
+        mClock.release();
+        saveHistory(true);
+        if (mVod != null) mVod.shutdown();
+        DanmakuApi.cancel();
+        RefreshEvent.keep();
+        App.removeCallbacks(mR1, mR2, mR3, mR4);
+        super.onDestroy();
+    }
+}

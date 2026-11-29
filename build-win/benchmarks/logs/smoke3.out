@@ -1,0 +1,8 @@
+HOME {"cards":162,"imgs":163,"loaded":19,"broken":0,"title":"四叶草TV"}
+SEARCH {"cards":4,"progress":"共 4 部结果","empty":false}
+DETAIL {"open":true,"title":"流浪地球","lines":4,"eps":1,"lineStatus":"4 条线路","epStatus":"1 集 · ukyun","pic":0,"picSrc":"http://tauri.localhost/","picDone":true}
+PLAY {"ttff_ms":21565,"t":0.89941,"rs":4,"paused":false,"w":1282,"h":502,"err":null}
+ADVANCING {"before":0.89941,"after":6.182862,"paused":false}
+EP_SWITCH single episode, skipped
+LINE_SWITCH {"lines":4,"ttff_ms":8529,"t":7.744361,"w":1282,"err":null,"line":"ukm3u8"}
+JS_ERRORS []

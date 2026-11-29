@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="exo_controls_playback_speeds">
+    <item>0.25x</item>
+    <item>0.5x</item>
+    <item>0.75x</item>
+    <item>Normal</item>
+    <item>1.25x</item>
+    <item>1.5x</item>
+    <item>2x</item>
+  </string-array>
+    <plurals xmlns:ns0="urn:oasis:names:tc:xliff:document:1.2" name="exo_controls_fastforward_by_amount_description">
+    <item quantity="one">Fast forward <ns0:g example="1" id="fastforward_amount">%d</ns0:g> second</item>
+    <item quantity="other">Fast forward <ns0:g example="30" id="fastforward_amount">%d</ns0:g> seconds</item>
+  </plurals>
+    <plurals xmlns:ns0="urn:oasis:names:tc:xliff:document:1.2" name="exo_controls_rewind_by_amount_description">
+    <item quantity="one">Rewind <ns0:g example="1" id="rewind_amount">%d</ns0:g> second</item>
+    <item quantity="other">Rewind <ns0:g example="30" id="rewind_amount">%d</ns0:g> seconds</item>
+  </plurals>
+    <string name="exo_controls_cc_disabled_description">Enable subtitles</string>
+    <string name="exo_controls_cc_enabled_description">Disable subtitles</string>
+    <string name="exo_controls_fastforward_description">Fast forward</string>
+    <string name="exo_controls_fullscreen_enter_description">Enter fullscreen</string>
+    <string name="exo_controls_fullscreen_exit_description">Exit fullscreen</string>
+    <string name="exo_controls_hide">Hide player controls</string>
+    <string name="exo_controls_next_description">Next</string>
+    <string name="exo_controls_overflow_hide_description">Hide additional settings</string>
+    <string name="exo_controls_overflow_show_description">Show additional settings</string>
+    <string name="exo_controls_pause_description">Pause</string>
+    <string name="exo_controls_play_description">Play</string>
+    <string name="exo_controls_playback_speed">Speed</string>
+    <string name="exo_controls_previous_description">Previous</string>
+    <string name="exo_controls_repeat_all_description">Current mode: Repeat all. Toggle repeat mode.</string>
+    <string name="exo_controls_repeat_off_description">Current mode: Repeat none. Toggle repeat mode.</string>
+    <string name="exo_controls_repeat_one_description">Current mode: Repeat one. Toggle repeat mode.</string>
+    <string name="exo_controls_rewind_description">Rewind</string>
+    <string name="exo_controls_seek_bar_description">Playback progress</string>
+    <string name="exo_controls_settings_description">Settings</string>
+    <string name="exo_controls_show">Show player controls</string>
+    <string name="exo_controls_shuffle_off_description">Enable shuffle mode</string>
+    <string name="exo_controls_shuffle_on_description">Disable shuffle mode</string>
+    <string name="exo_controls_stop_description">Stop</string>
+    <string name="exo_controls_vr_description">VR mode</string>
+    <string xmlns:ns0="urn:oasis:names:tc:xliff:document:1.2" name="exo_item_list"><ns0:g example="apple, pear" id="list">%1$s</ns0:g>, <ns0:g example="banana" id="item">%2$s</ns0:g></string>
+    <string xmlns:ns0="urn:oasis:names:tc:xliff:document:1.2" name="exo_track_bitrate"><ns0:g example="5.2" id="bitrate">%1$.2f</ns0:g> Mbps</string>
+    <string name="exo_track_mono">Mono</string>
+    <string xmlns:ns0="urn:oasis:names:tc:xliff:document:1.2" name="exo_track_resolution"><ns0:g example="1024" id="width">%1$d</ns0:g> × <ns0:g example="768" id="height">%2$d</ns0:g></string>
+    <string name="exo_track_role_alternate">Alternate</string>
+    <string name="exo_track_role_closed_captions">CC</string>
+    <string name="exo_track_role_commentary">Commentary</string>
+    <string name="exo_track_role_supplementary">Supplementary</string>
+    <string name="exo_track_selection_auto">Auto</string>
+    <string name="exo_track_selection_none">None</string>
+    <string name="exo_track_selection_title_audio">Audio</string>
+    <string name="exo_track_stereo">Stereo</string>
+    <string name="exo_track_surround">Surround sound</string>
+    <string name="exo_track_surround_5_point_1">5.1 surround sound</string>
+    <string name="exo_track_surround_7_point_1">7.1 surround sound</string>
+    <string name="exo_track_unknown">Unknown</string>
+    <string xmlns:ns0="urn:oasis:names:tc:xliff:document:1.2" name="exo_track_unknown_name">Unknown (<ns0:g example="Frengligian" id="name">%1$s</ns0:g>)</string>
+    <color name="exo_chapter_bubble_background">#CC000000</color>
+</resources>

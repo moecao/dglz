@@ -1,0 +1,14 @@
+page found about:blank
+raw result {"result":{"type":"string","value":"[{\"k\":\"deviceInfo\",\"t0\":53,\"ms\":9},{\"k\":\"getState\",\"t0\":55,\"ms\":23},{\"k\":\"configMirrors\",\"t0\":78,\"ms\":3},{\"k\":\"loadConfig\",\"t0\":83,\"ms\":2472,\"ok\":true},{\"k\":\"listSites\",\"t0\":2556,\"ms\":2},{\"k\":\"aggregateHome\",\"t0\":255
+state "object tl=object"
+entries 10
+    53      9ms deviceInfo  
+    55     23ms getState  
+    78      3ms configMirrors  
+    83   2472ms loadConfig ok=true 
+  2556      2ms listSites  
+  2558  16015ms aggregateHome ok=true n=0
+  2559   5004ms aggregateQuickHome ok=false 
+ 18574   3720ms aggregateList ok=true n=140
+ 18576      5ms deviceInfo  
+ 18581   7625ms updateCheck ok=true 
