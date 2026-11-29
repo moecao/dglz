@@ -317,6 +317,7 @@ async fn heartbeat() {
         let win = APP.get().and_then(|a| a.get_webview_window("main"));
         match win {
             Some(w) => {
+                #[cfg(desktop)]
                 let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
@@ -368,7 +369,7 @@ pub fn ipc_state_set(patch: &Value) -> Value {
         schedule_upload();
     }
     if let Some(top) = patch["preferences"]["alwaysOnTop"].as_bool() {
-        if let Some(w) = APP.get().and_then(|a| a.get_webview_window("main")) { let _ = w.set_always_on_top(top); }
+        if let Some(w) = APP.get().and_then(|a| a.get_webview_window("main")) { #[cfg(desktop)] let _ = w.set_always_on_top(top); #[cfg(mobile)] let _ = (&w, top); }
     }
     st
 }
