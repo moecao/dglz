@@ -34,6 +34,8 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "四叶草TV $TAG" --notes "自动构建：Windows / macOS / Android" --target "${{ github.sha }}"
           fi
+          # 重跑时清掉同名旧资产，避免 already_exists
+          for aid in $(gh api repos/${{ github.repository }}/releases/tags/"$TAG" --jq ".assets[].id"); do gh api -X DELETE repos/${{ github.repository }}/releases/assets/$aid || true; done  # Delete old assets
           id=$(gh api repos/${{ github.repository }}/releases/tags/"$TAG" --jq .id)
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
