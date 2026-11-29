@@ -159,7 +159,15 @@ jobs:
           [ -d src-tauri/gen/android ] || cargo tauri android init
       - name: Build APK
         working-directory: ${{ env.APP_DIR }}
-        run: cargo tauri android build --apk
+        run: |
+          set +e
+          cargo tauri android build --apk --target aarch64 2>&1 | tee /tmp/android-build.log
+          rc=${PIPESTATUS[0]}
+          if [ $rc -ne 0 ]; then
+            grep -nE 'error|Error|FAILED|failed' /tmp/android-build.log | head -15 | while IFS= read -r l; do echo "::error::${l:0:400}"; done
+            tail -n 25 /tmp/android-build.log | while IFS= read -r l; do echo "::warning::${l:0:400}"; done
+          fi
+          exit $rc
       - name: Sign APK (optional)
         env:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
