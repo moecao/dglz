@@ -107,6 +107,19 @@ jobs:
           workspaces: ${{ env.APP_DIR }}/src-tauri
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
+      - name: Pre-build Linux (surface errors)
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          NO_STRIP: true
+        run: |
+          set +e
+          cargo tauri build --bundles appimage,deb,rpm 2>&1 | tee /tmp/linux-build.log
+          rc=${PIPESTATUS[0]}
+          if [ $rc -ne 0 ]; then
+            grep -nE 'error|Error|failed|FAILED' /tmp/linux-build.log | head -15 | while IFS= read -r l; do echo "::error::${l:0:400}"; done
+            tail -n 25 /tmp/linux-build.log | while IFS= read -r l; do echo "::warning::${l:0:400}"; done
+          fi
+          exit 0
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
