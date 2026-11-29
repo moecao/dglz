@@ -113,7 +113,7 @@ jobs:
           NO_STRIP: true
         run: |
           set +e
-          cargo tauri build --bundles appimage,deb,rpm 2>&1 | tee /tmp/linux-build.log
+          cargo tauri build --bundles appimage,deb 2>&1 | tee /tmp/linux-build.log
           rc=${PIPESTATUS[0]}
           if [ $rc -ne 0 ]; then
             msg=$(grep -vE '^\s*(Compiling|Downloaded|Downloading|Fresh|Checking)' /tmp/linux-build.log | grep -vE '^\s*$' | tail -n 40 | cut -c1-300 | awk '{printf "%s%%0A", $0}')
@@ -128,7 +128,7 @@ jobs:
           projectPath: ${{ env.APP_DIR }}
           tauriScript: cargo tauri
           releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: --bundles appimage,deb,rpm
+          args: --bundles appimage,deb
 
   # 仅当存在 src-tauri/src/lib.rs（已完成移动端入口改造）时才会运行
   check-android:
