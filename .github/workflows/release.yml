@@ -1,0 +1,155 @@
+name: Build & Release
+
+# 推送形如 v6.1.4 的标签即自动编译 Windows / macOS / Android 并发布到 Releases
+# 也可在 Actions 页面手动运行（需填写标签名）
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release 标签，例如 v6.1.4'
+        required: true
+        default: 'v6.1.4'
+
+permissions:
+  contents: write
+
+env:
+  APP_DIR: build-win/SiyecaoTV-Rust
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.rel.outputs.id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create or reuse release
+        id: rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "四叶草TV $TAG" --notes "自动构建：Windows / macOS / Android" --target "${{ github.sha }}"
+          fi
+          id=$(gh api repos/${{ github.repository }}/releases/tags/"$TAG" --jq .id)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: create-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.APP_DIR }}/src-tauri
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version "^2" --locked
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: ${{ env.APP_DIR }}
+          tauriScript: cargo tauri
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          args: --bundles nsis
+
+  macos:
+    needs: create-release
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.APP_DIR }}/src-tauri
+          key: ${{ matrix.target }}
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Generate macOS icons (.icns)
+        working-directory: ${{ env.APP_DIR }}/src-tauri
+        run: cargo tauri icon assets/icon.png --output icons-gen
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: ${{ env.APP_DIR }}
+          tauriScript: cargo tauri
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          args: >-
+            --target ${{ matrix.target }}
+            --bundles dmg
+            --config '{"bundle":{"icon":["icons-gen/icon.icns","icons-gen/icon.png"]}}'
+
+  # 仅当存在 src-tauri/src/lib.rs（已完成移动端入口改造）时才会运行
+  check-android:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.chk.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: chk
+        run: |
+          if [ -f "$APP_DIR/src-tauri/src/lib.rs" ]; then echo ready=true >> "$GITHUB_OUTPUT"; else echo ready=false >> "$GITHUB_OUTPUT"; fi
+
+  android:
+    needs: [create-release, check-android]
+    if: needs.check-android.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install NDK
+        run: |
+          sdkmanager "ndk;27.0.12077973"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.APP_DIR }}/src-tauri
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Init Android project
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          [ -d src-tauri/gen/android ] || cargo tauri android init
+      - name: Build APK
+        working-directory: ${{ env.APP_DIR }}
+        run: cargo tauri android build --apk
+      - name: Sign APK (optional)
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          apk=$(find "$APP_DIR/src-tauri/gen/android" -name '*.apk' | head -1)
+          [ -n "$apk" ] || { echo 'no apk found'; exit 1; }
+          out="SiyecaoTV_${TAG}_android.apk"
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > ks.jks
+            bt=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+            $bt/zipalign -f -p 4 "$apk" aligned.apk
+            $bt/apksigner sign --ks ks.jks --ks-pass pass:"$KS_PASS" --ks-key-alias "$KS_ALIAS" --out "$out" aligned.apk
+          else
+            cp "$apk" "$out"
+            echo '::warning::未配置签名密钥，APK 未签名，无法直接安装'
+          fi
+      - name: Upload APK to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$TAG" "SiyecaoTV_${TAG}_android.apk" --clobber
