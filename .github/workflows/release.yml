@@ -116,8 +116,8 @@ jobs:
           cargo tauri build --bundles appimage,deb,rpm 2>&1 | tee /tmp/linux-build.log
           rc=${PIPESTATUS[0]}
           if [ $rc -ne 0 ]; then
-            grep -nE 'error|Error|failed|FAILED' /tmp/linux-build.log | head -15 | while IFS= read -r l; do echo "::error::${l:0:400}"; done
-            tail -n 25 /tmp/linux-build.log | while IFS= read -r l; do echo "::warning::${l:0:400}"; done
+            msg=$(grep -vE '^\s*(Compiling|Downloaded|Downloading|Fresh|Checking)' /tmp/linux-build.log | grep -vE '^\s*$' | tail -n 40 | cut -c1-300 | awk '{printf "%s%%0A", $0}')
+            echo "::error title=linux-build-failed::${msg}"
           fi
           exit 0
       - uses: tauri-apps/tauri-action@v0
