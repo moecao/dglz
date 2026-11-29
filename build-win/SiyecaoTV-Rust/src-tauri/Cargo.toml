@@ -4,6 +4,10 @@ version = "6.1.4"
 edition = "2021"
 description = "四叶草TV Windows 客户端 (Rust/Tauri)"
 
+[lib]
+name = "siyecao_tv_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
