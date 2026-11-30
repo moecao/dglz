@@ -2,6 +2,7 @@ name: Build & Release
 
 # 推送形如 v6.1.4 的标签即自动编译 Windows / macOS / Linux / Android 并发布到 Releases
 # 也可在 Actions 页面手动运行（需填写标签名）
+# 源码目录：SiyecaoTV-Cross（基于 SiyecaoTV-Rust 的 Rust/Tauri 跨平台改造版）
 on:
   push:
     tags: ['v*']
@@ -16,7 +17,7 @@ permissions:
   contents: write
 
 env:
-  APP_DIR: build-win/SiyecaoTV-Rust
+  APP_DIR: SiyecaoTV-Cross
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
@@ -32,10 +33,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "四叶草TV $TAG" --notes "自动构建：Windows / macOS / Android" --target "${{ github.sha }}"
+            gh release create "$TAG" --title "四叶草TV $TAG" --notes "自动构建：Windows / macOS / Linux / Android（基于最新 Rust/Tauri 跨平台代码）" --target "${{ github.sha }}"
           fi
           # 重跑时清掉同名旧资产，避免 already_exists
-          for aid in $(gh api repos/${{ github.repository }}/releases/tags/"$TAG" --jq ".assets[].id"); do gh api -X DELETE repos/${{ github.repository }}/releases/assets/$aid || true; done  # Delete old assets
+          for aid in $(gh api repos/${{ github.repository }}/releases/tags/"$TAG" --jq ".assets[].id"); do gh api -X DELETE repos/${{ github.repository }}/releases/assets/$aid || true; done
           id=$(gh api repos/${{ github.repository }}/releases/tags/"$TAG" --jq .id)
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
@@ -100,7 +101,7 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf rpm
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
@@ -130,20 +131,8 @@ jobs:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: --bundles appimage,deb
 
-  # 仅当存在 src-tauri/src/lib.rs（已完成移动端入口改造）时才会运行
-  check-android:
-    runs-on: ubuntu-latest
-    outputs:
-      ready: ${{ steps.chk.outputs.ready }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: chk
-        run: |
-          if [ -f "$APP_DIR/src-tauri/src/lib.rs" ]; then echo ready=true >> "$GITHUB_OUTPUT"; else echo ready=false >> "$GITHUB_OUTPUT"; fi
-
   android:
-    needs: [create-release, check-android]
-    if: needs.check-android.outputs.ready == 'true'
+    needs: create-release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -160,7 +149,7 @@ jobs:
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: ${{ env.APP_DIR }}/src-tauri
@@ -168,8 +157,15 @@ jobs:
         run: cargo install tauri-cli --version "^2" --locked
       - name: Init Android project
         working-directory: ${{ env.APP_DIR }}
+        run: cargo tauri android init
+      - name: Apply Android customizations
+        working-directory: ${{ env.APP_DIR }}
         run: |
-          [ -d src-tauri/gen/android ] || cargo tauri android init
+          # 用定制文件覆盖 tauri android init 生成的默认文件（权限 / WakeLock Activity / 全屏主题）
+          cp -f android-overlay/app/src/main/AndroidManifest.xml src-tauri/gen/android/app/src/main/AndroidManifest.xml
+          mkdir -p src-tauri/gen/android/app/src/main/java/com/siyecao/tv
+          cp -f android-overlay/app/src/main/java/com/siyecao/tv/MainActivity.java src-tauri/gen/android/app/src/main/java/com/siyecao/tv/MainActivity.java
+          cp -f android-overlay/app/src/main/res/values/styles.xml src-tauri/gen/android/app/src/main/res/values/styles.xml
       - name: Build APK
         working-directory: ${{ env.APP_DIR }}
         run: |

@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>四叶草TV</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <div id="nav-edge" aria-hidden="true"></div>
+    <header class="topbar">
+      <div class="brand">
+        <div class="clover" aria-hidden="true">
+          <i></i><i></i><i></i><i></i>
+        </div>
+        <div class="brand-text">
+          <strong>四叶草TV</strong>
+          <span id="brand-sub">正在加载配置…</span>
+        </div>
+      </div>
+      <nav class="tabs">
+        <button class="tab active" data-page="home">首页</button>
+        <button class="tab" data-page="live">直播</button>
+        <button class="tab" data-page="library">收藏</button>
+        <button class="tab" data-page="settings">设置</button>
+      </nav>
+      <div class="searchbox">
+        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+          <circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/>
+          <path d="M15.5 15.5 L21 21" stroke="currentColor" stroke-width="2"/>
+        </svg>
+        <input id="search-input" type="search" placeholder="搜索全网影视，回车开始" autocomplete="off" />
+        <button id="search-clear" class="icon-btn hidden" title="清空搜索">×</button>
+      </div>
+      <button id="nav-pin" class="btn ghost small-btn" title="固定导航栏（关闭后自动隐藏，鼠标移到顶边呼出）">📌</button>
+      <button id="top-ontop" class="btn ghost small-btn ontop-btn" title="窗口始终显示在最前">置顶</button>
+    </header>
+
+    <main>
+      <section id="page-home" class="page active">
+        <div class="page-pad">
+          <section id="continue-section" class="block hidden">
+            <div class="section-head">
+              <h2>继续观看</h2>
+              <span id="continue-count" class="muted"></span>
+              <button id="continue-clear" class="btn ghost small-btn" title="清空全部播放记录">清空记录</button>
+            </div>
+            <div id="continue-row" class="hrow"></div>
+          </section>
+
+          <section id="search-section" class="block hidden">
+            <div class="section-head">
+              <h2 id="search-title">搜索结果</h2>
+              <span id="search-progress" class="muted"></span>
+            </div>
+            <div id="search-grid" class="grid"></div>
+            <div id="search-empty" class="empty hidden">
+              <div class="empty-icon">空</div>
+              <p>没有找到相关影视</p>
+            </div>
+          </section>
+
+          <section id="latest-section" class="block hidden">
+            <div class="section-head">
+              <h2>最新上架</h2>
+              <span id="latest-site" class="muted"></span>
+            </div>
+            <div id="latest-grid" class="grid"></div>
+          </section>
+
+          <section id="category-section" class="block hidden">
+            <div class="section-head">
+              <h2>分类浏览</h2>
+              <span id="category-site" class="muted"></span>
+            </div>
+            <div id="site-chips" class="chips site-chips"></div>
+            <div id="category-chips" class="chips"></div>
+            <div id="category-grid" class="grid"></div>
+            <div id="category-more-wrap" class="more-wrap hidden">
+              <button id="category-more" class="btn ghost">加载更多</button>
+            </div>
+          </section>
+
+          <section id="aggregate-section" class="block hidden">
+            <div class="section-head">
+              <h2>聚合首页</h2>
+              <span id="aggregate-source" class="muted"></span>
+            </div>
+            <div id="aggregate-chips" class="chips"></div>
+            <div id="aggregate-grid" class="grid"></div>
+            <div id="aggregate-more-wrap" class="more-wrap hidden">
+              <span id="aggregate-more-loading" class="more-auto muted hidden"><span class="spinner small"></span>正在加载更多…</span>
+              <button id="aggregate-more" class="btn ghost hidden">加载更多</button>
+            </div>
+          </section>
+
+          <section id="douban-section" class="block hidden">
+            <div class="section-head">
+              <h2>豆瓣目录</h2>
+              <span id="douban-source" class="muted"></span>
+            </div>
+            <div id="douban-chips" class="chips"></div>
+            <div id="douban-grid" class="grid"></div>
+            <div id="douban-more-wrap" class="more-wrap hidden">
+              <button id="douban-more" class="btn ghost">加载更多</button>
+            </div>
+          </section>
+
+          <div id="home-loading" class="loading-block">
+            <div class="spinner"></div>
+            <p id="home-loading-text">正在连接内置源…</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="page-live" class="page">
+        <div class="page-pad">
+          <div class="section-head page-head">
+            <div>
+              <h1>电视直播</h1>
+              <span id="live-sub" class="muted">正在加载直播源…</span>
+            </div>
+            <button id="live-refresh" class="btn ghost">刷新</button>
+          </div>
+          <div id="live-loading" class="loading-block">
+            <div class="spinner"></div>
+            <p>正在加载直播源…</p>
+          </div>
+          <div id="live-body" class="live-body hidden">
+            <aside class="live-groups">
+              <div id="live-group-list"></div>
+            </aside>
+            <div class="live-panel">
+              <input id="live-filter" class="filter-input" type="search" placeholder="筛选频道" />
+              <div id="live-grid" class="grid live-grid"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="page-library" class="page">
+        <div class="page-pad">
+          <div class="section-head page-head">
+            <div>
+              <h1>我的片库</h1>
+              <span id="library-sub" class="muted"></span>
+            </div>
+            <div class="seg">
+              <button class="seg-btn active" data-lib="favorites">收藏</button>
+              <button class="seg-btn" data-lib="history">历史</button>
+            </div>
+            <button id="library-clear" class="btn ghost small-btn">清空收藏</button>
+          </div>
+          <div id="library-grid" class="grid"></div>
+          <div id="library-empty" class="empty hidden">
+            <div class="empty-icon">空</div>
+            <p>这里还没有内容</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="page-settings" class="page">
+        <div class="page-pad settings-pad">
+          <div class="section-head page-head">
+            <div>
+              <h1>设置</h1>
+              <span class="muted">配置源、过滤与播放偏好</span>
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <h3>首页</h3>
+            <label class="radio-row">
+              <input type="radio" name="home-mode" value="aggregate" />
+              <span>聚合首页（默认 · 全源分类与封面影片，无需预搜索）</span>
+            </label>
+            <label class="radio-row">
+              <input type="radio" name="home-mode" value="douban" />
+              <span>豆瓣首页</span>
+            </label>
+            <label class="radio-row">
+              <input type="radio" name="home-mode" value="config" />
+              <span>配置源首页</span>
+            </label>
+          </div>
+
+          <div class="settings-card">
+            <h3>配置源</h3>
+            <label class="radio-row">
+              <input type="radio" name="config-mode" value="mirror" />
+              <span>内置智能源（多个镜像自动切换）</span>
+            </label>
+            <label class="radio-row">
+              <input type="radio" name="config-mode" value="custom" />
+              <span>自定义配置源</span>
+            </label>
+            <div id="custom-config-row" class="custom-row">
+              <input id="custom-config-url" class="text-input" type="text" placeholder="https://… 或本地 JSON 路径" />
+              <button id="pick-config" class="btn ghost">选择文件</button>
+              <button id="reload-config" class="btn primary">重新加载</button>
+            </div>
+            <p id="config-status" class="muted small"></p>
+            <div id="mirror-box">
+              <p class="muted small">配置镜像（点击切换）</p>
+              <div id="mirror-list" class="mirror-list"></div>
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <h3>账号与跨端播放</h3>
+            <div id="sync-logged-out">
+              <div class="custom-row">
+                <input id="sync-username" class="text-input" type="text" placeholder="用户名" />
+                <input id="sync-password" class="text-input" type="password" placeholder="密码（至少 4 位）" />
+              </div>
+              <div class="btn-row">
+                <button id="sync-login" class="btn primary">登录</button>
+                <button id="sync-register" class="btn ghost">注册</button>
+              </div>
+            </div>
+            <div id="sync-logged-in" class="hidden">
+              <p class="muted small">已登录：<span id="sync-user"></span></p>
+              <p class="muted small">本机设备：<span id="sync-device-name"></span> · win</p>
+              <div class="btn-row">
+                <button id="sync-logout" class="btn ghost">退出登录</button>
+              </div>
+            </div>
+            <p id="sync-status" class="muted small"></p>
+            <p class="muted small">登录同一账号后，可在影片详情页把当前视频推送到其它在线设备继续播放。</p>
+          </div>
+
+          <div class="settings-card">
+            <h3>内容与播放</h3>
+            <label class="switch-row">
+              <span>启用弹幕（B 站匹配）</span>
+              <input id="set-danmaku" type="checkbox" class="switch" />
+            </label>
+            <label class="switch-row">
+              <span>弹幕字号</span>
+              <input id="set-danmaku-size" type="range" min="14" max="34" step="1" />
+            </label>
+            <label class="switch-row">
+              <span>弹幕不透明度</span>
+              <input id="set-danmaku-opacity" type="range" min="0.2" max="1" step="0.05" />
+            </label>
+          </div>
+
+          <div class="settings-card">
+            <h3>站点</h3>
+            <div id="site-list" class="site-list"></div>
+          </div>
+
+          <div class="settings-card">
+            <h3>数据</h3>
+            <div class="btn-row">
+              <button id="clear-history" class="btn danger">清空观看历史</button>
+              <button id="clear-favorites" class="btn ghost">清空收藏</button>
+            </div>
+            <p class="muted small">观看记录与收藏保存在本机，不上传。</p>
+          </div>
+
+          <div class="settings-card">
+            <h3>版本更新</h3>
+            <p id="update-status" class="muted small">当前版本 <span id="update-current"></span> · 更新来自四叶草自有发布仓库</p>
+            <div class="btn-row">
+              <button id="update-check" class="btn ghost">检查更新</button>
+              <button id="update-download" class="btn primary hidden">下载更新</button>
+            </div>
+            <p id="update-notes" class="muted small"></p>
+          </div>
+
+          <div class="settings-card">
+            <h3>打赏作者</h3>
+            <p class="muted small">如果这个客户端帮到了你，可以扫码打赏支持一下作者，感谢你的支持。</p>
+            <div class="donate-box">
+              <img src="assets/donate_qr.png" alt="打赏二维码" />
+            </div>
+            <p class="muted small center">微信 / 支付宝 扫码</p>
+          </div>
+
+          <div class="settings-card about">
+            <h3>关于</h3>
+            <p class="muted small">四叶草TV Windows 客户端 · <span id="version-text"></span></p>
+            <p class="muted small">本站不内置、不分发任何影视内容，接口均来自用户自行填写或公开的第三方站点。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 详情 -->
+  <div id="detail" class="overlay hidden">
+    <div class="detail-card">
+      <button id="detail-close" class="close-btn" title="关闭">×</button>
+      <div class="detail-head">
+        <div class="detail-poster"><img id="detail-pic" alt="" /><div class="poster-fallback">无封面</div></div>
+        <div class="detail-info">
+          <h1 id="detail-title"></h1>
+          <p id="detail-meta" class="muted"></p>
+          <div class="detail-actions">
+            <button id="detail-play" class="btn primary">立即播放</button>
+            <button id="detail-remote" class="btn ghost">在其它设备播放</button>
+            <button id="detail-fav" class="btn ghost">收藏</button>
+          </div>
+          <p id="detail-content" class="detail-content"></p>
+        </div>
+      </div>
+      <div class="detail-body">
+        <div class="section-head small-head">
+          <h2>线路</h2>
+          <span id="detail-line-status" class="muted"></span>
+        </div>
+        <div id="detail-lines" class="chips"></div>
+        <div class="section-head small-head">
+          <h2>选集</h2>
+          <span id="detail-ep-status" class="muted"></span>
+        </div>
+        <div id="detail-episodes" class="episodes"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 选择投屏设备 -->
+  <div id="device-dialog" class="overlay hidden">
+    <div class="detail-card device-card">
+      <button id="device-close" class="close-btn" title="关闭">×</button>
+      <h1>选择播放设备</h1>
+      <p class="muted small">只显示同账号且在线（20 秒内有心跳）的设备</p>
+      <div id="device-list" class="device-list"></div>
+    </div>
+  </div>
+
+  <!-- 播放器 -->
+  <div id="player" class="player hidden">
+    <video id="video" playsinline></video>
+    <canvas id="danmaku-canvas"></canvas>
+    <div id="player-top" class="player-top">
+      <button id="player-back" class="icon-btn big" title="返回">←</button>
+      <div class="player-title">
+        <strong id="player-title-text"></strong>
+        <span id="player-sub" class="muted"></span>
+      </div>
+      <div class="player-top-right">
+        <span id="player-line-name" class="pill"></span>
+        <button id="player-lines-btn" class="btn ghost small-btn">线路</button>
+        <button id="player-eps-btn" class="btn ghost small-btn">选集</button>
+        <button id="player-danmaku-btn" class="btn ghost small-btn">弹幕</button>
+        <button id="player-ontop" class="btn ghost small-btn ontop-btn" title="窗口始终显示在最前">置顶</button>
+      </div>
+    </div>
+    <div id="player-status" class="player-status hidden">
+      <div class="spinner"></div>
+      <p id="player-status-text">正在解析播放地址…</p>
+    </div>
+    <div id="player-controls" class="player-controls">
+      <div class="progress-row">
+        <span id="time-current" class="time">00:00</span>
+        <input id="seek" type="range" min="0" max="1000" value="0" step="1" />
+        <span id="time-total" class="time">00:00</span>
+      </div>
+      <div class="control-row">
+        <div class="control-left">
+          <button id="btn-prev" class="icon-btn" title="上一集">⏮</button>
+          <button id="btn-back30" class="icon-btn" title="快退 30 秒">↺30</button>
+          <button id="btn-play" class="icon-btn play" title="播放/暂停">▶</button>
+          <button id="btn-fwd30" class="icon-btn" title="快进 30 秒">↻30</button>
+          <button id="btn-next" class="icon-btn" title="下一集">⏭</button>
+          <button id="btn-mute" class="icon-btn" title="静音">音</button>
+          <input id="volume" type="range" min="0" max="1" step="0.05" value="1" />
+        </div>
+        <div class="control-right">
+          <span id="player-buffer" class="muted small"></span>
+          <button id="btn-fullscreen" class="icon-btn" title="全屏">⛶</button>
+        </div>
+      </div>
+    </div>
+    <div id="line-drawer" class="drawer hidden">
+      <div class="drawer-head"><h3>切换线路</h3><button class="close-btn small" data-close="line-drawer">×</button></div>
+      <div id="line-list" class="line-list"></div>
+    </div>
+    <div id="ep-drawer" class="drawer hidden">
+      <div class="drawer-head"><h3>选集</h3><button class="close-btn small" data-close="ep-drawer">×</button></div>
+      <div id="ep-list" class="episodes"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <button id="back-top" class="back-top hidden" title="返回顶部" aria-label="返回顶部">↑</button>
+
+  <script src="shim.js"></script>
+  <script src="cover-url.js"></script>
+  <script src="cover-queue.js"></script>
+  <script src="vendor/hls.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "name": "siyecao-tv-cross",
+  "private": true,
+  "version": "6.1.4",
+  "description": "四叶草TV 跨平台客户端（macOS / Linux / Android）",
+  "scripts": {
+    "tauri": "tauri",
+    "build:mac": "tauri build --bundles dmg,app",
+    "build:linux": "tauri build --bundles deb,appimage",
+    "android:init": "tauri android init",
+    "android:build": "tauri android build --apk --target aarch64"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}
