@@ -25,9 +25,8 @@ fi
 
 echo "== [5/7] 覆盖 Android 定制文件 =="
 cp -f android-overlay/app/src/main/AndroidManifest.xml src-tauri/gen/android/app/src/main/AndroidManifest.xml
-mkdir -p src-tauri/gen/android/app/src/main/java/com/siyecao/tv
-cp -f android-overlay/app/src/main/java/com/siyecao/tv/MainActivity.java src-tauri/gen/android/app/src/main/java/com/siyecao/tv/MainActivity.java
 cp -f android-overlay/app/src/main/res/values/styles.xml src-tauri/gen/android/app/src/main/res/values/styles.xml
+# 注意：不覆盖 MainActivity（Tauri 默认生成 Kotlin 版，重复添加 Java 版会导致 Redeclaration）
 
 echo "== [6/7] 构建 APK =="
 npx tauri android build --apk --target aarch64

@@ -19,7 +19,7 @@ SiyecaoTV-Cross/
 │   ├── capabilities/           # Tauri 权限配置
 │   └── tauri.conf.json         # 跨平台打包配置
 ├── android-overlay/            # Android 定制覆盖层（CI 在 tauri android init 后覆盖）
-│   └── app/src/main/           # Manifest / MainActivity(WakeLock) / 全屏主题
+│   └── app/src/main/           # Manifest 权限 + 全屏/常亮主题（Activity 用 Tauri 默认 Kotlin 版）
 ├── build-macos.sh              # macOS 一键构建
 ├── build-linux.sh              # Linux 一键构建
 └── build-android.sh            # Android 一键构建
@@ -30,7 +30,7 @@ SiyecaoTV-Cross/
 | 能力 | Windows | macOS | Linux | Android |
 |---|---|---|---|---|
 | 凭据存储 | Credential Manager | `security` Keychain | `secret-tool` (libsecret) | 应用私有目录 0700 |
-| 防息屏/电源 | EcoQoS + 1ms 定时器 + SetThreadExecutionState | `caffeinate -dims` | `systemd-inhibit` / `xset` | WakeLock + FLAG_KEEP_SCREEN_ON |
+| 防息屏/电源 | EcoQoS + 1ms 定时器 + SetThreadExecutionState | `caffeinate -dims` | `systemd-inhibit` / `xset` | 主题 `windowKeepScreenOn`（Tauri 默认 Activity） |
 | 设备类型标识 | `win` | `mac` | `linux` | `android` |
 | 更新包格式 | `.exe` / `.zip` | `.dmg` / `.app.tar.gz` | `.AppImage` / `.deb` | `.apk` |
 | 打包产物 | NSIS installer | `.app` / `.dmg` | `.deb` / `.AppImage` | `.apk` (arm64 / armv7) |

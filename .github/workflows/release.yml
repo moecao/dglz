@@ -163,8 +163,6 @@ jobs:
         run: |
           # 用定制文件覆盖 tauri android init 生成的默认文件（权限 / WakeLock Activity / 全屏主题）
           cp -f android-overlay/app/src/main/AndroidManifest.xml src-tauri/gen/android/app/src/main/AndroidManifest.xml
-          mkdir -p src-tauri/gen/android/app/src/main/java/com/siyecao/tv
-          cp -f android-overlay/app/src/main/java/com/siyecao/tv/MainActivity.java src-tauri/gen/android/app/src/main/java/com/siyecao/tv/MainActivity.java
           cp -f android-overlay/app/src/main/res/values/styles.xml src-tauri/gen/android/app/src/main/res/values/styles.xml
       - name: Build APK
         working-directory: ${{ env.APP_DIR }}
