@@ -17,7 +17,7 @@ process.on('unhandledRejection', err => { console.error('[unhandled]', err); });
 
 // ---------------------------------------------------------------- 常量
 
-const SYNC_BASE = process.env.SIYECAO_SYNC_BASE || 'http://xushunyang.dynv6.net:1986';
+const SYNC_BASE = ''; // 服务器账号同步已移除
 const DEVICE_TYPE = 'win';
 const DEVICE_HEARTBEAT_MS = 2000;
 
@@ -237,6 +237,7 @@ const dispatchedCommands = new Map();
 
 /** 调用 NAS 同步服务：登录态自动带 Bearer token，非 2xx 或 ok:false 都抛错 */
 async function syncRequest(pathname, options = {}) {
+  if (!SYNC_BASE) throw new Error('服务器同步已停用');
   const { method = 'GET', body = null, auth = true } = options;
   const headers = { 'Content-Type': 'application/json' };
   if (auth) {
@@ -309,6 +310,7 @@ async function deviceHeartbeat() {
 }
 
 function startDeviceLoop() {
+  return; // 服务器同步已移除
   if (!appState || !appState.preferences.syncToken) return;
   if (deviceTimer) return;
   deviceTimer = setInterval(() => { deviceHeartbeat(); }, DEVICE_HEARTBEAT_MS);
@@ -429,6 +431,7 @@ function notifyHistoryUpdated(status) {
 }
 
 async function syncUploadHistory() {
+  return { ok: false, error: '服务器同步已停用' };
   if (!appState || !appState.preferences.syncToken) return { ok: false, error: '请先登录账号' };
   try {
     const records = historyToRecords().concat(favoritesToRecords()).concat(pendingFavoriteTombstones);
@@ -442,6 +445,7 @@ async function syncUploadHistory() {
 
 /** 拉取云端记录并按「站点+影片ID」合并，播放中不合并，避免打断正在看的进度 */
 async function syncDownloadHistory(silent) {
+  return { ok: false, error: '服务器同步已停用' };
   if (!appState || !appState.preferences.syncToken) return { ok: false, error: '请先登录账号' };
   if (devicePlaying) return { ok: true, merged: 0, history: appState.history, favorites: appState.favorites };
   try {
@@ -591,6 +595,7 @@ async function syncDownloadHistory(silent) {
 
 /** 记录变化后延迟上传，播放中先挂起，避免频繁请求 */
 function scheduleSyncUpload() {
+  return; // 服务器同步已移除
   if (!appState || !appState.preferences.syncToken) return;
   if (devicePlaying) { syncUploadPending = true; return; }
   clearTimeout(syncUploadTimer);
@@ -601,6 +606,7 @@ function scheduleSyncUpload() {
 }
 
 function startSyncLoop() {
+  return; // 服务器同步已移除
   if (!appState || !appState.preferences.syncToken) return;
   if (syncLoopTimer) return;
   if (!devicePlaying) syncDownloadHistory(true).catch(() => {});
@@ -2927,7 +2933,7 @@ function registerIPC() {
     name: appState.preferences.deviceName,
     type: DEVICE_TYPE,
     username: appState.preferences.syncUsername,
-    loggedIn: !!appState.preferences.syncToken
+    loggedIn: false
   }));
 
   ipcMain.handle('device:playing', (_e, playing) => {
@@ -2987,7 +2993,7 @@ function registerIPC() {
 // 发布规则：tag 为 v1.6.0 形式，资源里放 Windows 的 zip，例如
 // 四叶草TV-Windows-1.6.0-win32-x64.zip。只挑比当前版本新的正式 release。
 
-const UPDATE_REPO = '277383761/siyecao-tv-app';
+const UPDATE_REPO = 'moecao/dglz';
 
 function httpsRequest(url, redirects = 5) {
   return new Promise((resolve, reject) => {

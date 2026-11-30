@@ -1058,7 +1058,7 @@ struct AggregateCard: View {
             }
             .frame(width: 168, height: 240)
             .overlay(alignment: .topTrailing) {
-                if let onCast = onCast, hover {
+                if false, let onCast = onCast, hover {
                     Button(action: onCast) {
                         Image(systemName: "airplayvideo")
                             .font(.system(size: 12, weight: .semibold))

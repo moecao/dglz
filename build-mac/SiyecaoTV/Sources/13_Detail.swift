@@ -68,9 +68,6 @@ struct DetailView: View {
         .task(id: initial.id) {
             await loadDetail()
         }
-        .sheet(isPresented: $showRemoteSheet) {
-            remoteSheet
-        }
     }
 
     private var topBar: some View {
@@ -178,18 +175,6 @@ struct DetailView: View {
                         .buttonStyle(.plain)
                     }
 
-                    Button {
-                        Task { await app.refreshRemoteDevices() }
-                        showRemoteSheet = true
-                    } label: {
-                        Label("在其它设备播放", systemImage: "airplayvideo")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Theme.text)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 11)
-                            .background(Theme.card, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
                     .disabled(groups.isEmpty && pool.isEmpty)
 
                     Spacer()

@@ -213,12 +213,12 @@ final class AppState: ObservableObject {
         }
         d.set(homeMode, forKey: "homeMode")
         // 同步状态恢复
-        syncUsername = d.string(forKey: "syncUsername") ?? ""
-        syncToken = d.string(forKey: "syncToken") ?? ""
+        syncUsername = ""
+        syncToken = ""
         syncEnabled = !syncToken.isEmpty
         userCount = d.object(forKey: "userCount") as? Int ?? 0
         userNo = d.object(forKey: "userNo") as? Int ?? 0
-        appDisabled = d.object(forKey: "appDisabled") as? Bool ?? false
+        appDisabled = false
         loadLocalLibrary()
         if let data = d.data(forKey: "favoriteTimes"),
            let times = try? JSONDecoder().decode([String: Int64].self, from: data) {
@@ -231,9 +231,6 @@ final class AppState: ObservableObject {
         if syncEnabled { startSyncLoop() }
         if syncEnabled { Task { [weak self] in _ = await self?.syncUpload() } }
         if !syncToken.isEmpty { startDeviceLoop() }
-        startStatsLoop()
-        checkAppEnabled()
-        startDisabledWatchdog()
         checkForUpdate(manual: false)
     }
 
@@ -1015,7 +1012,7 @@ final class AppState: ObservableObject {
 
     // MARK: 播放记录同步
 
-    private let syncBaseURL = "http://xushunyang.dynv6.net:1986"
+    private let syncBaseURL = ""
 
     // MARK: 跨端设备与投屏
 
@@ -1129,39 +1126,7 @@ final class AppState: ObservableObject {
     }
 
     /// 封面卡片直接投屏：有剧集就立即弹设备列表，没有则先补拉详情
-    func prepareCast(_ video: CmsVideo, record: WatchRecord? = nil) {
-        guard !syncToken.isEmpty else {
-            toast("请先在设置中登录账号后再投屏")
-            return
-        }
-        if video.siteKey == DoubanCatalog.siteKey {
-            prepareDoubanCast(video, record: record)
-            return
-        }
-        let flag = record?.flag ?? ""
-        let index = record?.episodeIndex ?? 0
-        let position = record?.position ?? 0
-        if let group = castGroup(in: video, flag: flag) {
-            openCast(video, group: group, index: index, position: position)
-            return
-        }
-        guard !castPreparing else { return }
-        castPreparing = true
-        toast("正在准备投屏…")
-        Task { @MainActor in
-            defer { castPreparing = false }
-            guard let site = sites.first(where: { $0.key == video.siteKey }) ?? activeSite else {
-                toast("未找到可用源，暂时不能投屏")
-                return
-            }
-            guard let detail = try? await VodAPI.detail(site, vodId: video.vodId),
-                  let group = castGroup(in: detail, flag: flag) else {
-                toast("获取播放地址失败，暂时不能投屏")
-                return
-            }
-            openCast(detail, group: group, index: index, position: position)
-        }
-    }
+    func prepareCast(_ video: CmsVideo, record: WatchRecord? = nil) { /* 服务器同步已移除 */ }
 
     private func castGroup(in video: CmsVideo, flag: String) -> PlayGroup? {
         if !flag.isEmpty, let g = video.playGroups.first(where: { $0.flag == flag }) { return g }
@@ -1377,31 +1342,10 @@ final class AppState: ObservableObject {
     }
 
     /// 每 20 秒刷新一次注册用户总数（播放中不刷新，避免打断播放页）
-    func startStatsLoop() {
-        guard !statsLoopRunning else { return }
-        statsLoopRunning = true
-        Task { [weak self] in
-            while !Task.isCancelled {
-                guard let app = self else { return }
-                if app.syncEnabled && app.player == nil {
-                    await app.syncFetchStats()
-                }
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
-            }
-        }
-    }
+    func startStatsLoop() { /* 服务器同步已移除 */ }
 
     /// 刷新当前注册用户量（设置页展示用，不需要登录）
-    func syncFetchStats() async {
-        guard let url = URL(string: syncBaseURL + "/stats") else { return }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 8
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-        applyUserStats(json)
-        saveSyncPrefs()
-    }
+    func syncFetchStats() async { /* 服务器同步已移除 */ }
 
     func syncUpload() async -> Bool {
         guard syncEnabled, !syncToken.isEmpty else { return false }
@@ -1655,34 +1599,10 @@ final class AppState: ObservableObject {
     }
 
     /// 检查服务端关停开关（启动、定时、收到 service_disabled 时调用）
-    func checkAppEnabled() {
-        guard let url = URL(string: syncBaseURL + "/health") else { return }
-        Task {
-            do {
-                var req = URLRequest(url: url)
-                req.timeoutInterval = 8
-                let (data, _) = try await URLSession.shared.data(for: req)
-                guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let enabled = json["app_enabled"] as? Bool else { return }
-                await MainActor.run { self.setAppDisabled(!enabled) }
-            } catch {
-                // 网络不通时不处理，保持现有状态
-            }
-        }
-    }
+    func checkAppEnabled() { /* 服务器同步已移除 */ }
 
     /// 每 30 秒巡检一次服务端开关：被关停立即锁定界面，恢复后自动解锁
-    func startDisabledWatchdog() {
-        guard !disabledWatchdogRunning else { return }
-        disabledWatchdogRunning = true
-        Task { [weak self] in
-            while !Task.isCancelled {
-                guard let app = self else { return }
-                app.checkAppEnabled()
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-            }
-        }
-    }
+    func startDisabledWatchdog() { /* 服务器同步已移除 */ }
 
     /// 从错误响应中检测是否为服务端关停，是则锁定 App
     private func handleServiceDisabled(_ error: String?) {

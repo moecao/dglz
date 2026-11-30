@@ -37,7 +37,7 @@ import okhttp3.Response;
  */
 public class SyncManager {
 
-    private static final String BASE_URL = "http://xushunyang.dynv6.net:1986";
+    private static final String BASE_URL = "";
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
 
     private static final String PREF_USERNAME = "sync_username";
@@ -113,42 +113,27 @@ public class SyncManager {
     };
 
     public static boolean isEnabled() {
-        return Prefers.getBoolean(PREF_ENABLED, false) && !TextUtils.isEmpty(getToken());
+        return false;
     }
 
     /** App 是否已被服务端紧急关停（持久化，重启后仍然生效） */
     public static boolean isAppDisabled() {
-        return Prefers.getBoolean(PREF_APP_DISABLED, false);
+        return false;
     }
 
     /** 查询服务端 /health：true=可用，false=已关停，null=无法连接 */
     public static void checkHealthNow(HealthCallback callback) {
-        new Thread(() -> {
-            Boolean enabled = null;
-            try {
-                JsonObject json = Json.parse(get(BASE_URL + "/health")).getAsJsonObject();
-                if (json.has("app_enabled")) enabled = json.get("app_enabled").getAsBoolean();
-            } catch (Exception ignored) {
-            }
-            Boolean result = enabled;
-            if (callback != null) MAIN.post(() -> callback.onResult(result));
-        }).start();
+        if (callback != null) MAIN.post(() -> callback.onResult(true));
     }
 
     /** 检查服务端开关并同步本地锁定状态（启动、定时、收到 service_disabled 时调用） */
     public static void checkAppEnabled() {
-        checkHealthNow(enabled -> {
-            if (enabled == null) return;
-            if (enabled) unlockApp();
-            else lockApp();
-        });
+        
     }
 
     /** 每 30 秒检查一次服务端开关：运行中被关停会自动锁屏，恢复后自动解锁 */
     public static void startWatchdog() {
-        if (watchdogStarted) return;
-        watchdogStarted = true;
-        MAIN.postDelayed(watchdogRunnable, HEALTH_INTERVAL);
+        
     }
 
     private static final Runnable watchdogRunnable = new Runnable() {
@@ -161,17 +146,7 @@ public class SyncManager {
 
     /** 锁定 App：置位标记并拉起全屏锁定页 */
     public static void lockApp() {
-        Prefers.put(PREF_APP_DISABLED, true);
-        App.post(() -> {
-            Activity activity = App.activity();
-            if (activity == null || activity instanceof LockActivity) return;
-            // 防止定时检查与生命周期回调重复拉起锁定页
-            if (System.currentTimeMillis() - lastLockAt < 2_000) return;
-            lastLockAt = System.currentTimeMillis();
-            Intent intent = new Intent(App.get(), LockActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-            App.get().startActivity(intent);
-        });
+        
     }
 
     /** 解除锁定：清除标记（锁定页会自行关闭） */
@@ -224,14 +199,7 @@ public class SyncManager {
     }
 
     public static void refreshStats(Runnable done) {
-        new Thread(() -> {
-            try {
-                JsonObject json = Json.parse(get(BASE_URL + "/stats")).getAsJsonObject();
-                if (ok(json)) saveStats(json);
-            } catch (Exception ignored) {
-            }
-            if (done != null) MAIN.post(done);
-        }).start();
+        if (done != null) MAIN.post(done);
     }
 
     private static void setStatus(String status) {
@@ -293,15 +261,7 @@ public class SyncManager {
 
     /** 播放器把当前影片/集/进度上报给心跳，其它端会显示“正在播放” */
     public static void setPlaying(String name, String episode, long positionMs) {
-        if (TextUtils.isEmpty(name) && TextUtils.isEmpty(episode)) {
-            playingState = null;
-            return;
-        }
-        JsonObject p = new JsonObject();
-        p.addProperty("name", name == null ? "" : name);
-        p.addProperty("episode", episode == null ? "" : episode);
-        p.addProperty("position", Math.max(0, positionMs));
-        playingState = p;
+        
     }
 
     private static final Runnable deviceRunnable = new Runnable() {
@@ -314,9 +274,7 @@ public class SyncManager {
 
     /** 登录成功 / App 启动时调用；与记录同步循环相互独立 */
     public static void startDeviceLoop() {
-        if (!isEnabled() || deviceLoopStarted) return;
-        deviceLoopStarted = true;
-        MAIN.post(deviceRunnable);
+        
     }
 
     private static void deviceHeartbeat() {
@@ -355,63 +313,12 @@ public class SyncManager {
 
     /** 详情页弹窗：拉取同账号在线设备（服务端已过滤离线设备） */
     public static void listDevices(DevicesCallback callback) {
-        if (callback == null) return;
-        if (!isEnabled()) {
-            MAIN.post(() -> callback.onResult(null, "请先登录账号"));
-            return;
-        }
-        new Thread(() -> {
-            List<JsonObject> devices = null;
-            String error = null;
-            try {
-                JsonObject json = Json.parse(getAuth(BASE_URL + "/devices")).getAsJsonObject();
-                if (ok(json) && json.has("devices")) {
-                    devices = new ArrayList<>();
-                    JsonArray arr = json.getAsJsonArray("devices");
-                    for (int i = 0; i < arr.size(); i++) {
-                        if (arr.get(i).isJsonObject()) devices.add(arr.get(i).getAsJsonObject());
-                    }
-                } else {
-                    error = json.has("error") ? json.get("error").getAsString() : "获取设备失败";
-                }
-            } catch (Exception e) {
-                error = "网络错误: " + e.getMessage();
-            }
-            final List<JsonObject> result = devices;
-            final String err = error;
-            MAIN.post(() -> callback.onResult(result, err));
-        }).start();
+        if (callback != null) callback.onResult(new ArrayList<>(), "服务器同步已停用");
     }
 
     /** 把当前影片/线路/集/进度发送给目标设备 */
     public static void sendPlay(String target, History h, SendCallback callback) {
-        if (callback == null) return;
-        if (!isEnabled()) {
-            MAIN.post(() -> callback.onResult(false, "请先登录账号"));
-            return;
-        }
-        if (TextUtils.isEmpty(target) || h == null) {
-            MAIN.post(() -> callback.onResult(false, "参数不完整"));
-            return;
-        }
-        JsonObject payload = toPlayPayload(h);
-        new Thread(() -> {
-            boolean success = false;
-            String error = null;
-            try {
-                JsonObject body = new JsonObject();
-                body.addProperty("target", target);
-                body.add("payload", payload);
-                JsonObject json = Json.parse(postAuth(BASE_URL + "/play", body.toString())).getAsJsonObject();
-                success = ok(json);
-                if (!success) error = json.has("error") ? json.get("error").getAsString() : "发送失败";
-            } catch (Exception e) {
-                error = "网络错误: " + e.getMessage();
-            }
-            final boolean okResult = success;
-            final String err = error;
-            MAIN.post(() -> callback.onResult(okResult, err));
-        }).start();
+        if (callback != null) callback.onResult(false, "服务器同步已停用");
     }
 
     private static JsonObject toPlayPayload(History h) {
@@ -432,61 +339,28 @@ public class SyncManager {
     // MARK: 账号
 
     public static String register(String username, String password) {
-        try {
-            JsonObject body = new JsonObject();
-            body.addProperty("username", username);
-            body.addProperty("password", password);
-            JsonObject json = Json.parse(post(BASE_URL + "/register", body.toString())).getAsJsonObject();
-            if (!ok(json)) return error(json, "注册失败");
-            save(username, json.get("token").getAsString());
-            saveStats(json);
-            setStatus("已注册，正在自动同步");
-            startAutoSync();
-            return null;
-        } catch (Exception e) {
-            return "网络错误: " + e.getMessage();
-        }
+        return "服务器同步已停用";
     }
 
     public static String login(String username, String password) {
-        try {
-            JsonObject body = new JsonObject();
-            body.addProperty("username", username);
-            body.addProperty("password", password);
-            JsonObject json = Json.parse(post(BASE_URL + "/login", body.toString())).getAsJsonObject();
-            if (!ok(json)) return error(json, "登录失败");
-            save(username, json.get("token").getAsString());
-            saveStats(json);
-            setStatus("已登录，正在自动同步");
-            startAutoSync();
-            return null;
-        } catch (Exception e) {
-            return "网络错误: " + e.getMessage();
-        }
+        return "服务器同步已停用";
     }
 
     // MARK: 自动同步
 
     /** 记录新增/更新时调用，延迟合并上传（只传这一条） */
     public static void scheduleUpload(History h) {
-        if (!isEnabled() || h == null) return;
-        enqueue(toRecord(h, false));
+        
     }
 
     /** 记录删除时调用，上传删除墓碑，让其它设备同步删除 */
     public static void scheduleDelete(History h) {
-        if (!isEnabled() || h == null) return;
-        enqueue(toRecord(h, true));
+        
     }
 
     /** 批量删除（清空全部历史）时调用 */
     public static void scheduleDeleteAll(List<History> items) {
-        if (!isEnabled() || items == null || items.isEmpty()) return;
-        synchronized (UPLOAD_LOCK) {
-            for (History h : items) pendingUploads.add(toRecord(h, true));
-        }
-        MAIN.removeCallbacks(uploadRunnable);
-        MAIN.postDelayed(uploadRunnable, UPLOAD_DELAY);
+        
     }
 
     // MARK: 收藏同步
@@ -517,24 +391,17 @@ public class SyncManager {
 
     /** 收藏新增/更新时调用 */
     public static void scheduleFavoriteUpload(Keep keep) {
-        if (!isEnabled() || keep == null) return;
-        enqueue(toFavoriteRecord(keep, false));
+        
     }
 
     /** 取消收藏时调用，上传删除墓碑 */
     public static void scheduleFavoriteDelete(Keep keep) {
-        if (!isEnabled() || keep == null) return;
-        enqueue(toFavoriteRecord(keep, true));
+        
     }
 
     /** 批量取消收藏（清空收藏/删配置）时调用 */
     public static void scheduleFavoriteDeletes(List<Keep> keeps) {
-        if (!isEnabled() || keeps == null || keeps.isEmpty()) return;
-        synchronized (UPLOAD_LOCK) {
-            for (Keep k : keeps) pendingUploads.add(toFavoriteRecord(k, true));
-        }
-        MAIN.removeCallbacks(uploadRunnable);
-        MAIN.postDelayed(uploadRunnable, UPLOAD_DELAY);
+        
     }
 
     private static JsonObject toFavoriteRecord(Keep keep, boolean deleted) {
@@ -556,21 +423,7 @@ public class SyncManager {
 
     /** 登录/启动时把本地全量历史与收藏入队上传，保证登录前已有的数据也能同步上去 */
     public static void enqueueAllLocal() {
-        if (!isEnabled()) return;
-        new Thread(() -> {
-            try {
-                List<JsonObject> all = new ArrayList<>();
-                for (History h : History.get()) all.add(toRecord(h, false));
-                for (Keep k : Keep.getVod()) all.add(toFavoriteRecord(k, false));
-                if (all.isEmpty()) return;
-                synchronized (UPLOAD_LOCK) {
-                    pendingUploads.addAll(all);
-                }
-                MAIN.removeCallbacks(uploadRunnable);
-                MAIN.postDelayed(uploadRunnable, UPLOAD_DELAY);
-            } catch (Exception ignored) {
-            }
-        }, "sync-enqueue-local").start();
+        
     }
 
     private static void enqueue(JsonObject record) {
@@ -619,23 +472,12 @@ public class SyncManager {
 
     /** 回到前台/切页/暂停播放时主动同步一次（3 秒内不重复）：先补传本地变更，再拉全量 */
     public static void syncNow() {
-        if (!isEnabled()) return;
-        long now = SystemClock.elapsedRealtime();
-        if (lastSyncAt > 0 && now - lastSyncAt < SYNC_THROTTLE) return;
-        lastSyncAt = now;
-        new Thread(SyncManager::uploadNow).start();
-        pullAsync();
+        
     }
 
     /** 登录成功 / App 启动时调用：先补传本地全量数据，再立即拉一次，之后定时轮询 */
     public static void startAutoSync() {
-        if (!isEnabled()) return;
-        enqueueAllLocal();
-        syncNow();
-        startDeviceLoop();
-        if (loopStarted) return;
-        loopStarted = true;
-        MAIN.postDelayed(pollRunnable, POLL_INTERVAL);
+        
     }
 
     private static void uploadNow() {

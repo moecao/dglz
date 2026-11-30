@@ -1,5 +1,5 @@
 //! 账号、播放记录/收藏云同步、设备心跳与投屏。对应 main.js 的 sync* / device* / favorites* / state:set。
-//! 注意：同步服务地址在原版里是明文 http，这里保持默认值不变，可用环境变量 SIYECAO_SYNC_BASE 覆盖。
+//! 注意：同步服务地址在原版里是明文 http，服务器同步已移除，默认不再连接任何服务器。
 //! syncToken 存于 Windows 凭据库（见 state.rs）。
 
 use crate::{config, http, names, proxy, state};
@@ -23,7 +23,7 @@ static UPLOAD_GEN: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn base() -> String {
-    std::env::var("SIYECAO_SYNC_BASE").unwrap_or_else(|_| "http://xushunyang.dynv6.net:1986".to_string())
+    String::new()
 }
 
 fn s(v: &Value) -> String {
@@ -48,7 +48,8 @@ fn now_ms() -> i64 {
 }
 
 fn token() -> String {
-    state::pref_str("syncToken")
+    // 服务器账号同步已移除：永远视为未登录，所有同步/心跳逻辑自动空转
+    String::new()
 }
 
 fn playing() -> bool {
@@ -232,6 +233,7 @@ pub fn merge_records(history: &[Value], favorites: &[Value], records: &[Value]) 
 // ------------------------------------------------------------ 网络
 
 async fn request(path: &str, method_post: bool, body: Option<Value>, auth: bool) -> Result<Value, String> {
+    if base().is_empty() { return Err("服务器同步已停用".into()); }
     let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
     if auth {
         let t = token();

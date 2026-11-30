@@ -135,7 +135,6 @@ public class SettingFragment extends BaseFragment implements ConfigListener, Sit
         mBinding.danmaku.setOnClickListener(this::onDanmaku);
         mBinding.restore.setOnClickListener(this::onRestore);
         mBinding.version.setOnClickListener(this::onVersion);
-        mBinding.donate.setOnClickListener(this::onDonate);
         mBinding.vod.setOnLongClickListener(this::onVodEdit);
         mBinding.vodHome.setOnClickListener(this::onVodHome);
         mBinding.live.setOnLongClickListener(this::onLiveEdit);
@@ -279,20 +278,6 @@ public class SettingFragment extends BaseFragment implements ConfigListener, Sit
         Updater.get().start(requireActivity(), true);
     }
 
-    private void onDonate(View view) {
-        ImageView image = new ImageView(requireContext());
-        image.setImageResource(com.fongmi.android.tv.R.drawable.donate_qr);
-        int pad = (int) android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_DIP, 16, getResources().getDisplayMetrics());
-        android.widget.FrameLayout container = new android.widget.FrameLayout(requireContext());
-        container.addView(image, new android.widget.FrameLayout.LayoutParams(android.widget.FrameLayout.LayoutParams.MATCH_PARENT, android.widget.FrameLayout.LayoutParams.WRAP_CONTENT));
-        container.setPadding(pad, pad, pad, pad);
-        new androidx.appcompat.app.AlertDialog.Builder(requireContext())
-                .setTitle("打赏作者")
-                .setMessage("感谢你的支持，扫码请作者喝杯咖啡 ~")
-                .setView(container)
-                .setPositiveButton(android.R.string.ok, null)
-                .show();
-    }
 
     private void setWallDefault(View view) {
         Setting.putWall(Setting.getWall() == 4 ? 1 : Setting.getWall() + 1);

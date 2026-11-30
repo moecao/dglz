@@ -208,29 +208,6 @@
           </div>
 
           <div class="settings-card">
-            <h3>账号与跨端播放</h3>
-            <div id="sync-logged-out">
-              <div class="custom-row">
-                <input id="sync-username" class="text-input" type="text" placeholder="用户名" />
-                <input id="sync-password" class="text-input" type="password" placeholder="密码（至少 4 位）" />
-              </div>
-              <div class="btn-row">
-                <button id="sync-login" class="btn primary">登录</button>
-                <button id="sync-register" class="btn ghost">注册</button>
-              </div>
-            </div>
-            <div id="sync-logged-in" class="hidden">
-              <p class="muted small">已登录：<span id="sync-user"></span></p>
-              <p class="muted small">本机设备：<span id="sync-device-name"></span> · win</p>
-              <div class="btn-row">
-                <button id="sync-logout" class="btn ghost">退出登录</button>
-              </div>
-            </div>
-            <p id="sync-status" class="muted small"></p>
-            <p class="muted small">登录同一账号后，可在影片详情页把当前视频推送到其它在线设备继续播放。</p>
-          </div>
-
-          <div class="settings-card">
             <h3>内容与播放</h3>
             <label class="switch-row">
               <span>启用弹幕（B 站匹配）</span>
@@ -270,15 +247,6 @@
             <p id="update-notes" class="muted small"></p>
           </div>
 
-          <div class="settings-card">
-            <h3>打赏作者</h3>
-            <p class="muted small">如果这个客户端帮到了你，可以扫码打赏支持一下作者，感谢你的支持。</p>
-            <div class="donate-box">
-              <img src="assets/donate_qr.png" alt="打赏二维码" />
-            </div>
-            <p class="muted small center">微信 / 支付宝 扫码</p>
-          </div>
-
           <div class="settings-card about">
             <h3>关于</h3>
             <p class="muted small">四叶草TV Windows 客户端 · <span id="version-text"></span></p>
@@ -300,7 +268,6 @@
           <p id="detail-meta" class="muted"></p>
           <div class="detail-actions">
             <button id="detail-play" class="btn primary">立即播放</button>
-            <button id="detail-remote" class="btn ghost">在其它设备播放</button>
             <button id="detail-fav" class="btn ghost">收藏</button>
           </div>
           <p id="detail-content" class="detail-content"></p>
@@ -318,16 +285,6 @@
         </div>
         <div id="detail-episodes" class="episodes"></div>
       </div>
-    </div>
-  </div>
-
-  <!-- 选择投屏设备 -->
-  <div id="device-dialog" class="overlay hidden">
-    <div class="detail-card device-card">
-      <button id="device-close" class="close-btn" title="关闭">×</button>
-      <h1>选择播放设备</h1>
-      <p class="muted small">只显示同账号且在线（20 秒内有心跳）的设备</p>
-      <div id="device-list" class="device-list"></div>
     </div>
   </div>
 

@@ -34,7 +34,6 @@ import com.fongmi.android.tv.impl.LiveListener;
 import com.fongmi.android.tv.impl.SiteListener;
 import com.fongmi.android.tv.setting.PlayerSetting;
 import com.fongmi.android.tv.setting.Setting;
-import com.fongmi.android.tv.sync.SyncManager;
 import com.fongmi.android.tv.ui.base.BaseActivity;
 import com.fongmi.android.tv.ui.dialog.ConfigDialog;
 import com.fongmi.android.tv.ui.dialog.DohDialog;
@@ -60,29 +59,15 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
     private ActivitySettingBinding mBinding;
     private String[] size;
 
-    private final Handler statsHandler = new Handler(Looper.getMainLooper());
-    /** 设置页停留期间每 20 秒刷新一次注册用户总数 */
-    private final Runnable statsRunnable = new Runnable() {
-        @Override
-        public void run() {
-            SyncManager.refreshStats(() -> {
-                try { mBinding.syncText.setText(SyncManager.getLabel()); } catch (Exception ignored) {}
-            });
-            statsHandler.postDelayed(this, 20_000);
-        }
-    };
 
     @Override
     protected void onResume() {
         super.onResume();
-        statsHandler.removeCallbacks(statsRunnable);
-        statsHandler.postDelayed(statsRunnable, 20_000);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
-        statsHandler.removeCallbacks(statsRunnable);
     }
 
     public static void start(Activity activity) {
@@ -121,10 +106,6 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
         mBinding.incognitoText.setText(Setting.getSwitch(Setting.isIncognito()));
         mBinding.neverUpdateText.setText(Setting.getSwitch(!Setting.getUpdate()));
         mBinding.standbyText.setText(Setting.getSwitch(Setting.isStandby()));
-        mBinding.syncText.setText(SyncManager.getLabel());
-        SyncManager.refreshStats(() -> {
-            try { mBinding.syncText.setText(SyncManager.getLabel()); } catch (Exception ignored) {}
-        });
         mBinding.sizeText.setText((size = ResUtil.getStringArray(R.array.select_size))[PlayerSetting.getSize()]);
     }
 
@@ -156,7 +137,6 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
         mBinding.danmaku.setOnClickListener(this::onDanmaku);
         mBinding.restore.setOnClickListener(this::onRestore);
         mBinding.version.setOnClickListener(this::onVersion);
-        mBinding.donate.setOnClickListener(this::onDonate);
         mBinding.vod.setOnLongClickListener(this::onVodEdit);
         mBinding.vodHome.setOnClickListener(this::onVodHome);
         mBinding.live.setOnLongClickListener(this::onLiveEdit);
@@ -165,7 +145,6 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
         mBinding.incognito.setOnClickListener(this::setIncognito);
         mBinding.neverUpdate.setOnClickListener(this::setNeverUpdate);
         mBinding.standby.setOnClickListener(this::setStandby);
-        mBinding.sync.setOnClickListener(this::onSync);
         mBinding.vodHistory.setOnClickListener(this::onVodHistory);
         mBinding.liveHistory.setOnClickListener(this::onLiveHistory);
         mBinding.wallDefault.setOnClickListener(this::setWallDefault);
@@ -280,20 +259,6 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
         Updater.get().start(this, true);
     }
 
-    private void onDonate(View view) {
-        ImageView image = new ImageView(this);
-        image.setImageResource(R.drawable.donate_qr);
-        int pad = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 16, getResources().getDisplayMetrics());
-        FrameLayout container = new FrameLayout(this);
-        container.addView(image, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
-        container.setPadding(pad, pad, pad, pad);
-        new AlertDialog.Builder(this)
-                .setTitle("打赏作者")
-                .setMessage("感谢你的支持，扫码请作者喝杯咖啡 ~")
-                .setView(container)
-                .setPositiveButton(android.R.string.ok, null)
-                .show();
-    }
 
     private void setWallDefault(View view) {
         Setting.putWall(Setting.getWall() == 4 ? 1 : Setting.getWall() + 1);
@@ -328,128 +293,12 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
         mBinding.neverUpdateText.setText(Setting.getSwitch(!Setting.getUpdate()));
     }
 
-    private void onSync(View view) {
-        if (SyncManager.isEnabled()) {
-            showSyncLoggedInDialog();
-        } else {
-            showSyncLoginDialog();
-        }
-    }
 
-    private void showSyncLoggedInDialog() {
-        String status = SyncManager.getStatus();
-        StringBuilder base = new StringBuilder("已登录: ").append(SyncManager.getUsername())
-                .append("\n播放记录会自动同步到其它设备");
-        if (status != null && !status.isEmpty()) base.append("\n").append(status);
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("播放记录同步")
-                .setMessage(syncStatsMessage(base.toString()))
-                .setPositiveButton("确定", null)
-                .setNegativeButton("退出登录", (d, w) -> {
-                    // 退出账号时清空本机播放记录与收藏，其它设置保持不变
-                    History.clearAllLocal();
-                    Keep.clearAllLocal();
-                    SyncManager.clear();
-                    RefreshEvent.history();
-                    RefreshEvent.keep();
-                    mBinding.syncText.setText("未登录");
-                })
-                .show();
-        // 打开时再刷新一次人数，拿到新值后原地更新
-        SyncManager.refreshStats(() -> {
-            try {
-                if (dialog.isShowing()) dialog.setMessage(syncStatsMessage(base.toString()));
-                mBinding.syncText.setText(SyncManager.getLabel());
-            } catch (Exception ignored) {}
-        });
-    }
 
-    /** 注册用户总数 / 您是第几位用户 */
-    private String syncStatsMessage(String head) {
-        int count = SyncManager.getUserCount();
-        int no = SyncManager.getUserNo();
-        StringBuilder msg = new StringBuilder(head);
-        msg.append("\n\n注册用户总数：").append(count > 0 ? String.valueOf(count) : "—");
-        msg.append("\n您是第 ").append(no > 0 ? String.valueOf(no) : "—").append(" 位用户");
-        return msg.toString();
-    }
 
-    /** 注册/登录成功后展示用户量与注册序号 */
-    private void showSyncStatsDialog(String title) {
-        String head = "账号: " + SyncManager.getUsername() + "\n播放记录会自动同步到其它设备";
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setMessage(syncStatsMessage(head))
-                .setPositiveButton("确定", null)
-                .show();
-        SyncManager.refreshStats(() -> {
-            try { if (dialog.isShowing()) dialog.setMessage(syncStatsMessage(head)); } catch (Exception ignored) {}
-        });
-    }
 
-    private void showSyncLoginDialog() {
-        final android.widget.EditText etUser = new android.widget.EditText(this);
-        etUser.setHint("用户名");
-        final android.widget.EditText etPass = new android.widget.EditText(this);
-        etPass.setHint("密码");
-        etPass.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        android.widget.LinearLayout layout = new android.widget.LinearLayout(this);
-        layout.setOrientation(android.widget.LinearLayout.VERTICAL);
-        int pad = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 16, getResources().getDisplayMetrics());
-        layout.setPadding(pad, pad, pad, pad);
-        layout.addView(etUser);
-        layout.addView(etPass);
-        new AlertDialog.Builder(this)
-                .setTitle("注册 / 登录")
-                .setMessage("在其它设备用同一账号登录即可自动同步播放记录")
-                .setView(layout)
-                .setPositiveButton("注册", (d, w) -> {
-                    String u = etUser.getText().toString().trim();
-                    String p = etPass.getText().toString().trim();
-                    if (u.isEmpty() || p.isEmpty()) { Notify.show("请输入用户名和密码"); return; }
-                    doSyncRegister(u, p);
-                })
-                .setNeutralButton("登录", (d, w) -> {
-                    String u = etUser.getText().toString().trim();
-                    String p = etPass.getText().toString().trim();
-                    if (u.isEmpty() || p.isEmpty()) { Notify.show("请输入用户名和密码"); return; }
-                    doSyncLogin(u, p);
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
 
-    private void doSyncRegister(String username, String password) {
-        Notify.progress(this);
-        new Thread(() -> {
-            String err = SyncManager.register(username, password);
-            runOnUiThread(() -> {
-                Notify.dismiss();
-                if (err == null) {
-                    mBinding.syncText.setText(SyncManager.getLabel());
-                    showSyncStatsDialog("注册成功");
-                } else {
-                    Notify.show(err);
-                }
-            });
-        }).start();
-    }
 
-    private void doSyncLogin(String username, String password) {
-        Notify.progress(this);
-        new Thread(() -> {
-            String err = SyncManager.login(username, password);
-            runOnUiThread(() -> {
-                Notify.dismiss();
-                if (err == null) {
-                    mBinding.syncText.setText(SyncManager.getLabel());
-                    showSyncStatsDialog("登录成功");
-                } else {
-                    Notify.show(err);
-                }
-            });
-        }).start();
-    }
 
     private void setSize(View view) {
         int index = (PlayerSetting.getSize() + 1) % size.length;

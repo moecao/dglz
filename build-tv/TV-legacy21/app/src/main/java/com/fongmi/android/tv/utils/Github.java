@@ -8,7 +8,7 @@ import java.util.Locale;
 public class Github {
 
     // 四叶草定制版自己的发布仓库
-    private static final String REPO = "277383761/siyecao-tv-app";
+    private static final String REPO = "moecao/dglz";
 
     public static String getReleases() {
         return "https://api.github.com/repos/" + REPO + "/releases?per_page=100";

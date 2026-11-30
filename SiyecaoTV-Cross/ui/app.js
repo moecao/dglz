@@ -79,6 +79,8 @@ const P = {
   stutterSwitchCount: 0,
   stutterGaveUp: false,
   stutteredAt: {},
+  // MEDIA_ERROR 重试计数：每次 loadMedia 重置；超过上限不再 recoverMediaError，直接换线，避免在解码能力弱的平台上无限重试卡死
+  mediaErrorRetries: 0,
   filmKey: '',
   danmaku: [],
   danmakuSpawned: 0,
@@ -108,7 +110,8 @@ function proxyUrl(url, referer) {
   return SiCover.proxyUrl(S.proxyBase || '', url, referer);
 }
 
-// 封面走 cover:// 协议（Windows 上为 http://cover.localhost/），视频流仍走 /proxy
+// 封面走 cover:// 协议：Windows/Android 上 WebView 会把它映射成 http://cover.localhost/，
+// macOS/Linux 上是原生 scheme cover://localhost/（见 cover-url.js 的 detectCoverBase）；视频流仍走 /proxy
 function coverUrl(url, referer, title) {
   return SiCover.coverUrl(url, referer, title);
 }
@@ -376,9 +379,7 @@ function makeCard(item, opts = {}) {
     ? `<button class="remove" title="移除"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/></svg></button>`
     : '';
   // 右上角：投屏到其它设备（与 mac 端一致）
-  const cast = opts.onCast
-    ? `<button class="cast-hover" title="在其它设备播放"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M12 13.5l4 6H8l4-6z" fill="currentColor" stroke="none"/></svg></button>`
-    : '';
+  const cast = '';
   const play = opts.play ? '<button class="play-hover" title="播放">▶</button>' : '';
   card.innerHTML = `
     <div class="poster">
@@ -1667,6 +1668,7 @@ async function playEpisode(line, epIndex, startAt) {
 function loadMedia(url, startAt, line) {
   destroyHls();
   stopWatchdog();
+  P.mediaErrorRetries = 0;
   P.currentUrl = url;
   P.failed.delete(P.lineIndex);
   const v = $('#video');
@@ -1732,10 +1734,20 @@ function loadMedia(url, startAt, line) {
     });
     P.hls = hls;
     hls.on(Hls.Events.MANIFEST_PARSED, onReady);
+    const MEDIA_ERROR_MAX_RETRY = 3;
     hls.on(Hls.Events.ERROR, (_evt, data) => {
       if (!data || !data.fatal) return;
       if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-        try { hls.recoverMediaError(); return; } catch (_) {}
+        P.mediaErrorRetries = (P.mediaErrorRetries || 0) + 1;
+        // 上限内才重试，且加递增退避：避免在 Linux WebKitGTK 等硬解/MSE 能力弱的平台上
+        // 高频 ERROR→recoverMediaError 的同步死循环把主线程打满，表现为“播放卡死”
+        if (P.mediaErrorRetries <= MEDIA_ERROR_MAX_RETRY) {
+          const delay = Math.min(1500, 200 * P.mediaErrorRetries);
+          setTimeout(() => { try { hls.recoverMediaError(); } catch (_) {} }, delay);
+          return;
+        }
+        autoSwitchLine('媒体解码连续失败');
+        return;
       }
       autoSwitchLine('播放出错');
     });
@@ -2523,12 +2535,7 @@ function deviceTypeLabel(type) {
 }
 
 async function refreshSyncUI() {
-  try { syncInfo = await API.deviceInfo(); } catch (_) {}
-  const loggedIn = !!syncInfo.loggedIn;
-  $('#sync-logged-out').classList.toggle('hidden', loggedIn);
-  $('#sync-logged-in').classList.toggle('hidden', !loggedIn);
-  $('#sync-user').textContent = syncInfo.username || '';
-  $('#sync-device-name').textContent = syncInfo.name || '';
+  // 服务器账号同步已移除
 }
 
 // 其它端的播放记录由主进程拉取后推过来，直接覆盖本地「继续观看」
@@ -2906,9 +2913,6 @@ function bindSettings() {
   });
   $('#set-danmaku-size').addEventListener('change', () => savePrefs({ danmakuSize: Number($('#set-danmaku-size').value) }));
   $('#set-danmaku-opacity').addEventListener('change', () => savePrefs({ danmakuOpacity: Number($('#set-danmaku-opacity').value) }));
-  $('#sync-login').addEventListener('click', () => doSyncAuth('login'));
-  $('#sync-register').addEventListener('click', () => doSyncAuth('register'));
-  $('#sync-logout').addEventListener('click', doSyncLogout);
   $('#update-check').addEventListener('click', () => checkForUpdate(true));
   $('#update-download').addEventListener('click', downloadAppUpdate);
   $('#update-current').textContent = S.version;
@@ -3052,9 +3056,6 @@ function bindNav() {
   $('#detail-close').addEventListener('click', closeDetail);
   $('#detail').addEventListener('click', e => { if (e.target.id === 'detail') closeDetail(); });
   $('#detail-fav').addEventListener('click', toggleFavorite);
-  $('#detail-remote').addEventListener('click', openDeviceDialog);
-  $('#device-close').addEventListener('click', closeDeviceDialog);
-  $('#device-dialog').addEventListener('click', e => { if (e.target.id === 'device-dialog') closeDeviceDialog(); });
   $('#detail-play').addEventListener('click', () => {
     const d = S.detail;
     if (!d || !d.lines.length) { toast('线路还在聚合中'); return; }

@@ -513,15 +513,6 @@ main { flex: 1; overflow-y: auto; overflow-x: hidden; padding-top: 66px; }
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
-.donate-box {
-  display: flex; justify-content: center; align-items: center;
-  padding: 10px 0 6px;
-}
-.donate-box img {
-  width: 200px; max-height: 260px; object-fit: contain;
-  border-radius: 12px; background: #fff; padding: 6px;
-  box-shadow: 0 6px 18px rgba(0,0,0,0.35);
-}
 .center { text-align: center; }
 
 .mirror-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }

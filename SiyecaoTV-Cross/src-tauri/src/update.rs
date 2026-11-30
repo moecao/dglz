@@ -5,7 +5,7 @@ use crate::http;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const UPDATE_REPO: &str = "277383761/siyecao-tv-app";
+const UPDATE_REPO: &str = "moecao/dglz";
 const MAX_DOWNLOAD: usize = 512 * 1024 * 1024;
 
 pub fn newer_version(candidate: &str, current: &str) -> bool {

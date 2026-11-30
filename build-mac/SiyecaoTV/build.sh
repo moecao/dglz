@@ -34,7 +34,6 @@ swiftc -parse-as-library \
 
 echo "==> 组装 App Bundle"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
-cp Resources/donate_qr.png "$APP/Contents/Resources/donate_qr.png"
 cp Resources/icon.icns "$APP/Contents/Resources/icon.icns"
 cp Resources/douban_catalog.json "$APP/Contents/Resources/douban_catalog.json"
 

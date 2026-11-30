@@ -3,7 +3,6 @@ import AppKit
 
 struct SettingsView: View {
     @EnvironmentObject private var app: AppState
-    @State private var qrImage: NSImage?
 
     private let pad: CGFloat = 34
 
@@ -17,23 +16,12 @@ struct SettingsView: View {
                     sourceSection
                     playbackSection
                     dataSection
-                    syncSection
                     updateSection
                     aboutSection
                 }
                 .padding(.horizontal, pad)
             }
             .padding(.bottom, 50)
-        }
-        .onAppear {
-            if qrImage == nil,
-               let url = Bundle.main.url(forResource: "donate_qr", withExtension: "png") {
-                qrImage = NSImage(contentsOf: url)
-            }
-        }
-        .task {
-            // 进入设置页自动刷新注册用户量
-            await app.syncFetchStats()
         }
     }
 
@@ -357,86 +345,7 @@ struct SettingsView: View {
         }
     }
 
-    @State private var syncUsernameInput = ""
-    @State private var syncPasswordInput = ""
 
-    private var syncSection: some View {
-        section("播放记录同步") {
-            if app.userCount > 0 {
-                HStack(spacing: 6) {
-                    Image(systemName: "person.2.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.accent)
-                    Text("注册用户总数：\(app.userCount)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Theme.text)
-                    if app.userNo > 0 {
-                        Text("·")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.textFaint)
-                        Text("您是第 \(app.userNo) 位用户")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Theme.gold)
-                    }
-                    Spacer()
-                    Text("每 20 秒自动刷新")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Theme.textFaint)
-                }
-                Divider().overlay(Theme.stroke)
-            }
-            if app.syncEnabled {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(Theme.accent)
-                        Text("已登录: \(app.syncUsername)")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Theme.text)
-                        Spacer()
-                        Button("退出登录") {
-                            app.syncLogout()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.textDim)
-                    }
-                    Text(app.syncStatus.isEmpty ? "播放记录会自动同步" : app.syncStatus)
-                        .font(.system(size: 11))
-                        .foregroundStyle(app.syncStatus.contains("失败") || app.syncStatus.contains("错误") ? .red : Theme.textDim)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("注册或登录后，播放记录会自动在多台设备间同步")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.textDim)
-                    HStack(spacing: 10) {
-                        TextField("用户名", text: $syncUsernameInput)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 120)
-                        SecureField("密码", text: $syncPasswordInput)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 120)
-                        Button("注册") {
-                            Task { await app.syncRegister(username: syncUsernameInput, password: syncPasswordInput) }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.accent)
-                        Button("登录") {
-                            Task { await app.syncLogin(username: syncUsernameInput, password: syncPasswordInput) }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.accent)
-                    }
-                    Text(app.syncStatus)
-                        .font(.system(size: 11))
-                        .foregroundStyle(app.syncStatus.contains("失败") || app.syncStatus.contains("错误") ? .red : Theme.textDim)
-                }
-            }
-        }
-    }
 
     private var updateSection: some View {
         section("版本更新") {
@@ -508,28 +417,6 @@ struct SettingsView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.textDim)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("如果这个版本对你有帮助，欢迎扫码赞赏支持。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textFaint)
-                        .padding(.top, 4)
-                }
-                Spacer()
-                VStack(spacing: 6) {
-                    if let img = qrImage {
-                        Image(nsImage: img)
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: 168, height: 168)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.stroke, lineWidth: 1))
-                    } else {
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(Theme.card)
-                            .frame(width: 168, height: 168)
-                    }
-                    Text("微信扫码赞赏")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Theme.textFaint)
                 }
             }
         }

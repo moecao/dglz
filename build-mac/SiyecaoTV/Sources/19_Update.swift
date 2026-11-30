@@ -8,7 +8,7 @@ import AppKit
 
 extension AppState {
 
-    static let updateRepo = "277383761/siyecao-tv-app"
+    static let updateRepo = "moecao/dglz"
 
     static var currentAppVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"

@@ -61,14 +61,13 @@ SiyecaoTV/
 │   ├── 10_Home.swift        # 首页（继续观看/最新/分类/搜索）
 │   ├── 13_Detail.swift      # 详情页与选集
 │   ├── 14_Live.swift        # 直播页
-│   ├── 15_Settings.swift    # 设置页（源模式、弹幕、打赏）
+│   ├── 15_Settings.swift    # 设置页（源模式、弹幕）
 │   ├── 16_Root.swift        # 路由与顶部导航
 │   ├── 17_Library.swift     # 收藏与历史
 │   └── 18_Aggregate.swift   # 全源线路池与快速播放
 ├── Resources/
 │   ├── Info.plist
 │   ├── icon.icns
-│   └── donate_qr.png
 └── dist/
     └── 四叶草TV.dmg         # 已编译安装包
 ```

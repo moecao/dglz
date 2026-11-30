@@ -140,7 +140,7 @@ struct PosterCard: View {
             }
             .frame(width: width, height: height)
             .overlay(alignment: .topTrailing) {
-                if let onCast = onCast, hover {
+                if false, let onCast = onCast, hover {
                     Button(action: onCast) {
                         Image(systemName: "airplayvideo")
                             .font(.system(size: 12, weight: .semibold))
