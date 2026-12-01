@@ -1,0 +1,20 @@
+本轮进度记录（2026-12-01 新一轮，批次0-8）
+备份根：D:\四叶草TV-源码-6.1.4\build-win\.qw-backups\2026-12-01-02\
+证据层级：本会话 shell 全部不可用，无法编译，所有代码改动均为 [已修复-待验证]。
+
+完成状态：
+- [完成] 批次0：快照 + 上两轮改动复核（sync/state/danmaku/douban/aggregate 全部逐行读过）；#12 由「已解决」降级为 [已修复-待验证]。
+- [完成] 批次1：proxy.rs 安全加固（token 403/常量时间比较/CORS 白名单/Host+Origin 校验/userinfo+组播+尾点校验）+ douban.rs #18 回归测试 + Tauri 权限面审查（无需改动）。
+- [完成] 批次2：update.rs（safe_file_name 保留设备名/ADS/尾点空格、download_url_ok https+GitHub 白名单、临时文件+原子重命名、无 SHA256 拒绝、测试扩充）。无 zip 解压面。
+- [完成] 批次3：状态与同步死代码（#3/#9/#14）——state.rs clear_legacy_sync_token + #3/#14 测试；sync.rs logout 改中性返回 + 模块头死代码注释。subagent 通读 app.js 3111 行确认 doSyncLogout 是死代码。
+- [完成] 批次4：配置加载与解码（#6/#7/#8）——config.rs 本地读取 64MB 上限 + file:// 测试补齐 + load_config_fallback 会话内回退；http.rs decode_body 全链路解码 + 4 测试。
+- [完成] 批次5：被吞掉的错误（#10）——state.rs init 读盘/解析失败不覆盖原文件+备份 state.json.bak（最严重数据丢失）；search/http/update/cred/lib/power/logx 吞错补留痕；sync/danmaku/douban 其余吞错经核实为功能降级、未改。
+- [完成] 批次6：对抗式自审——确认并修复两处真问题，新增 #19：(a) http.rs 重定向 SSRF（Policy::none + 手动逐跳 host/IP 校验）；(b) aggregate.rs 翻页缓存无界增长（PAGES_CACHE_MAX=128）。6 个 agent 逐维度排除其余疑点。
+- [完成] 批次7：#17 聚合首屏——probe() 父分类与叶子分类交错（interleave_preferred_leaves 纯函数+测试），take(4) 窗口必含叶子分类；探测范围/并发/超时不变。
+- [完成] 批次8：收尾通读 + CHANGELOG/ISSUES 同步 + 五节报告。全部 0-8 批次完成。
+
+备份覆盖：src-tauri/src/ 全部 23 个 .rs + Cargo.toml + tauri.conf.json + capabilities/default.json + ISSUES.md + CHANGELOG.md 已落盘（read+write 转录，换行可能 LF，非严格字节级）。ui/、Cargo.lock、build.rs 未字节级备份，本轮不改。
+
+编辑失误记录（如实）：m00203 在 douban.rs 无备份时先加测试，m00211 撤销、备份后 m00223 重做；update.rs is_windows_reserved 初版类型错误已改；safe_file_name 主名尾空格检查补齐。
+
+全部批次已完成。本会话 shell 全程不可用，所有改动 [已修复-待验证]，需用户在本机执行 cargo test / cargo build 验收（详见 CHANGELOG.md 2026-12-01 新一轮节与收尾报告第 3 节）。

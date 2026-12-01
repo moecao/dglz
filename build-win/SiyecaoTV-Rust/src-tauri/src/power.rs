@@ -54,14 +54,20 @@ mod imp {
 
     fn set_throttle(pid: u32, off: bool) {
         unsafe {
-            let h: HANDLE = match OpenProcess(PROCESS_SET_INFORMATION, false, pid) { Ok(h) => h, Err(_) => return };
+            let h: HANDLE = match OpenProcess(PROCESS_SET_INFORMATION, false, pid) {
+                Ok(h) => h,
+                Err(e) => { log::debug!("[power] OpenProcess({}) 失败，跳过该进程的节流设置: {}", pid, e); return; }
+            };
             // off=true：显式声明「不要节流」；off=false：ControlMask=0 交还系统自动管理
             let st = PROCESS_POWER_THROTTLING_STATE {
                 Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                 ControlMask: if off { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
                 StateMask: 0,
             };
-            let _ = SetProcessInformation(h, ProcessPowerThrottling, &st as *const _ as *const core::ffi::c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+            // #10：核心的反节流设置失败必须留痕，否则播放期卡顿无从排查
+            if let Err(e) = SetProcessInformation(h, ProcessPowerThrottling, &st as *const _ as *const core::ffi::c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) {
+                log::warn!("[power] SetProcessInformation({}) 失败: {}", pid, e);
+            }
             let _ = CloseHandle(h);
         }
     }

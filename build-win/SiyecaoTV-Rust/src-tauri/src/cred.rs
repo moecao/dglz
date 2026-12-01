@@ -42,9 +42,10 @@ mod imp {
         }
     }
 
-    pub fn delete(target: &str) {
+    pub fn delete(target: &str) -> bool {
         let t = wide(target);
-        unsafe { let _ = CredDeleteW(PCWSTR(t.as_ptr()), CRED_TYPE_GENERIC, None); }
+        // #10：删除失败不能静默当成功，否则调用方会误判敏感值已清除
+        unsafe { CredDeleteW(PCWSTR(t.as_ptr()), CRED_TYPE_GENERIC, None).is_ok() }
     }
 }
 
@@ -52,7 +53,7 @@ mod imp {
 mod imp {
     pub fn write(_: &str, _: &str) -> bool { false }
     pub fn read(_: &str) -> Option<String> { None }
-    pub fn delete(_: &str) {}
+    pub fn delete(_: &str) -> bool { false }
 }
 
 #[cfg(not(test))]
@@ -61,9 +62,13 @@ pub const SYNC_TOKEN: &str = "SiyecaoTV/syncToken";
 #[cfg(test)]
 pub const SYNC_TOKEN: &str = "SiyecaoTV/syncToken-TEST";
 
-/// 写入；空串等于删除。返回是否成功落入凭据库。
+/// 写入；空串等于删除。返回是否成功落入凭据库（删除时返回删除是否成功）。
 pub fn set(target: &str, secret: &str) -> bool {
-    if secret.is_empty() { imp::delete(target); return true; }
+    if secret.is_empty() {
+        let ok = imp::delete(target);
+        if !ok { log::warn!("[cred] 删除凭据失败: {}", target); }
+        return ok;
+    }
     imp::write(target, secret)
 }
 

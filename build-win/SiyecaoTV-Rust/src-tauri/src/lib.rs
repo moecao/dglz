@@ -54,7 +54,12 @@ async fn ipc(app: tauri::AppHandle, channel: String, args: Value) -> Result<Valu
         "update:install" => Ok(update::install()),
         "open:external" => {
             let u = args["url"].as_str().unwrap_or("");
-            if u.starts_with("http://") || u.starts_with("https://") { let _ = tauri_plugin_opener::open_url(u, None::<&str>); }
+            if u.starts_with("http://") || u.starts_with("https://") {
+                // #10：打开外部链接失败此前被静默吞掉；保留原返回形状（Null）以免影响前端契约，仅留痕
+                if let Err(e) = tauri_plugin_opener::open_url(u, None::<&str>) {
+                    log::error!("[open] 打开外部链接失败 {}: {}", u, e);
+                }
+            }
             Ok(Value::Null)
         }
         "config:pick-file" => {

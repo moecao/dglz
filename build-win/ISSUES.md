@@ -47,7 +47,8 @@ Tauri 2 + Rust 后端，前端 renderer/ 基本原样复用，IPC 保持同名�
 - 第 12 条（aggregateQuickHome 后台探测无取消机制）—— **已解决**：`quick_home()` 新增 `ProbeGuard`，持有每个探测任务的
   `tokio::task::AbortHandle`；所有波次处理完（命中电影、用完 3 波、或出错返回）后统一 `abort()` 掉还没完成的任务，不再让它们
   继续在后台跑到自己的 20s 上限。本地 mock 服务器集成测试验证了"abort 后请求确实不会跑到自然完成"。详见 `CHANGELOG.md`
-  2026-12-01 批次01 的 C 节。[reasoned-only，待 cargo test 验证——取消/网络中断类行为依赖真实 tokio 调度，静态阅读不能替代一次真实运行]
+  2026-12-01 批次01 的 C 节。本轮（2026-12-01 新一轮）批次0 已逐行复核 ProbeGuard 的 Drop 路径与取消后状态残留，静态无问题；
+  因本会话无法运行 cargo，状态由「已解决」降级为 `[已修复-待验证]`——取消/网络中断类行为依赖真实 tokio 调度，静态阅读不能替代一次真实运行。
 - 新增发现：详见 `CHANGELOG.md` 2026-11-30 批次01 的 #1（sync.rs 同步排序可被超界数值永久污染）与 #2（state.rs 偏好设置无服务端边界校验）。
 
 ## 2026-12-01 批次01（对抗式自审续 + IPC 字段核对，对照当前 Rust 源码，不涉及真机）
@@ -61,3 +62,25 @@ Tauri 2 + Rust 后端，前端 renderer/ 基本原样复用，IPC 保持同名�
   导致 `sync:login/register/logout/push/pull/now`、`devices:list`、`device:info` 的 `loggedIn`、`remote:play`、
   `remote:ack`、`sync:updated` 事件、`remote:command` 事件在当前架构下全部是不会被触发的死代码；`device:playing`
   （本机防息屏）不受影响。若要重新接通这组功能，应是独立的一轮架构性任务。[代码可见]
+
+## 2026-12-01 新一轮（批次0-8 冲刺）状态更新
+
+- 第 1 条（本地代理 SSRF / 开放代理）：`proxy.rs` 补常量时间 token 校验（失败 403）、CORS 去 `*` 改白名单、Host/Origin 校验防 DNS rebinding、userinfo 拒绝、组播/尾点 IP 校验，保留校验过的 IP 直连与每跳重定向校验。`[已修复-待验证]`（batch1）。
+- 第 5/16 条（更新无校验 / 文件名路径穿越）：`update.rs` 文件名清洗增加 Windows 保留设备名、ADS、尾点空格；下载地址限定 https + GitHub moecao/dglz 发布资源；无 SHA256 拒绝下载；临时文件 + 原子重命名落盘。`[已修复-待验证]`（batch2）。
+- 第 12 条：复核 ProbeGuard 后由「已解决」改为 `[已修复-待验证]`（batch0）。
+- 第 18 条（豆瓣 quiet 搜索）：`douban.rs:254` 已用 `search::search_quiet`；本轮补回归测试锁定。`[已修复-待验证]`（batch1）。
+- 第 3 条（syncToken 明文）：`state.rs::init()` 加载旧明文迁入凭据库后统一清除内存字段，`clear_legacy_sync_token()` + 测试 `legacy_sync_token_is_cleared_before_disk_write`。`[已修复-待验证]`（batch3）。
+- 第 9 条（sync:logout 清本机数据）：`sync.rs::ipc()` 的 sync:logout 改为直接返回 `{"ok":true}`，不清 history/favorites；app.js 的 doSyncLogout 是死代码且前端自清内存。`[已修复-待验证]`（batch3）。
+- 第 14 条（成人过滤语义）：`state.rs` 测试 `adult_filter_semantics_are_preserved` 三点全锁定，语义不变。`[已修复-待验证]`（batch3）。
+- 第 6 条（file:// 路径）：`config.rs::local_path()` 已用 url::to_file_path，测试补齐 C:/、%20+中文、localhost、UNC；本地读取加 64MB 上限。`[已修复-待验证]`（batch4）。
+- 第 7 条（GBK 解码）：`http.rs::decode_body()` 改为 BOM→Content-Type→HTML meta→UTF-8 严格→GBK→lossy，4 个新测试。`[已修复-待验证]`（batch4）。
+- 第 8 条（精确源失败改写 prefs）：`config.rs` 新增 `load_config_fallback()`，失败只会话内临时回退、不写持久化、warning 明确保留选择。`[已修复-待验证]`（batch4）。
+- 第 10 条（被吞掉的错误 / 数据丢失）：最严重的 `state.rs::init()` 读盘/解析失败后用默认值覆盖原文件导致历史/收藏永久丢失已修复（解析失败先备份 state.json.bak、读取失败跳过首次覆盖）；search/http/update/cred/lib/power/logx 各吞错点补留痕。`[已修复-待验证]`（batch5）。
+- 第 17 条（聚合首屏只认父分类、探测范围窄）：`aggregate.rs::probe()` 父分类与叶子分类交错，`take(4)` 窗口内必含叶子分类，回退叶子分类能力补齐；探测范围/并发上限/超时语义不变。`[已修复-待验证]`（batch7）。
+- 其余第 4、11、13、15 条此前已核实解决，本轮未再改动。
+
+## 2026-12-01 新一轮新增问题
+
+- 19. 【本轮新增，已修复】两处确认问题，均 `[已修复-待验证]`（batch6）：
+  - (a) `http.rs` 自动重定向 SSRF：CLIENT 的 `.redirect(Policy::limited(10))` 不校验 Location 的 host/IP，恶意源可用 302 引向 127.0.0.1 / 169.254.169.254 泄露内网/元数据。改为 `Policy::none()` + `request()` 手动逐跳校验（同 origin 信任；跨 origin 校验 host 解析出的全部 IP 为公网，覆盖环回/私网/169.254/CGNAT/组播/ULA/IPv4-mapped），重定向 POST 转 GET。测试 `redirect_target_validation_blocks_ssrf` / `unsafe_ip_classification`。
+  - (b) `aggregate.rs::271` 翻页缓存 `CACHE.pages` 无界增长：加 `PAGES_CACHE_MAX=128` + 超限整体清空，测试 `pages_cache_is_bounded`。

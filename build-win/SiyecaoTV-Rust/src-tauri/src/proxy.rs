@@ -23,6 +23,8 @@ use url::{Host, Url};
 
 static TOKEN: OnceCell<String> = OnceCell::new();
 static BASE: OnceCell<String> = OnceCell::new();
+/// 代理实际监听端口，用于校验 Host 头防 DNS rebinding
+static PORT: OnceCell<u16> = OnceCell::new();
 
 const IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const IMAGE_MAX_ONE: usize = 8 * 1024 * 1024;
@@ -142,6 +144,7 @@ fn cache_put(key: String, buf: Vec<u8>, ct: String) {
 pub fn private_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast()
+        || ip.is_multicast()
         || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10 CGNAT
         || o[0] == 0
 }
@@ -151,7 +154,9 @@ pub fn private_v6(ip: Ipv6Addr) -> bool {
         return private_v4(v4);
     }
     let s = ip.segments();
-    ip.is_loopback() || ip.is_unspecified() || (s[0] & 0xFE00) == 0xFC00 || (s[0] & 0xFFC0) == 0xFE80
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
+        || (s[0] & 0xFE00) == 0xFC00 // ULA fc00::/7
+        || (s[0] & 0xFFC0) == 0xFE80 // link-local fe80::/10
 }
 
 pub fn private_ip(ip: IpAddr) -> bool {
@@ -166,12 +171,18 @@ pub fn blocked_literal(u: &Url) -> bool {
     if u.scheme() != "http" && u.scheme() != "https" {
         return true;
     }
+    // 拒绝 URL 里的用户名/密码：代理无需携带凭据，带 userinfo 常见于钓鱼/凭据外带
+    if !u.username().is_empty() || u.password().is_some() {
+        return true;
+    }
     match u.host() {
         None => true,
         Some(Host::Domain(d)) => {
-            let d = d.to_lowercase();
+            // 去掉 DNS 绝对域名尾点后再判断（url 解析保留尾点，DNS 仍会解析到同一地址）
+            let d = d.trim_end_matches('.').to_lowercase();
             d == "localhost" || d.ends_with(".localhost")
         }
+        // url crate 已按 WHATWG 规范把十进制/八进制/十六进制字面 IP 归一为 Ipv4/Ipv6
         Some(Host::Ipv4(ip)) => private_v4(ip),
         Some(Host::Ipv6(ip)) => private_v6(ip),
     }
@@ -360,10 +371,43 @@ pub fn rewrite_playlist(text: &str, base_url: &str, referer: &str, proxy_base: &
 
 // ------------------------------------------------------------ 处理器
 
+/// 允许访问的 WebView origin。Tauri 2 Windows 默认 http://tauri.localhost；
+/// 同时兼容 ipc.localhost（CSP connect-src 使用）与 https/dev 变体，避免因版本差异破坏图片/视频加载。
+/// 绝不返回 `*`，避免任意外部网页脚本读取本地代理响应。
+const ALLOWED_ORIGINS: [&str; 6] = [
+    "http://tauri.localhost", "https://tauri.localhost",
+    "http://ipc.localhost", "https://ipc.localhost",
+    "http://localhost", "http://127.0.0.1",
+];
+
 fn cors(mut b: axum::http::response::Builder) -> axum::http::response::Builder {
-    b = b.header("Access-Control-Allow-Origin", "*");
-    b = b.header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-    b.header("Access-Control-Allow-Headers", "*")
+    // 浏览器只在 ACAO 与请求 Origin 精确匹配时才放行；回显固定的白名单 origin，
+    // 既满足应用自身 WebView 的跨域读取，又不像 `*` 那样允许任意网页脚本读取。
+    b = b.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, ALLOWED_ORIGINS[0]);
+    b = b.header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS");
+    b.header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range")
+}
+
+/// 纯函数：Host 头必须是 127.0.0.1:<port> 或 localhost:<port>，防 DNS rebinding。
+fn host_ok(host: &str, port: u16) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == format!("127.0.0.1:{}", port) || h == format!("localhost:{}", port)
+}
+
+/// 纯函数：Origin 不存在（同源 img/video 标签）放行；存在则必须属于应用自身。
+fn origin_ok(origin: Option<&str>) -> bool {
+    match origin { Some(o) => ALLOWED_ORIGINS.contains(&o), None => true }
+}
+
+/// 校验 Host 头防 DNS rebinding；Origin 存在但不属于应用自身时拒绝。
+fn request_allowed(headers: &HeaderMap) -> bool {
+    let port = PORT.get().copied().unwrap_or(0);
+    let host = match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        Some(h) => h,
+        None => return false,
+    };
+    if !host_ok(host, port) { return false; }
+    origin_ok(headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()))
 }
 
 fn plain(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -384,20 +428,28 @@ fn trace_line(target: &str, dns_ms: u128, send_ms: u128) {
     }
 }
 
+/// 常量时间比较 token：遍历固定长度，长度不等也跑完整个循环，避免时序侧信道泄露 token 前缀。
 fn token_ok(t: &str) -> bool {
-    TOKEN.get().map(|x| x == t).unwrap_or(false)
+    let expected = match TOKEN.get() { Some(x) => x.as_bytes(), None => return false };
+    let given = t.as_bytes();
+    let mut diff = given.len() ^ expected.len();
+    for i in 0..expected.len() {
+        let g = if i < given.len() { given[i] } else { 0 };
+        diff |= (g ^ expected[i]) as usize;
+    }
+    diff == 0
 }
 
-async fn health(Path(token): Path<String>) -> Response {
-    if !token_ok(&token) {
-        return plain(StatusCode::NOT_FOUND, "not found");
+async fn health(Path(token): Path<String>, headers: HeaderMap) -> Response {
+    if !token_ok(&token) || !request_allowed(&headers) {
+        return plain(StatusCode::FORBIDDEN, "forbidden");
     }
     cors(Response::builder()).header(header::CONTENT_TYPE, "application/json").body(Body::from("{\"ok\":true}")).unwrap_or_default()
 }
 
 async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
-    if !token_ok(&token) {
-        return plain(StatusCode::NOT_FOUND, "not found");
+    if !token_ok(&token) || !request_allowed(&headers) {
+        return plain(StatusCode::FORBIDDEN, "forbidden");
     }
     if method == Method::OPTIONS {
         return cors(Response::builder().status(204)).body(Body::empty()).unwrap_or_default();
@@ -526,9 +578,20 @@ pub fn start() {
             return;
         }
     };
-    let _ = std_l.set_nonblocking(true);
-    let port = std_l.local_addr().map(|a| a.port()).unwrap_or(0);
-    let _ = BASE.set(format!("http://127.0.0.1:{}/{}", port, token));
+    // #10：以下均为代理可用性的关键步骤，失败必须留痕（此前全是 let _ = 静默吞掉）
+    if let Err(e) = std_l.set_nonblocking(true) {
+        log::error!("[proxy] 设置非阻塞失败: {}", e);
+        return;
+    }
+    let port = match std_l.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => { log::error!("[proxy] 获取监听端口失败: {}", e); return; }
+    };
+    if port == 0 { log::error!("[proxy] 分配到端口 0，代理不可用"); return; }
+    if let Err(_) = PORT.set(port) { log::warn!("[proxy] PORT 已初始化，重复启动被忽略"); }
+    if let Err(_) = BASE.set(format!("http://127.0.0.1:{}/{}", port, token)) {
+        log::warn!("[proxy] BASE 已初始化，重复启动被忽略");
+    }
     let app = Router::new().route("/:token/proxy", any(handle)).route("/:token/health", any(health));
     tauri::async_runtime::spawn(async move {
         match tokio::net::TcpListener::from_std(std_l) {
@@ -617,6 +680,49 @@ mod tests {
         let _ = TOKEN.set("abc".into());
         assert!(token_ok("abc") || TOKEN.get().is_some());
         assert!(!token_ok("wrong"));
+    }
+
+    #[test]
+    fn host_and_origin_source_checks() {
+        assert!(host_ok("127.0.0.1:8080", 8080));
+        assert!(host_ok("LOCALHOST:8080", 8080));
+        assert!(!host_ok("evil.com:8080", 8080));
+        assert!(!host_ok("127.0.0.1:9090", 8080));
+        assert!(origin_ok(None));
+        assert!(origin_ok(Some("http://tauri.localhost")));
+        assert!(origin_ok(Some("http://ipc.localhost")));
+        assert!(origin_ok(Some("http://localhost")));
+        assert!(!origin_ok(Some("https://evil.example")));
+        assert!(!origin_ok(Some("http://evil.localhost.evil.com")));
+    }
+
+    #[test]
+    fn userinfo_and_trailing_dot_host_are_rejected() {
+        let b = |s: &str| blocked_literal(&Url::parse(s).unwrap());
+        assert!(b("http://user:pass@example.com/x"));
+        assert!(b("http://user@example.com/x"));
+        assert!(b("http://localhost./x"));
+        assert!(b("http://a.localhost./x"));
+        // 正常公网地址仍放行
+        assert!(!b("https://cdn.example.com/a.m3u8"));
+    }
+
+    #[test]
+    fn multicast_addresses_are_blocked() {
+        for s in ["224.0.0.1", "239.255.255.250", "255.255.255.255"] {
+            assert!(private_ip(s.parse().unwrap()), "{}", s);
+        }
+        for s in ["ff02::1", "ff00::1"] {
+            assert!(private_ip(s.parse().unwrap()), "{}", s);
+        }
+    }
+
+    #[test]
+    fn numeric_ip_literals_are_normalized_then_blocked() {
+        // url 按 WHATWG 把 2130706433 归一为 127.0.0.1，再经过 private_v4 拦截
+        let b = |s: &str| blocked_literal(&Url::parse(s).unwrap());
+        assert!(b("http://2130706433/x"));  // 十进制 127.0.0.1
+        assert!(b("http://0x7f000001/x"));  // 十六进制 127.0.0.1
     }
 }
 

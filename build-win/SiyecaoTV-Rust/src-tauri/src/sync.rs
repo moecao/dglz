@@ -1,6 +1,10 @@
 //! 账号、播放记录/收藏云同步、设备心跳与投屏。对应 main.js 的 sync* / device* / favorites* / state:set。
 //! 注意：同步服务地址在原版里是明文 http，服务器同步已移除，默认不再连接任何服务器。
 //! syncToken 存于 Windows 凭据库（见 state.rs）。
+//!
+//! 【已下线，保留 IPC 兼容】本模块里的 sync:/devices:/remote: 系列 IPC 命令为保持与现有 app.js
+//! 的调用签名兼容而保留：base()/token() 恒为空，request() 立即返回 Err，不会发起任何网络请求；
+//! 除本机防息屏的 device:playing 外，其余命令不改写本机数据。是否删除这组死代码另列「待决策」。
 
 use crate::{config, http, names, proxy, state};
 use once_cell::sync::{Lazy, OnceCell};
@@ -401,14 +405,9 @@ pub async fn ipc(channel: &str, args: &Value) -> Option<Value> {
     Some(match channel {
         "sync:login" => auth("/login", args).await,
         "sync:register" => auth("/register", args).await,
-        "sync:logout" => {
-            if !token().is_empty() { let _ = request("/device/leave", true, Some(json!({ "id": state::pref_str("deviceId") })), true).await; }
-            *PLAYING.lock() = None;
-            UPLOAD_PENDING.store(false, Ordering::SeqCst);
-            UPLOAD_GEN.fetch_add(1, Ordering::SeqCst);
-            state::save_now(&json!({ "preferences": { "syncUsername": "", "syncToken": "" }, "history": [], "favorites": [] }));
-            json!({ "ok": true })
-        }
+        // #9：服务器账号同步已下线。前端 doSyncLogout() 是死代码（无调用点），且它自己会清内存并渲染。
+        // Rust 侧保持 IPC 返回形状兼容（{"ok":true}），但不再清空本机 history/favorites，避免未登录用户丢数据。
+        "sync:logout" => json!({ "ok": true }),
         "sync:push" => { let mut r = upload().await; r["history"] = state::snapshot()["history"].clone(); r }
         "sync:pull" => { let mut r = download(true).await; r["history"] = state::snapshot()["history"].clone(); r }
         "sync:now" => {

@@ -348,4 +348,15 @@ mod tests {
         assert!(m.len() <= 10, "容量不应超过上限");
         assert!(m.contains_key("k14"), "最近一次插入应该在");
     }
+
+    /// #18 回归：豆瓣预解析必须走 search_quiet（track=false，不推进全局代数、不取消用户搜索）。
+    /// 模式串用 concat! 拆分，避免测试自身字符串被 include_str 读进去造成假阳性。
+    #[test]
+    fn resolve_uses_quiet_search_and_never_bumps_generation() {
+        let src = include_str!("douban.rs");
+        let quiet = concat!("search", "::", "search_quiet");
+        let loud = concat!("search", "::", "search_all");
+        assert!(src.contains(quiet), "豆瓣解析必须调用 search_quiet");
+        assert!(!src.contains(loud), "豆瓣解析不得调用会占用全局代数的 search_all");
+    }
 }

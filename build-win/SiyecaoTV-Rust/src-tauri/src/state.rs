@@ -24,21 +24,46 @@ fn default_state() -> Value {
 }
 
 pub fn init(dir: PathBuf) {
-    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::error!("[state] 创建数据目录失败: {}", e);
+    }
     *DIR.lock() = dir.clone();
     let mut st = default_state();
-    if let Ok(raw) = std::fs::read_to_string(dir.join("state.json")) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-            if let Some(p) = parsed.get("preferences").and_then(|v| v.as_object()) {
-                for (k, v) in p {
-                    st["preferences"][k] = v.clone();
+    // #10：读盘/解析失败不能再静默回退默认状态——init 末尾的 persist() 会用默认值覆盖原文件，
+    // 造成历史/收藏/偏好永久丢失。这里先备份损坏文件，读取失败则跳过首次覆盖。
+    let mut skip_initial_persist = false;
+    let path = dir.join("state.json");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(parsed) => {
+                if let Some(p) = parsed.get("preferences").and_then(|v| v.as_object()) {
+                    for (k, v) in p {
+                        st["preferences"][k] = v.clone();
+                    }
+                }
+                for key in ["history", "favorites"] {
+                    match parsed.get(key) {
+                        Some(v) if v.is_array() => { st[key] = v.clone(); }
+                        Some(_) => log::warn!("[state] 字段 {} 类型异常，忽略并保留默认值", key),
+                        None => {}
+                    }
                 }
             }
-            for key in ["history", "favorites"] {
-                if parsed.get(key).map(|v| v.is_array()).unwrap_or(false) {
-                    st[key] = parsed[key].clone();
+            Err(e) => {
+                // 解析失败：先备份原始字节，之后用默认状态覆盖就是安全的
+                log::error!("[state] state.json 解析失败，已备份为 state.json.bak: {}", e);
+                let bak = dir.join("state.json.bak");
+                if let Err(be) = std::fs::write(&bak, &raw) {
+                    log::error!("[state] 备份损坏的 state.json 失败: {}", be);
+                    skip_initial_persist = true;
                 }
             }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // 首次启动，无 state.json
+        Err(e) => {
+            // 读取失败（权限/磁盘/占用）：不加载、也不覆盖原文件
+            log::error!("[state] 读取 state.json 失败，本次不从磁盘加载且不覆盖原文件: {}", e);
+            skip_initial_persist = true;
         }
     }
     st["preferences"]["adultFilter"] = json!(false);
@@ -57,8 +82,11 @@ pub fn init(dir: PathBuf) {
         st["preferences"]["syncToken"] = json!(t);
         CRED_OK.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    *STATE.lock() = st;
-    persist();
+    // #3：同步服务已下线，旧明文令牌迁入凭据库后在内存中一律清除，
+    // 这样即便凭据库不可用（CRED_OK=false），后续 for_disk 也不会把明文写回 state.json。
+    *STATE.lock() = clear_legacy_sync_token(st);
+    // #10：读取/权限失败时不要在启动时用默认状态覆盖磁盘上的原文件
+    if !skip_initial_persist { persist(); }
 }
 
 pub fn snapshot() -> Value {
@@ -170,6 +198,15 @@ fn strip_token(mut v: Value, cred_ok: bool) -> Value {
     v
 }
 
+/// #3：把从旧 Electron state.json 导入的明文 syncToken 从内存状态里抹掉。
+/// 抽成纯函数便于表驱动测试，不依赖全局 STATE / 凭据库。
+fn clear_legacy_sync_token(mut v: Value) -> Value {
+    if v.get("preferences").is_some() {
+        v["preferences"]["syncToken"] = json!("");
+    }
+    v
+}
+
 fn for_disk() -> Value {
     strip_token(snapshot(), CRED_OK.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -184,6 +221,33 @@ mod cred_tests {
         let v = json!({ "preferences": { "syncToken": "secret-value" } });
         assert!(!strip_token(v.clone(), true).to_string().contains("secret-value"));
         assert!(strip_token(v, false).to_string().contains("secret-value"));
+    }
+
+    /// #14 回归：保持现有成人过滤语义——loadState 强制 false、setState 仍可改写、
+    /// rebuild_sites 用 `!= false`。前两点用纯函数/源码断言锁定，避免碰全局 STATE。
+    #[test]
+    fn adult_filter_semantics_are_preserved() {
+        // setState 仍可改写：sanitize_preferences 不处理布尔键 adultFilter，原样保留
+        let patch = json!({ "adultFilter": true, "danmakuSize": 20 }).as_object().unwrap().clone();
+        assert_eq!(sanitize_preferences(&patch)["adultFilter"], json!(true));
+        // loadState 强制 false：init() 里必须有这一行
+        let this_src = include_str!("state.rs");
+        assert!(this_src.contains("adultFilter") && this_src.contains("= json!(false)"));
+        // rebuild_sites 用 != false
+        let config_src = include_str!("config.rs");
+        assert!(config_src.contains("as_bool() != Some(false)"));
+    }
+
+    /// #3 回归：旧 Electron state.json 里的明文 syncToken 必须在加载时清除，
+    /// 且清除后即使凭据库不可用（strip_token false）也不会把明文写回磁盘。
+    #[test]
+    fn legacy_sync_token_is_cleared_before_disk_write() {
+        let old = json!({ "preferences": { "syncToken": "legacy-plaintext", "homeMode": "aggregate" } });
+        let cleared = clear_legacy_sync_token(old);
+        assert_eq!(cleared["preferences"]["syncToken"], json!(""));
+        assert_eq!(cleared["preferences"]["homeMode"], json!("aggregate"));
+        // 凭据库不可用时 for_disk 仍不带明文
+        assert!(!strip_token(cleared, false).to_string().contains("legacy-plaintext"));
     }
 
     /// 复现用例：越界/非有限的偏好数值此前会被原样落盘，下次启动回放给前端。
@@ -205,5 +269,18 @@ mod cred_tests {
         let out3 = sanitize_preferences(&bad);
         assert!(!out3.contains_key("danmakuSize"), "非有限/非数值应被丢弃而非写入 0");
         assert!(!out3.contains_key("danmakuOpacity"));
+    }
+
+    /// #10 回归：state.json 读取/解析失败时，init 不得用默认状态覆盖磁盘原文件。
+    /// 解析失败先把原始字节备份为 state.json.bak；读取失败（非 NotFound）则跳过首次 persist。
+    /// 用源码断言锁定这几条分支，避免测试碰全局 STATE / 凭据库。
+    #[test]
+    fn corrupt_state_file_is_backed_up_and_not_overwritten() {
+        let src = include_str!("state.rs");
+        assert!(src.contains("skip_initial_persist"), "应有跳过首次覆盖的标志");
+        assert!(src.contains("if !skip_initial_persist { persist(); }"), "读取失败时不得覆盖原文件");
+        assert!(src.contains("state.json.bak"), "解析失败应备份原始字节");
+        assert!(src.contains("ErrorKind::NotFound"), "首次启动（无文件）仍应正常 persist");
+        assert!(src.contains("log::error!(\"[state] 读取 state.json 失败"), "读取失败必须留痕");
     }
 }

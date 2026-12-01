@@ -29,6 +29,17 @@ struct Cache {
 
 static CACHE: Lazy<Mutex<Cache>> = Lazy::new(|| Mutex::new(Cache { signature: String::new(), full: None, quick: None, pages: HashMap::new() }));
 
+/// #19：翻页缓存容量上限。前端反复翻页会让 pages HashMap 无限增长；缓存内容可随时重算，
+/// 超限时整体清空是安全的（比 detail.rs 的逐条 retain 更简单，且不会留下半新旧数据）。
+const PAGES_CACHE_MAX: usize = 128;
+
+fn pages_cache_put(pages: &mut HashMap<String, Vec<Value>>, key: String, value: Vec<Value>) {
+    if pages.len() >= PAGES_CACHE_MAX {
+        pages.clear();
+    }
+    pages.insert(key, value);
+}
+
 fn re(p: &str) -> Regex {
     crate::logx::re(p)
 }
@@ -85,6 +96,21 @@ pub fn canonical_section_name(name: &str) -> String {
 
 pub fn is_base_section(name: &str) -> bool {
     BASE_SECTION_NAMES.contains(&name.trim())
+}
+
+/// #17：把「优先分类（父分类）」与「叶子分类」交错排列，保证前 N 个探测目标里一定含叶子分类。
+/// 泛型实现便于纯函数测试，不依赖网络或 cms::Class。
+fn interleave_preferred_leaves<T>(preferred: Vec<T>, leaves: Vec<T>) -> Vec<T> {
+    let mut a = preferred.into_iter();
+    let mut b = leaves.into_iter();
+    let mut out = Vec::new();
+    loop {
+        let mut pushed = false;
+        if let Some(x) = a.next() { out.push(x); pushed = true; }
+        if let Some(x) = b.next() { out.push(x); pushed = true; }
+        if !pushed { break; }
+    }
+    out
 }
 
 fn sv(v: &Value) -> String {
@@ -267,8 +293,8 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
             if list.len() >= 30 { break; }
         }
     }
-    // 空结果可能只是源暂时超时，不缓存
-    if !list.is_empty() { CACHE.lock().pages.insert(cache_key, list.clone()); }
+    // 空结果可能只是源暂时超时，不缓存；#19：用容量受限的写入防止翻页缓存无界增长
+    if !list.is_empty() { pages_cache_put(&mut CACHE.lock().pages, cache_key, list.clone()); }
     log::info!("[aggCatSection] {} sources={} list={}", section.type_name, section.sources.len(), list.len());
     list
 }
@@ -353,10 +379,22 @@ async fn probe(site: Site, pools: Pools, series_fallback: Arc<Mutex<Option<Vec<V
             .collect();
         if cands.is_empty() { continue; }
         let num_tid = if idx == 0 { "1" } else { "2" };
-        let mut ordered: Vec<&cms::Class> = Vec::new();
-        for c in cands.iter() { if canonical_section_name(&c.type_name) == kind { ordered.push(*c); } }
-        for c in cands.iter() { if c.type_id.trim() == num_tid && !ordered.iter().any(|o| o.type_id == c.type_id) { ordered.push(*c); } }
-        for c in cands.iter() { if !ordered.iter().any(|o| o.type_id == c.type_id) { ordered.push(*c); } }
+        // #17 回退叶子分类：把「父分类(canonical/tid)」与「叶子分类(动作片/喜剧片等)」分成两组后
+        // 交错排列，确保下面 take(4) 的探测窗口里一定有叶子分类——否则某源电影父分类多于 4 个
+        // 且都返回空时，有数据的叶子分类永远轮不到，首屏必失败（#17 的核心场景）。
+        // 保留原有优先级：canonical 同名 > 数字 tid > 其余。
+        let mut preferred: Vec<&cms::Class> = Vec::new();
+        let mut leaves: Vec<&cms::Class> = Vec::new();
+        for c in cands.iter() {
+            if canonical_section_name(&c.type_name) == kind && !preferred.iter().any(|o| o.type_id == c.type_id) { preferred.push(*c); }
+        }
+        for c in cands.iter() {
+            if c.type_id.trim() == num_tid && !preferred.iter().any(|o| o.type_id == c.type_id) { preferred.push(*c); }
+        }
+        for c in cands.iter() {
+            if !preferred.iter().any(|o| o.type_id == c.type_id) && !leaves.iter().any(|o| o.type_id == c.type_id) { leaves.push(*c); }
+        }
+        let ordered: Vec<&cms::Class> = interleave_preferred_leaves(preferred, leaves);
         let mut hit: Option<(String, Vec<Value>)> = None;
         for cls in ordered.into_iter().take(4) {
             let t = cls.type_id.trim().to_string();
@@ -493,6 +531,19 @@ mod tests {
         assert!(j[1].get("parent").is_none());
     }
 
+    /// #17 回归：父分类与叶子分类交错后，前 4 个（probe 的 take(4) 窗口）必须含叶子分类，
+    /// 否则电影父分类多于 4 个且都返回空时首屏必失败。
+    #[test]
+    fn preferred_and_leaf_sections_are_interleaved() {
+        let out = interleave_preferred_leaves(vec!["p1", "p2", "p3", "p4", "p5"], vec!["l1", "l2", "l3"]);
+        assert_eq!(out, vec!["p1", "l1", "p2", "l2", "p3", "l3", "p4", "p5"]);
+        // 前 4 个里必须有叶子分类
+        assert!(out[..4].iter().any(|x| x.starts_with('l')));
+        // 一方为空时退化为另一方
+        assert_eq!(interleave_preferred_leaves(vec![1, 2], vec![]), vec![1, 2]);
+        assert_eq!(interleave_preferred_leaves(vec![], vec![3, 4]), vec![3, 4]);
+    }
+
     #[test]
     fn prioritize_is_stable_and_pushes_sensitive_last() {
         let secs = vec![sec("福利视频", &[]), sec("某自定义", &[]), sec("综艺", &[]), sec("电影", &[]), sec("另一自定义", &[])];
@@ -537,6 +588,21 @@ mod tests {
     fn base_section_names() {
         assert!(is_base_section(" 电视剧 "));
         assert!(!is_base_section("动作片"));
+    }
+
+    /// #19 回归：反复翻页写入缓存不得无界增长，超限后整体清空并保留最新一条。
+    #[test]
+    fn pages_cache_is_bounded() {
+        let mut pages: HashMap<String, Vec<Value>> = HashMap::new();
+        // 写满上限
+        for i in 0..PAGES_CACHE_MAX {
+            pages_cache_put(&mut pages, format!("key{}", i), vec![json!({"i": i})]);
+        }
+        assert_eq!(pages.len(), PAGES_CACHE_MAX);
+        // 再写一条触发清空：只剩最新一条
+        pages_cache_put(&mut pages, "latest".into(), vec![json!({"i": "latest"})]);
+        assert_eq!(pages.len(), 1);
+        assert!(pages.contains_key("latest"), "应保留最新写入的条目");
     }
 
     #[tokio::test]

@@ -11,7 +11,10 @@ pub const MAX_BODY: usize = 64 * 1024 * 1024;
 pub static CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::limited(10))
+        // #19：关闭 reqwest 自动重定向——它对 Location 的 host/IP 不做任何校验，
+        // 恶意源可用 302 把请求引向 127.0.0.1 / 169.254.169.254 造成 SSRF。
+        // 改由 request() 手动逐跳校验后跟随。
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(30))
@@ -20,7 +23,13 @@ pub static CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
         .http2_keep_alive_interval(Duration::from_secs(20))
         .http2_keep_alive_while_idle(true)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .unwrap_or_else(|e| {
+            // #10：构建失败会丢掉 UA/超时/重定向/keepalive 全部保护配置，必须留痕
+            log::error!("[http] 构建客户端失败，回退到默认客户端: {}", e);
+            // #19：即便兜底也不能启用自动重定向，否则仍可被 302 引导 SSRF
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
 });
 
 /// 从站点 api 地址提取去重后的源站（scheme://host:port），最多 max 个，仅 http/https
@@ -67,55 +76,182 @@ pub struct Opts {
     pub post_body: Option<String>,
 }
 
-pub async fn request(url: &str, opts: &Opts) -> Result<Response, String> {
-    let secs = if opts.timeout_secs == 0 { 12 } else { opts.timeout_secs };
-    let mut rb = if opts.post_body.is_some() { CLIENT.post(url) } else { CLIENT.get(url) };
-    for (k, v) in &opts.headers {
-        rb = rb.header(k.as_str(), v.as_str());
-    }
-    if let Some(b) = &opts.post_body {
-        rb = rb.body(b.clone());
-    }
-    let mut res = rb
-        .timeout(Duration::from_secs(secs))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {}", e))?;
-    let status = res.status().as_u16();
-    let content_type = res
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let mut body = Vec::new();
-    while let Some(chunk) = res.chunk().await.map_err(|e| format!("读取失败: {}", e))? {
-        if body.len() + chunk.len() > MAX_BODY {
-            return Err("响应体过大".into());
+/// #19：判断 IP 是否为不可作为重定向目标的地址（环回/私网/链路本地/云元数据/CGNAT/组播/保留）。
+/// 字面 IPv4-mapped IPv6 先拆成 v4 再判定，避免绕过。
+fn ip_is_unsafe(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr::{V4, V6};
+    match ip {
+        V4(v) => {
+            let o = v.octets();
+            v.is_loopback() || v.is_private() || v.is_link_local()
+                || v.is_unspecified() || v.is_broadcast() || v.is_multicast()
+                || (o[0] == 169 && o[1] == 254)          // 云元数据 / link-local
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64/10
+                || o[0] == 0                             // 0.0.0.0/8
         }
-        body.extend_from_slice(&chunk);
+        V6(v) => {
+            if let Some(mapped) = v.to_ipv4() { return ip_is_unsafe(V4(mapped)); }
+            let s = v.segments();
+            v.is_loopback() || v.is_unspecified() || v.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00             // ULA fc00::/7
+                || (s[0] & 0xffc0) == 0xfe80             // link-local fe80::/10
+        }
     }
-    Ok(Response { status, content_type, body })
 }
 
-/// 按 BOM → Content-Type charset → UTF-8 → GBK 的顺序解码
-pub fn decode_body(body: &[u8], content_type: &str) -> String {
-    if body.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(&body[3..]).into_owned();
+/// #19：校验并解析一条重定向 Location。
+/// 规则：scheme 仅 http/https、拒 userinfo；与初始 origin 相同则信任（用户显式配置的源，
+/// 含本地/局域网测试源）；跨 origin 时目标 host 解析出的所有 IP 必须是公网地址。
+fn redirect_target_ok(base: &url::Url, initial_origin: &str, location: &str) -> Result<url::Url, String> {
+    let next = base.join(location).map_err(|_| "无效的重定向地址".to_string())?;
+    match next.scheme() {
+        "http" | "https" => {}
+        _ => return Err("不支持的重定向协议".into()),
     }
-    let lower = content_type.to_lowercase();
-    if let Some(pos) = lower.find("charset=") {
-        let label = lower[pos + 8..].split(';').next().unwrap_or("").trim().trim_matches('"');
-        if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
-            if enc != encoding_rs::UTF_8 {
-                return enc.decode(body).0.into_owned();
-            }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err("重定向地址包含用户信息".into());
+    }
+    if next.origin().ascii_serialization() == initial_origin {
+        return Ok(next);
+    }
+    let host = next.host_str().ok_or_else(|| "重定向地址缺少主机".to_string())?;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip_is_unsafe(ip) { return Err("重定向目标为内网/保留地址".into()); }
+    } else {
+        use std::net::ToSocketAddrs;
+        let port = next.port_or_known_default().unwrap_or(80);
+        let addrs = (host, port).to_socket_addrs().map_err(|_| "重定向目标域名解析失败".to_string())?;
+        if addrs.into_iter().any(|sa| ip_is_unsafe(sa.ip())) {
+            return Err("重定向目标解析到内网/保留地址".into());
         }
     }
-    match std::str::from_utf8(body) {
-        Ok(s) => s.to_string(),
-        Err(_) => encoding_rs::GBK.decode(body).0.into_owned(),
+    Ok(next)
+}
+
+/// 最大手动重定向跳数，与原先 reqwest::Policy::limited(10) 保持一致
+const MAX_REDIRECTS: usize = 10;
+
+pub async fn request(url: &str, opts: &Opts) -> Result<Response, String> {
+    let secs = if opts.timeout_secs == 0 { 12 } else { opts.timeout_secs };
+    let initial_origin = url::Url::parse(url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+    let mut current = url.to_string();
+    let mut post_body = opts.post_body.clone();
+
+    for hop in 0..=MAX_REDIRECTS {
+        let parsed = url::Url::parse(&current).map_err(|_| "无效的 URL".to_string())?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            _ => return Err("不支持的协议".into()),
+        }
+        // #19：初始 URL 由调用方/用户配置提供（信任域内），后续每一跳都经 redirect_target_ok 校验
+        let mut rb = if post_body.is_some() { CLIENT.post(current.as_str()) } else { CLIENT.get(current.as_str()) };
+        for (k, v) in &opts.headers {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+        if let Some(b) = &post_body {
+            rb = rb.body(b.clone());
+        }
+        let mut res = rb
+            .timeout(Duration::from_secs(secs))
+            .send()
+            .await
+            .map_err(|e| format!("请求失败: {}", e))?;
+        let status = res.status().as_u16();
+
+        // 手动跟随 3xx：逐跳校验 Location，避免自动重定向把请求引向内网/元数据（SSRF）
+        if (300..400).contains(&status) {
+            if let Some(loc) = res.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
+                if hop < MAX_REDIRECTS {
+                    let next = redirect_target_ok(&parsed, &initial_origin, loc)?;
+                    log::debug!("[http] 跟随重定向 {} -> {}", current, next);
+                    current = next.to_string();
+                    post_body = None; // 重定向后转 GET，避免原始 POST 内容泄露到新目标
+                    continue;
+                }
+                return Err("重定向次数过多".into());
+            }
+        }
+
+        let content_type = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let mut body = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(|e| format!("读取失败: {}", e))? {
+            if body.len() + chunk.len() > MAX_BODY {
+                return Err("响应体过大".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        return Ok(Response { status, content_type, body });
     }
+    Err("重定向次数过多".into())
+}
+
+/// 从 Content-Type 头里提取 charset 标签
+fn charset_from_content_type(content_type: &str) -> Option<String> {
+    let lower = content_type.to_ascii_lowercase();
+    let pos = lower.find("charset=")?;
+    let label = lower[pos + 8..].split(';').next().unwrap_or("").trim().trim_matches('"').trim_matches('\'');
+    if label.is_empty() { return None; }
+    Some(label.to_string())
+}
+
+/// 从 HTML 头部的 <meta> 标签里提取 charset（只扫前 4KB，避免遍历整份响应体）
+fn charset_from_html_meta(head: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(&head[..head.len().min(4096)]).to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("<meta") {
+        let start = from + rel;
+        let end = text[start..].find('>').map(|e| start + e).unwrap_or(text.len());
+        let tag = &text[start..end];
+        if let Some(cp) = tag.find("charset") {
+            let after = &tag[cp + 7..];
+            if let Some(eq) = after.find('=') {
+                let val = after[eq + 1..].trim().trim_start_matches(['"', '\'']).trim();
+                let label: String = val.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+                if !label.is_empty() { return Some(label); }
+            }
+        }
+        if end <= from { break; }
+        from = end;
+    }
+    None
+}
+
+/// 按 BOM → Content-Type charset → HTML meta charset → UTF-8 严格 → GBK → lossy 的顺序解码（#7）
+pub fn decode_body(body: &[u8], content_type: &str) -> String {
+    // 1. UTF-8 BOM（明确编码，去掉 BOM 后按 UTF-8 解码）
+    if body.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return encoding_rs::UTF_8.decode(&body[3..]).0.into_owned();
+    }
+    // 2. Content-Type charset
+    let mut declared = charset_from_content_type(content_type);
+    // 3. HTML meta charset（头部未声明时才探测）
+    if declared.is_none() {
+        declared = charset_from_html_meta(body);
+    }
+    if let Some(label) = declared {
+        if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            // 声明 UTF-8 时不能直接用 enc.decode（它对非法字节静默替换），
+            // 要走下面的严格 UTF-8 → GBK 回退，以兼容"声明与实际不符"的站点。
+            if enc != encoding_rs::UTF_8 { return enc.decode(body).0.into_owned(); }
+        }
+    }
+    // 4. UTF-8 严格解码
+    match std::str::from_utf8(body) {
+        Ok(s) => return s.to_string(),
+        Err(_) => {}
+    }
+    // 5. GBK 解码（GBK 是 GB2312/GB18030 常用子集，encoding_rs 的 GBK 可覆盖）
+    let (s, _, had_errors) = encoding_rs::GBK.decode(body);
+    if !had_errors { return s.into_owned(); }
+    // 6. 最后才用 lossy
+    String::from_utf8_lossy(body).into_owned()
 }
 
 pub async fn fetch_text(url: &str, opts: &Opts) -> Result<String, String> {
@@ -136,7 +272,11 @@ pub async fn fetch_json(url: &str, opts: &Opts) -> Result<serde_json::Value, Str
     if text.len() > 256 * 1024 {
         return tokio::task::spawn_blocking(move || parse_json_lenient(&text))
             .await
-            .unwrap_or_else(|_| Err("数据解析失败".to_string()));
+            // #10：JoinError（解析任务 panic）此前被压成泛化错误，现场全丢
+            .unwrap_or_else(|e| {
+                log::error!("[http] JSON 解析任务异常: {}", e);
+                Err("数据解析失败".to_string())
+            });
     }
     parse_json_lenient(&text)
 }
@@ -144,7 +284,11 @@ pub async fn fetch_json(url: &str, opts: &Opts) -> Result<serde_json::Value, Str
 pub fn parse_json_lenient(text: &str) -> Result<serde_json::Value, String> {
     let cleaned = text.replace('\u{FEFF}', "");
     let start = cleaned.find(['{', '[']).unwrap_or(0);
-    serde_json::from_str(&cleaned[start..]).map_err(|_| "数据解析失败".to_string())
+    // #10：保留对外错误文案不变（兼容调用方），但把 serde 的行列号/原因写进日志
+    serde_json::from_str(&cleaned[start..]).map_err(|e| {
+        log::warn!("[http] JSON 解析失败: {}", e);
+        "数据解析失败".to_string()
+    })
 }
 
 #[cfg(test)]
@@ -157,5 +301,75 @@ mod prewarm_tests {
             .iter().map(|s| s.to_string()).collect();
         assert_eq!(prewarm_origins(&apis, 8), vec!["https://a.com", "http://b.com:8080", "https://d.com"]);
         assert_eq!(prewarm_origins(&apis, 2).len(), 2);
+    }
+
+    /// #7：GBK 中文字节串必须按 GBK 解码（而不是 latin1）
+    #[test]
+    fn decodes_gbk_chinese_bytes() {
+        // "中文" 的 GBK 编码：D6 D0 CE C4
+        let gbk = [0xD6, 0xD0, 0xCE, 0xC4];
+        assert_eq!(decode_body(&gbk, "text/html; charset=gbk"), "中文");
+    }
+
+    /// #7：UTF-8 BOM 要剥掉且不出现 U+FEFF
+    #[test]
+    fn decodes_utf8_bom_without_leading_marker() {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("中文测试".as_bytes());
+        assert_eq!(decode_body(&bytes, ""), "中文测试");
+    }
+
+    /// #7：声明 charset 与实际不符时按实际字节走（声明 utf-8 但内容是 GBK）
+    #[test]
+    fn charset_mismatch_falls_back_to_actual_bytes() {
+        let gbk = [0xD6, 0xD0, 0xCE, 0xC4];
+        assert_eq!(decode_body(&gbk, "text/html; charset=utf-8"), "中文");
+    }
+
+    /// #7：Content-Type 未声明 charset 时，用 HTML meta charset
+    #[test]
+    fn decodes_via_html_meta_charset() {
+        let mut html = b"<html><head><meta charset=\"gbk\"></head><body>".to_vec();
+        html.extend_from_slice(&[0xD6, 0xD0]); // "中"
+        html.extend_from_slice(b"</body></html>");
+        let out = decode_body(&html, "text/html");
+        assert!(out.contains("中"), "应按 meta charset=gbk 解码，实际: {}", out);
+    }
+
+    /// #19 回归：重定向目标校验必须拒绝内网/元数据/userinfo/非 http(s)，
+    /// 放行同 origin 与跨 origin 的公网字面 IP。用字面 IP 避免测试依赖 DNS。
+    #[test]
+    fn redirect_target_validation_blocks_ssrf() {
+        let base = url::Url::parse("http://example.com/api").unwrap();
+        let origin = "http://example.com";
+        // 同 origin 放行
+        assert!(redirect_target_ok(&base, origin, "/other").is_ok());
+        // 跨 origin 公网字面 IP 放行
+        assert!(redirect_target_ok(&base, origin, "http://8.8.8.8/x").is_ok());
+        // 内网 / 云元数据 / 环回 / CGNAT 拒绝
+        for loc in ["http://127.0.0.1:9222/json", "http://169.254.169.254/latest/meta-data/",
+                    "http://10.0.0.1/x", "http://192.168.1.1/x", "http://100.64.0.1/x", "http://0.0.0.0/x"] {
+            assert!(redirect_target_ok(&base, origin, loc).is_err(), "应拒绝内网目标: {}", loc);
+        }
+        // userinfo 与非 http(s) 协议拒绝
+        assert!(redirect_target_ok(&base, origin, "http://user@8.8.8.8/x").is_err());
+        assert!(redirect_target_ok(&base, origin, "ftp://8.8.8.8/x").is_err());
+        assert!(redirect_target_ok(&base, origin, "file:///etc/passwd").is_err());
+    }
+
+    /// #19：IP 分类覆盖 IPv4-mapped IPv6、CGNAT、ULA、组播等绕过向量
+    #[test]
+    fn unsafe_ip_classification() {
+        use std::net::IpAddr;
+        assert!(ip_is_unsafe("127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(ip_is_unsafe("169.254.169.254".parse::<IpAddr>().unwrap()));
+        assert!(ip_is_unsafe("100.64.0.1".parse::<IpAddr>().unwrap()));
+        assert!(ip_is_unsafe("224.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(ip_is_unsafe("::1".parse::<IpAddr>().unwrap()));
+        assert!(ip_is_unsafe("fc00::1".parse::<IpAddr>().unwrap()));
+        assert!(ip_is_unsafe("fe80::1".parse::<IpAddr>().unwrap()));
+        assert!(ip_is_unsafe("::ffff:127.0.0.1".parse::<IpAddr>().unwrap()), "IPv4-mapped 环回必须拒绝");
+        assert!(!ip_is_unsafe("8.8.8.8".parse::<IpAddr>().unwrap()));
+        assert!(!ip_is_unsafe("2606:4700:4700::1111".parse::<IpAddr>().unwrap()));
     }
 }

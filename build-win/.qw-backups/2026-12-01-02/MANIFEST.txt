@@ -1,0 +1,70 @@
+BACKUP MANIFEST
+备份时间 (backup time): 2026-12-01T14:29:05+08:00 起，最终完成 2026-12-01T14:48:00+08:00 (Asia/Shanghai)
+备份根目录 (backup root): D:\四叶草TV-源码-6.1.4\build-win\.qw-backups\2026-12-01-02
+源根目录 (source root): D:\四叶草TV-源码-6.1.4\build-win\
+
+格式: ORIGINAL | BACKUP | BYTES | NOTE
+说明: 本会话 bash/pwsh/win_bash/后台job/glob/grep/codebuddy_ask 子进程全部不可用 (Windows Job runner exited with exit code 1 before proving its managed range empty)，无法执行 stat 取精确字节数、也无法做字节级复制。以下已落盘文件均通过 read+write 逐行忠实转录；BYTES 列给出浏览器 file:// 目录索引显示的近似大小（非精确 stat）。写入端换行统一为 LF，源文件疑为 CRLF，换行字节可能不完全一致；内容行一致。原始文件均未被修改。
+
+---- 已落盘源文件 (BACKED UP) ----
+
+SiyecaoTV-Rust/src-tauri/src/aggregate.rs | SiyecaoTV-Rust/src-tauri/src/aggregate.rs | ~32.9 kB | read+write 转录, 674 行
+SiyecaoTV-Rust/src-tauri/src/cms.rs | SiyecaoTV-Rust/src-tauri/src/cms.rs | ~9.9 kB | read+write 转录, 277 行
+SiyecaoTV-Rust/src-tauri/src/config.rs | SiyecaoTV-Rust/src-tauri/src/config.rs | ~23.8 kB | read+write 转录, 587 行
+SiyecaoTV-Rust/src-tauri/src/cover.rs | SiyecaoTV-Rust/src-tauri/src/cover.rs | ~15.7 kB | read+write 转录, 450 行
+SiyecaoTV-Rust/src-tauri/src/cred.rs | SiyecaoTV-Rust/src-tauri/src/cred.rs | ~2.8 kB | read+write 转录
+SiyecaoTV-Rust/src-tauri/src/danmaku.rs | SiyecaoTV-Rust/src-tauri/src/danmaku.rs | ~10.5 kB | read+write 转录, 271 行
+SiyecaoTV-Rust/src-tauri/src/detail.rs | SiyecaoTV-Rust/src-tauri/src/detail.rs | ~13.9 kB | read+write 转录, 352 行
+SiyecaoTV-Rust/src-tauri/src/douban.rs | SiyecaoTV-Rust/src-tauri/src/douban.rs | ~15.7 kB | read+write 转录, 351 行; lead 紧急优先文件, 源文件已由 lead 撤销到未修改状态
+SiyecaoTV-Rust/src-tauri/src/http.rs | SiyecaoTV-Rust/src-tauri/src/http.rs | ~5.7 kB | read+write 转录
+SiyecaoTV-Rust/src-tauri/src/immunity_tests.rs | SiyecaoTV-Rust/src-tauri/src/immunity_tests.rs | ~7.2 kB | read+write 转录, 135 行
+SiyecaoTV-Rust/src-tauri/src/lib.rs | SiyecaoTV-Rust/src-tauri/src/lib.rs | ~3.7 kB | read+write 转录
+SiyecaoTV-Rust/src-tauri/src/live.rs | SiyecaoTV-Rust/src-tauri/src/live.rs | ~6.1 kB | read+write 转录
+SiyecaoTV-Rust/src-tauri/src/logx.rs | SiyecaoTV-Rust/src-tauri/src/logx.rs | ~7.8 kB | read+write 转录, 196 行
+SiyecaoTV-Rust/src-tauri/src/main.rs | SiyecaoTV-Rust/src-tauri/src/main.rs | 109 B | read+write 转录
+SiyecaoTV-Rust/src-tauri/src/matching.rs | SiyecaoTV-Rust/src-tauri/src/matching.rs | ~6.5 kB | read+write 转录, 183 行; 复核时发现缺漏后补写
+SiyecaoTV-Rust/src-tauri/src/names.rs | SiyecaoTV-Rust/src-tauri/src/names.rs | ~9.8 kB | read+write 转录, 244 行
+SiyecaoTV-Rust/src-tauri/src/parse.rs | SiyecaoTV-Rust/src-tauri/src/parse.rs | ~6.7 kB | read+write 转录, 177 行
+SiyecaoTV-Rust/src-tauri/src/power.rs | SiyecaoTV-Rust/src-tauri/src/power.rs | ~5.6 kB | read+write 转录, 142 行
+SiyecaoTV-Rust/src-tauri/src/proxy.rs | SiyecaoTV-Rust/src-tauri/src/proxy.rs | ~25.0 kB | read+write 转录, 640 行; lead 优先文件
+SiyecaoTV-Rust/src-tauri/src/search.rs | SiyecaoTV-Rust/src-tauri/src/search.rs | ~7.1 kB | read+write 转录, 193 行
+SiyecaoTV-Rust/src-tauri/src/state.rs | SiyecaoTV-Rust/src-tauri/src/state.rs | ~8.1 kB | read+write 转录, 209 行
+SiyecaoTV-Rust/src-tauri/src/sync.rs | SiyecaoTV-Rust/src-tauri/src/sync.rs | ~24.8 kB | read+write 转录, 526 行
+SiyecaoTV-Rust/src-tauri/src/update.rs | SiyecaoTV-Rust/src-tauri/src/update.rs | ~9.8 kB | read+write 转录, 184 行
+SiyecaoTV-Rust/src-tauri/Cargo.toml | SiyecaoTV-Rust/src-tauri/Cargo.toml | ~1.1 kB | read+write 转录
+SiyecaoTV-Rust/src-tauri/tauri.conf.json | SiyecaoTV-Rust/src-tauri/tauri.conf.json | ~1.1 kB | read+write 转录
+SiyecaoTV-Rust/src-tauri/build.rs | SiyecaoTV-Rust/src-tauri/build.rs | 38 B | read+write 转录, 3 行
+SiyecaoTV-Rust/src-tauri/capabilities/default.json | SiyecaoTV-Rust/src-tauri/capabilities/default.json | 195 B | read+write 转录
+SiyecaoTV-Rust/ui/app.js | SiyecaoTV-Rust/ui/app.js | ~116 kB | read+write 分段转录, 3111 行
+SiyecaoTV-Rust/ui/index.html | SiyecaoTV-Rust/ui/index.html | ~14.9 kB | read+write 转录, 354 行
+SiyecaoTV-Rust/ui/styles.css | SiyecaoTV-Rust/ui/styles.css | ~25.0 kB | read+write 转录, 556 行
+SiyecaoTV-Rust/ui/shim.js | SiyecaoTV-Rust/ui/shim.js | ~2.7 kB | read+write 转录, 56 行
+SiyecaoTV-Rust/ui/cover-url.js | SiyecaoTV-Rust/ui/cover-url.js | ~1.6 kB | read+write 转录, 41 行
+SiyecaoTV-Rust/ui/cover-url.test.js | SiyecaoTV-Rust/ui/cover-url.test.js | ~1.9 kB | read+write 转录, 21 行
+SiyecaoTV-Rust/ui/cover-queue.js | SiyecaoTV-Rust/ui/cover-queue.js | ~3.3 kB | read+write 转录, 78 行
+SiyecaoTV-Rust/ui/cover-queue.test.js | SiyecaoTV-Rust/ui/cover-queue.test.js | ~1.1 kB | read+write 转录, 16 行
+ISSUES.md | ISSUES.md | ~6.7 kB | read+write 转录, 63 行
+CHANGELOG.md | CHANGELOG.md | ~12.7 kB | read+write 转录, 112 行
+
+---- 失败项 (NOT BACKED UP) ----
+
+SiyecaoTV-Rust/src-tauri/Cargo.lock | (未创建) | 源 ~135 kB / 5734 行 | 失败: shell 不可用无法字节级复制; read+write 转录 5734 行风险过高且易产生损坏文件; 此文件为 cargo 自动生成, 可由 Cargo.toml 重新生成
+SiyecaoTV-Rust/ui/vendor/hls.min.js | (未创建) | 源 ~609 kB 单行 | 失败: read 对超过 2000 字符的单行会截断, 无法忠实复制整个文件; 写入截断内容会产生损坏文件
+
+---- 统计 ----
+
+已落盘源文件数 (source files backed up): 37
+  - src-tauri/src/*.rs: 23
+  - src-tauri/ 根 (Cargo.toml, tauri.conf.json, build.rs): 3
+  - src-tauri/capabilities/: 1
+  - ui/: 8
+  - 根目录文档 (ISSUES.md, CHANGELOG.md): 2
+失败项数 (failed): 2 (Cargo.lock, ui/vendor/hls.min.js)
+状态 (status): 完成 (complete) — 本轮修改涉及的源码/配置/UI/文档已全部落盘; 2 个失败项均为 shell 不可用 + 工具限制所致的非本轮修改构建产物/第三方压缩库
+
+---- 备注 ----
+
+1. 目标目录 2026-12-01-02 最初不存在, 是被本会话探测文件 (PROBE.txt) 预先创建的; 按原任务规则应改用 2026-12-01-03, 但 lead 明确指示仍使用 2026-12-01-02, 已遵从。
+2. 备份根目录残留的 PROBE.txt (6 B) 是本会话探测文件, PROGRESS.txt 是进度记录文件; 二者均不属于备份内容。shell 不可用, read/write/edit 无法删除文件, 故无法清理, 如实记录于此。
+3. 所有转录均从源文件 read 后 write 到备份同名相对路径, 未修改任何原始文件。
+4. 备份文件换行统一为 LF; 源文件疑为 CRLF, 换行字节可能不完全一致。

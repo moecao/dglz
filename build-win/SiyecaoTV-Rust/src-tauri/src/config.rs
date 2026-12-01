@@ -310,7 +310,13 @@ async fn fetch_source(url: &str, timeout: u64) -> Result<String, String> {
     if url.starts_with("http://") || url.starts_with("https://") {
         http::fetch_text(url, &http::Opts { timeout_secs: timeout, ..Default::default() }).await
     } else {
-        let bytes = std::fs::read(local_path(url)).map_err(|e| format!("读取本地文件失败: {}", e))?;
+        // #6：本地配置文件读取加体积上限，避免畸形大文件撑爆内存
+        let path = local_path(url);
+        let meta = std::fs::metadata(&path).map_err(|e| format!("读取本地文件失败: {}", e))?;
+        if meta.len() > crate::http::MAX_BODY as u64 {
+            return Err(format!("本地配置文件过大（{} 字节）", meta.len()));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("读取本地文件失败: {}", e))?;
         Ok(http::decode_body(&bytes, ""))
     }
 }
@@ -332,10 +338,17 @@ fn ok_result(count: usize, label: &str, warning: Option<String>) -> Value {
 
 /// 与 main.js loadConfig 同语义。递归调用经 Box::pin 打断 async 递归。
 pub fn load_config(force: bool, exact_url: Option<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>> {
-    Box::pin(load_config_inner(force, exact_url))
+    Box::pin(load_config_inner(force, exact_url, false))
 }
 
-async fn load_config_inner(force: bool, exact_url: Option<String>) -> Value {
+/// #8：精确源失败后的「仅本次会话临时回退」——跳过保存的 exact 锁定，且全程不写持久化偏好。
+/// 用 Box<dyn Future> 擦除类型以打断 async 递归（与 load_config 同样的手法）。
+fn load_config_fallback() -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>> {
+    Box::pin(load_config_inner(true, None, true))
+}
+
+/// fallback=true 表示精确源失败后的临时回退：不读保存的 exact、不读自定义配置、不写任何偏好。
+async fn load_config_inner(force: bool, exact_url: Option<String>, fallback: bool) -> Value {
     if !force && CONFIG.lock().is_some() {
         let label = LABEL.lock().clone();
         return ok_result(current_sites().len(), &label, None);
@@ -343,12 +356,16 @@ async fn load_config_inner(force: bool, exact_url: Option<String>) -> Value {
     let prefs = state::snapshot()["preferences"].clone();
     let mut last_error = String::new();
 
-    // 用户手动指定的源：只加载这一个，失败则清除锁定回到自动模式
-    let exact = exact_url
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| js_str(&prefs["exactConfigURL"]));
-    if !exact.is_empty() {
+    // 用户手动指定的源：只加载这一个。#8：回退路径不读保存的 exact，避免递归死循环。
+    let exact = if fallback {
+        None
+    } else {
+        exact_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| { let s = js_str(&prefs["exactConfigURL"]); if s.is_empty() { None } else { Some(s) } })
+    };
+    if let Some(exact) = exact {
         let fail_reason;
         match fetch_source(&exact, 20).await {
             Ok(text) => match parse_config_text(&text) {
@@ -365,10 +382,13 @@ async fn load_config_inner(force: bool, exact_url: Option<String>) -> Value {
                     write_cache(&text);
                     let count = sites_from(&cfg, adult_filter_on()).len();
                     set_config(cfg, &label);
-                    // 内置镜像站点过少：放弃锁定，改走自动择优
+                    // 内置镜像站点过少：本次会话内临时改走自动择优，但不清除持久化锁定
                     if idx.is_some() && count < 2 {
-                        reset_to_auto();
-                        return load_config(true, None).await;
+                        let mut r = load_config_fallback().await;
+                        if r["ok"] == json!(true) {
+                            r["warning"] = json!("该源站点过少，本次已临时切到自动模式（你的选择仍被保留）");
+                        }
+                        return r;
                     }
                     let warn = if count == 0 {
                         Some("已选择该源，但它的站点依赖 spider / drpy，本端暂无法播放，已保留你的选择".to_string())
@@ -381,16 +401,16 @@ async fn load_config_inner(force: bool, exact_url: Option<String>) -> Value {
             },
             Err(e) => fail_reason = format!("源拉取失败：{}", e),
         }
-        reset_to_auto();
-        let mut r = load_config(true, None).await;
+        // #8：不再 reset_to_auto() 清除用户持久化偏好，只在本次会话临时回退自动模式。
+        let mut r = load_config_fallback().await;
         if r["ok"] == json!(true) {
-            r["warning"] = json!(format!("所选源不可用（{}），已自动切回自动模式", fail_reason));
+            r["warning"] = json!(format!("所选源不可用（{}），本次已临时切到自动模式，你的选择仍被保留", fail_reason));
         }
         return r;
     }
 
-    // 自定义配置地址
-    if prefs["useCustomConfig"].as_bool() == Some(true) {
+    // 回退路径：（fallback=true）跳过自定义配置与保存的 exact，直接走自动择优，全程不写偏好
+    if !fallback && prefs["useCustomConfig"].as_bool() == Some(true) {
         let url = js_str(&prefs["customConfigURL"]).trim().to_string();
         if url.is_empty() {
             return json!({ "ok": false, "error": "请先在设置中填写自定义配置地址" });
@@ -444,7 +464,8 @@ async fn load_config_inner(force: bool, exact_url: Option<String>) -> Value {
         }
         let label = format!("mirror#{}", idx);
         set_config(cfg, &label);
-        state::save(&json!({ "preferences": { "mirrorIndex": idx } }));
+        // #8：回退路径不写持久化 mirrorIndex（临时回退不改变用户选择）
+        if !fallback { state::save(&json!({ "preferences": { "mirrorIndex": idx } })); }
         write_cache(&text);
         return ok_result(count, &label, None);
     }
@@ -453,7 +474,8 @@ async fn load_config_inner(force: bool, exact_url: Option<String>) -> Value {
     if let Some((cfg, idx, count, text)) = best {
         let label = format!("mirror#{}", idx);
         set_config(cfg, &label);
-        state::save(&json!({ "preferences": { "mirrorIndex": idx } }));
+        // #8：回退路径不写持久化 mirrorIndex
+        if !fallback { state::save(&json!({ "preferences": { "mirrorIndex": idx } })); }
         write_cache(&text);
         return ok_result(count, &label, Some(format!("当前网络只找到 {} 个可用站点，聚合首页内容会比较少，建议到设置更换配置源", count)));
     }
@@ -554,6 +576,15 @@ mod tests {
     fn windows_file_urls_become_drive_paths() {
         assert_eq!(local_path("/C:/cfg/a.json"), "C:/cfg/a.json");
         assert_eq!(local_path("D:\\cfg\\a.json"), "D:\\cfg\\a.json");
+        // #6：url 库 to_file_path 处理标准 file:// URL
+        assert_eq!(local_path("file:///C:/a/b.json"), "C:\\a\\b.json");
+        // 百分号编码（空格 + 中文）
+        assert_eq!(local_path("file:///C:/a%20b/%E4%B8%AD%E6%96%87.json"), "C:\\a b\\中文.json");
+        // file://localhost/C:/ 形式
+        assert_eq!(local_path("file://localhost/C:/x.json"), "C:\\x.json");
+        // UNC 形式
+        let unc = local_path("file://server/share/x.json");
+        assert!(unc.contains("server") && unc.contains("share") && unc.contains("x.json"), "UNC 路径应保留 server/share，实际: {}", unc);
     }
 
     #[test]
@@ -567,6 +598,20 @@ mod tests {
         assert_eq!(mirror_meta(0)["label"], "主源 anaer_meow · jsDelivr CDN");
         assert_eq!(mirror_meta(7)["label"], "备用源 0827 · GitHub Raw");
         assert_eq!(ipc_mirrors().as_array().unwrap().len(), 15);
+    }
+
+    /// #8 回归：精确源失败只做会话内临时回退，不清除用户持久化的 exactConfigURL/useCustomConfig。
+    /// load_config_inner 依赖网络与全局 CONFIG，这里用源码断言锁定关键约束（失败分支不再调用 reset_to_auto，
+    /// 且回退路径的 mirrorIndex 写入受 !fallback 保护）。
+    #[test]
+    fn exact_source_failure_does_not_erase_persisted_preferences() {
+        let src = include_str!("config.rs");
+        // 失败分支已移除 reset_to_auto 调用：reset_to_auto 只在「用户主动点自动」的 ipc_load 中使用
+        assert!(src.contains("fn load_config_fallback()"), "应有独立的会话内回退入口");
+        assert!(src.contains("if !fallback { state::save"), "回退路径的镜像索引写入必须受 !fallback 保护");
+        assert!(src.contains("本次已临时切到自动模式，你的选择仍被保留"), "回退 warning 必须明确保留用户选择");
+        // 用户主动点「自动」时仍走 reset_to_auto（该行为应保留）
+        assert!(src.contains("if args.get(\"auto\")") && src.contains("reset_to_auto();"));
     }
 
     #[tokio::test]

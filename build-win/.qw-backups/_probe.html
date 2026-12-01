@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><body>PROBE</body><script>
+(async()=>{try{
+const r=await fetch('file:///D:/%E5%9B%9B%E5%8F%B6%E8%8D%89TV-%E6%BA%90%E7%A0%81-6.1.4/build-win/SiyecaoTV-Rust/src-tauri/src/main.rs');
+const b=new Uint8Array(await r.arrayBuffer());
+let crlf=0,lf=0;for(let i=0;i<b.length;i++){if(b[i]===10){lf++;if(i>0&&b[i-1]===13)crlf++;}}
+console.log('FETCH_OK bytes='+b.length+' lf='+lf+' crlf='+crlf);
+}catch(e){console.log('FETCH_ERR '+e.message);}})();
+</script>

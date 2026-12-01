@@ -1,0 +1,21 @@
+const assert = require('assert');
+const { coverUrl, proxyUrl, parseTarget } = require('./cover-url.js');
+const dec = u => new URL(u).searchParams.get('url');
+assert.strictEqual(coverUrl(''), ''); assert.strictEqual(coverUrl(null), ''); assert.strictEqual(coverUrl(undefined), '');
+assert.strictEqual(coverUrl('   '), ''); assert.strictEqual(coverUrl('javascript:alert(1)'), '');
+assert.strictEqual(coverUrl('ftp://a.com/x.jpg'), ''); assert.strictEqual(coverUrl('https://'), '');
+assert.strictEqual(coverUrl('data:image/png;base64,AAAA'), '');
+const u = coverUrl('https://a.com/p x.jpg?a=1&b=2');
+assert.ok(u.startsWith('http://cover.localhost/?url=')); assert.strictEqual(dec(u), 'https://a.com/p x.jpg?a=1&b=2');
+assert.ok(!u.includes('&ref='));
+assert.strictEqual(dec(coverUrl('//img.x.com/a.jpg')), 'https://img.x.com/a.jpg');
+const r = new URL(coverUrl('https://a.com/a.jpg@Referer=https://b.com/')).searchParams;
+assert.strictEqual(r.get('url'), 'https://a.com/a.jpg'); assert.strictEqual(r.get('ref'), 'https://b.com/');
+assert.strictEqual(new URL(coverUrl('https://a.com/a.jpg@Referer=https://b.com/', 'https://c.com/')).searchParams.get('ref'), 'https://c.com/');
+assert.strictEqual(new URL(coverUrl('https://img9.doubanio.com/x.jpg')).searchParams.get('ref'), 'https://movie.douban.com/');
+const enc = coverUrl('https://a.com/%E5%B0%81.jpg'); assert.strictEqual(dec(enc), 'https://a.com/%E5%B0%81.jpg');
+assert.strictEqual(proxyUrl('', 'https://a.com/v.m3u8'), '/proxy?url=' + encodeURIComponent('https://a.com/v.m3u8'));
+assert.ok(proxyUrl('http://127.0.0.1:1/tok', 'https://a.com/v.m3u8', 'https://a.com').startsWith('http://127.0.0.1:1/tok/proxy?url='));
+assert.strictEqual(parseTarget('x'), null);
+console.log('cover-url tests passed');
+{ const t = new URL(coverUrl('https://a.com/a.jpg', '', '流浪地球')).searchParams; assert.strictEqual(t.get('t'), '流浪地球'); assert.strictEqual(new URL(coverUrl('https://a.com/a.jpg')).searchParams.get('t'), null); }

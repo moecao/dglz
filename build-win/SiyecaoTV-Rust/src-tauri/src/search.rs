@@ -71,7 +71,11 @@ async fn search_site(site: &config::Site, kw: &str, timeout: u64) -> Vec<Value> 
                 })
                 .collect()
         }
-        Err(_) => vec![],
+        // #10：单站点搜索失败此前完全静默，用户无法区分「无结果」与「站点超时/失败」
+        Err(e) => {
+            log::warn!("[search] 站点 {} 搜索失败: {}", site.key, e);
+            vec![]
+        }
     }
 }
 

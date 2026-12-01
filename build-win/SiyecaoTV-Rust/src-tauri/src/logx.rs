@@ -15,7 +15,15 @@ const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const KEEP: usize = 5;
 
 fn rx(p: &str) -> Option<Regex> {
-    Regex::new(p).ok()
+    match Regex::new(p) {
+        Ok(r) => Some(r),
+        // #10：脱敏规则编译失败会让对应敏感信息（token/密码/路径）原样落盘，
+        // 属于安全相关降级，必须留痕。此时 logger 可能尚未初始化，用 eprintln!。
+        Err(e) => {
+            eprintln!("[logx] 脱敏正则编译失败，相关敏感信息可能无法打码: {} | {}", p, e);
+            None
+        }
+    }
 }
 
 static KV: Lazy<Option<Regex>> = Lazy::new(|| rx(r#"(?i)\b(token|synctoken|password|passwd|pwd|secret|api_?key|access_?key|sign|authorization|cookie)\b(["']?\s*[=:]\s*["']?)[^\s&"',;}]+"#));
@@ -85,7 +93,15 @@ impl Sink {
         if self.size + line.len() as u64 + 1 > self.max && self.size > 0 { self.rotate(); }
         if self.file.is_none() {
             if let Some(p) = self.path.parent() { let _ = fs::create_dir_all(p); }
-            self.file = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+            match OpenOptions::new().create(true).append(true).open(&self.path) {
+                Ok(f) => self.file = Some(f),
+                // #10：日志文件打不开意味着整个日志系统静默失效，用 eprintln! 留痕（只报一次避免刷屏）
+                Err(e) => {
+                    if !OPEN_FAILED_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("[logx] 无法打开日志文件 {}，日志将丢失: {}", self.path.display(), e);
+                    }
+                }
+            }
         }
         if let Some(f) = self.file.as_mut() {
             if writeln!(f, "{}", line).is_ok() { self.size += line.len() as u64 + 1; }
@@ -95,6 +111,8 @@ impl Sink {
 
 static APP: Lazy<Mutex<Option<Sink>>> = Lazy::new(|| Mutex::new(None));
 static CRASH_PATH: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
+/// #10：日志文件打开失败的 eprintln! 只报一次，避免每条日志都刷屏
+static OPEN_FAILED_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Logger;
 
@@ -120,10 +138,16 @@ fn write_crash(text: &str) {
 /// 初始化：日志目录、全局 logger、panic 钩子。重复调用安全。
 pub fn init(dir: &Path) {
     let logs = dir.join("logs");
-    let _ = fs::create_dir_all(&logs);
+    // #10：日志目录创建失败会让后续所有写盘静默失败，启动时先留痕
+    if let Err(e) = fs::create_dir_all(&logs) {
+        eprintln!("[logx] 创建日志目录失败 {}，日志将丢失: {}", logs.display(), e);
+    }
     *APP.lock() = Some(Sink::new(logs.join("app.log"), MAX_BYTES, KEEP));
     *CRASH_PATH.lock() = Some(logs.join("crash.log"));
-    let _ = log::set_logger(&LOGGER);
+    // #10：全局 logger 注册失败（例如被别的库抢先注册）会让日志系统静默失效
+    if let Err(e) = log::set_logger(&LOGGER) {
+        eprintln!("[logx] 注册全局 logger 失败，日志将丢失: {}", e);
+    }
     log::set_max_level(LevelFilter::Info);
     std::panic::set_hook(Box::new(|info| {
         let loc = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_else(|| "?".into());

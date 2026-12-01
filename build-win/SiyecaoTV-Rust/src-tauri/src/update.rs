@@ -23,12 +23,29 @@ pub fn newer_version(candidate: &str, current: &str) -> bool {
     false
 }
 
-/// 只保留文件名部分，拒绝路径分隔符、上级目录，扩展名必须是 .zip
+/// Windows 保留设备名（CON/PRN/AUX/NUL 与 COM1-9/LPT1-9），含扩展名形式也不能用作文件名
+fn is_windows_reserved(stem: &str) -> bool {
+    let s = stem.to_ascii_uppercase();
+    if matches!(s.as_str(), "CON" | "PRN" | "AUX" | "NUL") { return true; }
+    if s.len() == 4 {
+        let digit = |c: char| matches!(c, '1'..='9');
+        if let Some(rest) = s.strip_prefix("COM") { if rest.len() == 1 && digit(rest.chars().next().unwrap()) { return true; } }
+        if let Some(rest) = s.strip_prefix("LPT") { if rest.len() == 1 && digit(rest.chars().next().unwrap()) { return true; } }
+    }
+    false
+}
+
+/// 只保留文件名部分，拒绝路径分隔符、上级目录、NTFS ADS、Windows 保留设备名、尾部点/空格，扩展名必须是 .zip/.exe
 pub fn safe_file_name(name: &str) -> Option<String> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
     if base.is_empty() || base == "." || base == ".." || base.contains(':') || base.chars().any(|c| c.is_control()) { return None; }
+    // Windows 文件名不能以点或空格结尾（会被系统静默去掉，可能造成路径歧义）
+    if base.ends_with('.') || base.ends_with(' ') { return None; }
     let lower = base.to_lowercase();
     if !(lower.ends_with(".zip") || lower.ends_with(".exe")) { return None; }
+    // 去掉扩展名后的主名不能是 Windows 保留设备名，也不能以点/空格结尾
+    let stem = &base[..base.len() - 4];
+    if stem.is_empty() || stem.ends_with('.') || stem.ends_with(' ') || is_windows_reserved(stem) { return None; }
     Some(base.to_string())
 }
 
@@ -50,9 +67,16 @@ pub fn install() -> Value {
     if !path.to_string_lossy().to_lowercase().ends_with(".exe") { return json!({ "ok": false, "error": "该更新包不是安装程序，请手动解压" }); }
     let data = match std::fs::read(&path) { Ok(d) => d, Err(e) => return json!({ "ok": false, "error": format!("读取安装包失败: {}", e) }) };
     if sha256_hex(&data) != expect {
-        let _ = std::fs::remove_file(&path);
+        // #10：删除失败不能再谎报「已删除」；但无论删除是否成功都要清空 VERIFIED 防止再次启动
+        let msg = match std::fs::remove_file(&path) {
+            Ok(_) => "安装包校验失败（文件已被改动），已删除".to_string(),
+            Err(e) => {
+                log::error!("[update] 校验失败的安装包删除失败: {}", e);
+                format!("安装包校验失败（文件已被改动），删除失败: {}，请手动删除", e)
+            }
+        };
         *VERIFIED.lock() = None;
-        return json!({ "ok": false, "error": "安装包校验失败（文件已被改动），已删除" });
+        return json!({ "ok": false, "error": msg });
     }
     match tauri_plugin_opener::open_path(path.to_string_lossy().to_string(), None::<&str>) {
         Ok(_) => json!({ "ok": true }),
@@ -79,6 +103,23 @@ pub fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// 只允许 https 的 GitHub 发布下载地址，且仓库限定为 moecao/dglz。
+/// 防止前端 IPC 传入任意 URL 让更新器下载并执行到恶意文件。
+pub fn download_url_ok(raw: &str) -> bool {
+    let u = match url::Url::parse(raw) { Ok(u) => u, Err(_) => return false };
+    if u.scheme() != "https" { return false; }
+    // 拒绝 userinfo
+    if !u.username().is_empty() || u.password().is_some() { return false; }
+    match u.host_str() {
+        Some("github.com") => u.path().starts_with(&format!("/{}/releases/", UPDATE_REPO)),
+        // GitHub 发布资产的重定向目标域名也放行，但仍需路径归属该仓库
+        Some("objects.githubusercontent.com") | Some("release-assets.githubusercontent.com") => {
+            u.path().contains(&format!("/{}/", UPDATE_REPO))
+        }
+        _ => false,
+    }
 }
 
 fn gh_opts() -> http::Opts {
@@ -108,14 +149,18 @@ pub async fn check() -> Value {
 
 pub async fn download(args: &Value) -> Value {
     let url = args["url"].as_str().unwrap_or("");
-    if !url.starts_with("https://") { return json!({ "ok": false, "error": "只允许 https 下载地址" }); }
+    if !download_url_ok(url) { return json!({ "ok": false, "error": "下载地址不合法：只允许 https 的 GitHub moecao/dglz 发布资源" }); }
     let raw_name = args["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("siyecao-update.zip");
     let name = match safe_file_name(raw_name) { Some(n) => n, None => return json!({ "ok": false, "error": "文件名不合法" }) };
     // 期望哈希：前端传入，或从同名 .sha256 资源取；都没有就拒绝，不执行未校验的包
     let mut expect = args["sha256"].as_str().and_then(find_sha256);
     if expect.is_none() {
-        if let Some(su) = args["sha256Url"].as_str().filter(|u| u.starts_with("https://")) {
-            if let Ok(t) = http::fetch_text(su, &gh_opts()).await { expect = find_sha256(&t); }
+        if let Some(su) = args["sha256Url"].as_str().filter(|u| download_url_ok(u)) {
+            match http::fetch_text(su, &gh_opts()).await {
+                Ok(t) => expect = find_sha256(&t),
+                // #10：拉取校验文件失败此前静默，会导致明明有 SHA256 却报「未提供」而拒绝更新
+                Err(e) => log::warn!("[update] 拉取 SHA256 校验文件失败 {}: {}", su, e),
+            }
         }
     }
     let expect = match expect { Some(h) => h, None => return json!({ "ok": false, "error": "该版本没有提供 SHA256，已拒绝下载" }) };
@@ -125,9 +170,18 @@ pub async fn download(args: &Value) -> Value {
     let got = sha256_hex(&r.body);
     if got != expect { return json!({ "ok": false, "error": "SHA256 校验失败，已丢弃下载内容" }); }
     let dir = std::env::var("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Downloads")).unwrap_or_else(|_| std::env::temp_dir());
-    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) { return json!({ "ok": false, "error": format!("创建下载目录失败: {}", e) }); }
     let dest = dir.join(&name);
-    if let Err(e) = std::fs::write(&dest, &r.body) { return json!({ "ok": false, "error": format!("写入失败: {}", e) }); }
+    // 写到同目录下的唯一临时文件，成功后原子重命名；任何失败都清理临时文件，不留半成品。
+    let tmp = dest.with_extension(format!("{}.tmp-{}", name.rsplit_once('.').map(|(_, e)| e).unwrap_or("part"), uuid::Uuid::new_v4().simple()));
+    if let Err(e) = std::fs::write(&tmp, &r.body) {
+        let _ = std::fs::remove_file(&tmp);
+        return json!({ "ok": false, "error": format!("写入失败: {}", e) });
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return json!({ "ok": false, "error": format!("落盘失败: {}", e) });
+    }
     *VERIFIED.lock() = Some((dest.clone(), got.clone()));
     json!({ "ok": true, "path": dest.to_string_lossy(), "sha256": got, "installable": name.to_lowercase().ends_with(".exe") })
 }
@@ -156,6 +210,24 @@ mod tests {
         assert!(safe_file_name("C:evil.zip").is_none());
         assert!(safe_file_name("..").is_none());
         assert!(safe_file_name("").is_none());
+        // Windows 保留设备名、ADS、尾部点/空格
+        assert!(safe_file_name("CON.zip").is_none());
+        assert!(safe_file_name("nul.exe").is_none());
+        assert!(safe_file_name("COM1.zip").is_none());
+        assert!(safe_file_name("LPT9.exe").is_none());
+        assert!(safe_file_name("a.zip:stream").is_none());
+        assert!(safe_file_name("a.zip.").is_none());
+        assert!(safe_file_name("a .exe").is_none());
+    }
+
+    #[test]
+    fn download_url_only_allows_github_repo_releases() {
+        assert!(download_url_ok("https://github.com/moecao/dglz/releases/download/v6.2/setup.exe"));
+        assert!(download_url_ok("https://github.com/moecao/dglz/releases/latest/download/a.zip"));
+        assert!(!download_url_ok("http://github.com/moecao/dglz/releases/download/a.exe"));
+        assert!(!download_url_ok("https://github.com/other/repo/releases/download/a.exe"));
+        assert!(!download_url_ok("https://evil.com/moecao/dglz/releases/download/a.exe"));
+        assert!(!download_url_ok("https://user:pass@github.com/moecao/dglz/releases/download/a.exe"));
     }
 
     #[test]
