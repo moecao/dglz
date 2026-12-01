@@ -176,3 +176,12 @@
 ### 批次8：收尾通读与文档同步
 - 逐行通读复核本轮改动最大的 `state.rs::init()`（26-90）、`http.rs`（CLIENT/redirect/request 全段）、`aggregate.rs`（probe/quick_home/缓存）、`cred.rs`、`logx.rs`、`power.rs`、`lib.rs::open:external`；结构完整。
 - CHANGELOG.md / ISSUES.md / PROGRESS.txt 同步批次5-8 状态与新问题 #19。
+
+### 2026-12-01 源码结构重构（workspace + crates/core）`[已修复-待验证]`
+
+- 背景：两份源码分叉（`build-win/SiyecaoTV-Rust` 与 `SiyecaoTV-Cross`）独立演进，CI 构建全用 `SiyecaoTV-Cross`，导致上一轮批次0-8 的安全修复没有进入发布产品，产生"昨天优化的 Rust 跟今天不一样"的困惑。
+- 新增：项目根 `Cargo.toml` workspace（resolver="2"，members = `crates/core`、`build-win/SiyecaoTV-Rust/src-tauri`、`SiyecaoTV-Cross/src-tauri`）；`crates/core/Cargo.toml`（package `siyecao-core`，公共依赖 + windows0.62）；`crates/core/src/lib.rs`（20 mod + dispatch/init_all/serve_cover/shutdown）。
+- 新增 core/src：aggregate/cms/config/cover/cred/danmaku/detail/douban/http/live/logx/matching/names/parse/power/proxy/search/state/sync/update（20 个模块，逐字或融合 Win/Cross 基线，测试改平台无关）。
+- app 壳：两个 `lib.rs` 替换为极薄封装，只调用 `core::dispatch`/`core::init_all`/`core::serve_cover`/`core::shutdown`，不再含 20 个 mod 和 IPC 分发逻辑；两个 `Cargo.toml` 加 `siyecao-core` 路径依赖（win `../../../crates/core`，cross `../../crates/core`）；去重 package 名（win `siyecao-tv-win`，cross `siyecao-tv-cross`，跟随 package.json）。
+- CI：`release.yml` 四个 job（windows/macos/linux/android）的 `swatinem/rust-cache@v2` workspaces 统一改为 `.`，缓存基于 workspace 根的 Cargo.lock；`projectPath` 仍指向 `SiyecaoTV-Cross`（构建入口不变）。
+- 限制：本轮无 shell/cargo 可用，所有改动均 `[已修复-待验证]`，不打 `[已验证]`；需要后续在可编译环境下执行 `cargo check --all-targets / cargo test --all-targets`。

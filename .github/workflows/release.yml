@@ -48,7 +48,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: ${{ env.APP_DIR }}/src-tauri
+          workspaces: .
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
       - uses: tauri-apps/tauri-action@v0
@@ -74,7 +74,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: ${{ env.APP_DIR }}/src-tauri
+          workspaces: .
           key: ${{ matrix.target }}
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
@@ -105,7 +105,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: ${{ env.APP_DIR }}/src-tauri
+          workspaces: .
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
       - name: Pre-build Linux (surface errors)
@@ -152,7 +152,7 @@ jobs:
           targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: ${{ env.APP_DIR }}/src-tauri
+          workspaces: .
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
       - name: Init Android project

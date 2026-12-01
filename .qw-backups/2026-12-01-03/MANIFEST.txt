@@ -1,0 +1,29 @@
+四叶草TV 目录重构前备份清单 — 备份目录 .qw-backups/2026-12-01-03/
+备份时间：2026-12-01
+项目根：D:\四叶草TV-源码-6.1.4\
+路径均相对项目根。
+
+== 本次重构备份范围（最终确认的 7 个会被改动的文件，均已备份）==
+1. SiyecaoTV-Cross\src-tauri\src\lib.rs
+2. SiyecaoTV-Cross\src-tauri\Cargo.toml
+3. build-win\SiyecaoTV-Rust\src-tauri\src\lib.rs
+4. build-win\SiyecaoTV-Rust\src-tauri\Cargo.toml
+5. .github\workflows\release.yml
+6. build-win\CHANGELOG.md
+7. build-win\ISSUES.md
+
+== 备份说明 ==
+- 备份方式：read 逐行读取原文 + write 逐行转录（剥离 read 输出的行号前缀）。
+- 只读源文件，未修改任何源文件。
+- 换行符：转录后可能为 LF（不保证与源文件的 CRLF 一致）。
+- 超长单行文件（如 hls.min.js）可能截断；本次 7 个文件均无此问题，已完整转录。
+- Cargo.lock 与 hls.min.js 未纳入备份范围。
+
+== 备注 ==
+- 其中 build-win\SiyecaoTV-Rust\src-tauri\src\lib.rs、build-win\SiyecaoTV-Rust\src-tauri\Cargo.toml、
+  build-win\CHANGELOG.md、build-win\ISSUES.md 在 .qw-backups\2026-12-01-02\ 可能已有旧备份；
+  本目录存的是 2026-12-01-03 当前版本。
+- 在收到范围缩小通知前，曾按最初清单额外转录过其他文件（Cross 版 main.rs/cms.rs/aggregate.rs/cred.rs、
+  两版 tauri.conf.json/build.rs/capabilities、Cross 版 package.json 等）。这些文件不在最终备份范围内，
+  仍保留在目录中未删除，不计入上面的清单。
+- 失败/跳过：0（本次 7 个目标文件全部读取并写入成功）。

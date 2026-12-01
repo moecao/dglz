@@ -1,0 +1,197 @@
+//! 全站搜索。对应 main.js 的 searchAll / searchAllSources / emitProgress。
+//! 说明：结果按片名排序用 Rust 字符串序，与 JS localeCompare('zh-CN') 的拼音序不完全相同。
+
+use crate::{cms, config, matching, names};
+use futures_util::future::join_all;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+use tauri::{AppHandle, Emitter};
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn sv(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+pub fn cancel() -> Value {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    json!({ "ok": true })
+}
+
+pub fn build_items(found: &[Value]) -> Vec<Value> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, Vec<Value>> = HashMap::new();
+    for f in found {
+        let mut key = names::normalize_name(&sv(&f["name"]), false);
+        if key.is_empty() {
+            key = format!("{}#{}", sv(&f["siteKey"]), sv(&f["vodId"]));
+        }
+        if !map.contains_key(&key) {
+            order.push(key.clone());
+        }
+        map.entry(key).or_default().push(f.clone());
+    }
+    let mut items = Vec::new();
+    for key in order {
+        let mut list = map.remove(&key).unwrap_or_default();
+        list.sort_by_key(|v| v["speedMs"].as_i64().unwrap_or(0)); // 稳定排序
+        let mut seen = HashSet::new();
+        let videos: Vec<Value> = list
+            .iter()
+            .filter(|v| seen.insert(format!("{}#{}", sv(&v["siteKey"]), sv(&v["vodId"]))))
+            .cloned()
+            .collect();
+        let first = match videos.first() { Some(f) => f, None => continue };
+        let pic = videos.iter().map(|v| sv(&v["pic"])).find(|p| !p.is_empty()).unwrap_or_default();
+        items.push(json!({
+            "id": format!("agg-{}", key),
+            "name": first["name"], "pic": pic,
+            "remarks": format!("{} 个源", videos.len()),
+            "year": first["year"], "typeName": first["typeName"], "siteName": first["siteName"],
+            "sources": videos, "speedMs": list[0]["speedMs"]
+        }));
+    }
+    items.sort_by(|a, b| sv(&a["name"]).cmp(&sv(&b["name"])));
+    items
+}
+
+async fn search_site(site: &config::Site, kw: &str, timeout: u64) -> Vec<Value> {
+    let t0 = Instant::now();
+    match cms::search(site, kw, 1, timeout).await {
+        Ok(list) => {
+            let ms = t0.elapsed().as_millis() as i64;
+            list.into_iter()
+                .map(|mut v| {
+                    v["siteKey"] = json!(site.key);
+                    v["siteName"] = json!(site.name);
+                    v["speedMs"] = json!(ms);
+                    v
+                })
+                .collect()
+        }
+        // #10：单站点搜索失败此前完全静默，用户无法区分「无结果」与「站点超时/失败」
+        Err(e) => {
+            log::warn!("[search] 站点 {} 搜索失败: {}", site.key, e);
+            vec![]
+        }
+    }
+}
+
+pub async fn search_all(app: &AppHandle, keyword: &str) -> Vec<Value> {
+    run_search(Some(app), keyword, true).await
+}
+
+/// 豆瓣预解析用：不占用全局搜索代数，也不推送进度（原版 searchAll 会让并行预搜索互相作废）
+pub async fn search_quiet(keyword: &str) -> Vec<Value> {
+    run_search(None, keyword, false).await
+}
+
+async fn run_search(app: Option<&AppHandle>, keyword: &str, track: bool) -> Vec<Value> {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return vec![];
+    }
+    let gen = if track { GENERATION.fetch_add(1, Ordering::SeqCst) + 1 } else { 0 };
+    let sites: Vec<_> = config::current_sites().into_iter().filter(|s| s.searchable != 0).collect();
+    let mut found: Vec<Value> = Vec::new();
+    let total = sites.len();
+    // 滑动窗口并发：先回先显示，慢站点不再拖住同批的快站点；窗口大小 12
+    let mut pending = futures_util::stream::FuturesUnordered::new();
+    let mut it = sites.iter();
+    for s in it.by_ref().take(12) {
+        pending.push(search_site(s, kw, 4));
+    }
+    let mut done = 0usize;
+    while let Some(list) = futures_util::StreamExt::next(&mut pending).await {
+        // 每个站点完成都检查取消；返回即丢弃剩余在途请求
+        if track && GENERATION.load(Ordering::SeqCst) != gen {
+            return vec![];
+        }
+        done += 1;
+        if let Some(s) = it.next() {
+            pending.push(search_site(s, kw, 4));
+        }
+        for v in list {
+            if !config::is_adult_video(&v) {
+                found.push(v);
+            }
+        }
+        if let Some(app) = app {
+            let items = build_items(&found);
+            let _ = app.emit("search:progress", json!({ "done": done, "total": total, "found": found.len(), "items": items }));
+        }
+    }
+    if track && GENERATION.load(Ordering::SeqCst) != gen {
+        return vec![];
+    }
+    build_items(&found)
+}
+
+/// 详情聚合用：每个站点取严格同名，其次模糊同名的一条
+pub async fn search_all_sources(name: &str, deadline: Option<Instant>) -> Vec<Value> {
+    let sites = config::current_sites();
+    let mut found: Vec<Value> = Vec::new();
+    let mut seen = HashSet::new();
+    let batch = 16;
+    let mut i = 0;
+    while i < sites.len() {
+        if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
+            break;
+        }
+        let chunk = &sites[i..(i + batch).min(sites.len())];
+        let results = join_all(chunk.iter().map(|site| async move {
+            let list = search_site(site, name, 3).await;
+            list.iter().find(|v| matching::same_title(&sv(&v["name"]), name))
+                .or_else(|| list.iter().find(|v| matching::name_matches(&sv(&v["name"]), name)))
+                .cloned()
+        })).await;
+        for v in results.into_iter().flatten() {
+            if sv(&v["vodId"]).is_empty() || config::is_adult_video(&v) {
+                continue;
+            }
+            if seen.insert(format!("{}|{}", sv(&v["siteKey"]), sv(&v["vodId"]))) {
+                found.push(v);
+            }
+        }
+        i += batch;
+    }
+    found
+}
+
+pub async fn ipc_search_all(app: &AppHandle, args: &Value) -> Value {
+    if !config::ensure_config_loaded() {
+        return json!({ "ok": false, "error": "配置未加载" });
+    }
+    let items = search_all(app, &sv(&args["keyword"])).await;
+    json!({ "ok": true, "items": items })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(name: &str, site: &str, id: &str, ms: i64, pic: &str) -> Value {
+        json!({"name":name,"siteKey":site,"vodId":id,"speedMs":ms,"pic":pic,"year":"2019","typeName":"动作片","siteName":site})
+    }
+
+    #[test]
+    fn groups_by_normalized_name_sorted_by_speed() {
+        let found = vec![v("流浪地球 HD", "a", "1", 300, ""), v("流浪地球", "b", "2", 100, "p.jpg"), v("流浪地球", "b", "2", 100, "p.jpg"), v("另一部", "a", "3", 50, "")];
+        let items = build_items(&found);
+        assert_eq!(items.len(), 2);
+        let g = items.iter().find(|i| i["id"] == "agg-流浪地球").unwrap();
+        assert_eq!(g["remarks"], "2 个源");
+        assert_eq!(g["sources"][0]["siteKey"], "b");
+        assert_eq!(g["pic"], "p.jpg");
+        assert_eq!(g["speedMs"], 100);
+    }
+
+    #[test]
+    fn cancel_bumps_generation() {
+        let before = GENERATION.load(Ordering::SeqCst);
+        cancel();
+        assert!(GENERATION.load(Ordering::SeqCst) > before);
+    }
+}

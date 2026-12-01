@@ -1,0 +1,106 @@
+//! 四叶草TV 业务逻辑核心库（全平台共享唯一副本）
+//!
+//! 平台差异（凭据存储 cred.rs、防息屏 power.rs、安装包 update.rs、设备标识 sync.rs、
+//! 窗口子系统属性）在各自模块内用 #[cfg(target_os)] / #[cfg(windows)] 隔离。
+//!
+//! 两个 app 壳（build-win、SiyecaoTV-Cross）只保留 tauri 入口与打包配置，
+//! 通过本库的 dispatch / init_all / serve_cover / shutdown 调用全部业务逻辑。
+//! 修改本 crate 一次，Windows / macOS / Linux / Android 全部同步生效。
+
+mod aggregate;
+mod cms;
+mod config;
+mod cred;
+mod cover;
+mod danmaku;
+mod detail;
+mod douban;
+mod http;
+mod live;
+mod logx;
+mod matching;
+mod names;
+mod parse;
+mod power;
+mod proxy;
+mod search;
+mod state;
+mod sync;
+mod update;
+#[cfg(test)]
+mod immunity_tests;
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tauri::Manager;
+
+/// 统一 IPC 分派：channel 名与旧版 Electron ipcMain 保持一致。
+/// 由 app 壳的 #[tauri::command] ipc 调用；未实现的 channel 返回 {ok:false}。
+pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Result<Value, String> {
+    let _ = args;
+    match channel.as_str() {
+        "proxy:base" => Ok(json!(proxy::base())),
+        "state:get" => Ok(sync::ipc_state_get()),
+        "state:set" => Ok(sync::ipc_state_set(&args)),
+        "config:load" => Ok(config::ipc_load(&args).await),
+        "config:mirrors" => Ok(config::ipc_mirrors()),
+        "sites:list" => Ok(config::ipc_sites()),
+        "cms:home" => Ok(cms::ipc_home(&args).await),
+        "cms:list" => Ok(cms::ipc_list(&args).await),
+        "aggregate:home" => Ok(aggregate::ipc_home().await),
+        "aggregate:quick-home" => Ok(aggregate::ipc_quick_home().await),
+        "aggregate:list" => Ok(aggregate::ipc_list(&args).await),
+        "douban:home" => Ok(douban::ipc_home().await),
+        "douban:list" => Ok(douban::ipc_list(&args).await),
+        "douban:resolve" => Ok(douban::ipc_resolve(&args).await),
+        "detail:aggregate" => Ok(detail::ipc_aggregate(&app, &args).await),
+        "detail:prefetch" => Ok(detail::ipc_prefetch(&app, &args)),
+        "resolve:parse" => Ok(parse::ipc_resolve(&args).await),
+        "live:load" => Ok(live::ipc_load(&args).await),
+        "danmaku:fetch" => Ok(danmaku::ipc_fetch(&args).await),
+        "update:check" => Ok(update::check().await),
+        "update:download" => Ok(update::download(&args).await),
+        "update:install" => Ok(update::install()),
+        "open:external" => {
+            let u = args["url"].as_str().unwrap_or("");
+            if u.starts_with("http://") || u.starts_with("https://") {
+                // #10：打开外部链接失败此前被静默吞掉；保留原返回形状（Null）以免影响前端契约，仅留痕
+                if let Err(e) = tauri_plugin_opener::open_url(u, None::<&str>) {
+                    log::error!("[open] 打开外部链接失败 {}: {}", u, e);
+                }
+            }
+            Ok(Value::Null)
+        }
+        "config:pick-file" => {
+            use tauri_plugin_dialog::DialogExt;
+            let p = app.dialog().file().set_title("选择配置 JSON 文件").add_filter("JSON", &["json", "txt"]).blocking_pick_file();
+            Ok(p.map(|f| json!(f.to_string())).unwrap_or(Value::Null))
+        }
+        "search:cancel" => Ok(search::cancel()),
+        "search:all" => Ok(search::ipc_search_all(&app, &args).await),
+        other => match sync::ipc(other, &args).await {
+            Some(v) => Ok(v),
+            None => Ok(json!({ "ok": false, "error": format!("未实现: {}", other) })),
+        },
+    }
+}
+
+/// 应用启动初始化：由 app 壳的 .setup() 调用。
+/// dir 由 app.path().app_data_dir() 取得，由平台层注入，core 不直接依赖 tauri 路径解析细节。
+pub fn init_all(app: tauri::AppHandle, dir: PathBuf) {
+    logx::init(&dir);
+    cover::init(dir.clone());
+    state::init(dir);
+    proxy::start();
+    sync::start(app);
+}
+
+/// cover:// 协议请求处理：由 app 壳注册的异步 URI scheme 调用。
+pub async fn serve_cover(req: tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
+    cover::serve(req).await
+}
+
+/// 应用退出清理：由 app 壳的 RunEvent::Exit 调用。
+pub fn shutdown() {
+    power::shutdown();
+}

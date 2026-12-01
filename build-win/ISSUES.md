@@ -84,3 +84,11 @@ Tauri 2 + Rust 后端，前端 renderer/ 基本原样复用，IPC 保持同名�
 - 19. 【本轮新增，已修复】两处确认问题，均 `[已修复-待验证]`（batch6）：
   - (a) `http.rs` 自动重定向 SSRF：CLIENT 的 `.redirect(Policy::limited(10))` 不校验 Location 的 host/IP，恶意源可用 302 引向 127.0.0.1 / 169.254.169.254 泄露内网/元数据。改为 `Policy::none()` + `request()` 手动逐跳校验（同 origin 信任；跨 origin 校验 host 解析出的全部 IP 为公网，覆盖环回/私网/169.254/CGNAT/组播/ULA/IPv4-mapped），重定向 POST 转 GET。测试 `redirect_target_validation_blocks_ssrf` / `unsafe_ip_classification`。
   - (b) `aggregate.rs::271` 翻页缓存 `CACHE.pages` 无界增长：加 `PAGES_CACHE_MAX=128` + 超限整体清空，测试 `pages_cache_is_bounded`。
+
+## 2026-12-01 源码结构重构（workspace + crates/core）
+
+- 背景：两份源码分叉（`build-win/SiyecaoTV-Rust` 与 `SiyecaoTV-Cross`）独立演进，CI 构建全用 `SiyecaoTV-Cross`，导致上一轮批次0-8 的安全修复没有进入发布产品，产生"昨天优化的 Rust 跟今天不一样"的困惑。
+- 方案：项目根新增 `Cargo.toml` 声明 workspace（members = `crates/core`、`build-win/SiyecaoTV-Rust/src-tauri`、`SiyecaoTV-Cross/src-tauri`）。新建 `crates/core` 作为全平台共享的唯一业务逻辑副本，20 个业务模块（aggregate/cms/config/cover/cred/danmaku/detail/douban/http/live/logx/matching/names/parse/power/proxy/search/state/sync/update + 20 mod + dispatch/init_all/serve_cover/shutdown）整体复制进去，模块间 `crate::` 引用零改动，平台差异在模块内用 `#[cfg(target_os)]` 隔离（cred/power/sync/update/config/state）。
+- app 壳：两个 `lib.rs` 替换为极薄封装，只调用 `core::dispatch`/`core::init_all`/`core::serve_cover`/`core::shutdown`，不再含 20 个 mod 和 IPC 分发逻辑；两个 `Cargo.toml` 加 `siyecao-core` 路径依赖（win 路径 `../../../crates/core`，cross 路径 `../../crates/core`）；去重 package 名（win `siyecao-tv-win`，cross `siyecao-tv-cross`，跟随 package.json）。
+- CI：`release.yml` 四个 job（windows/macos/linux/android）的 `swatinem/rust-cache@v2` workspaces 统一改为 `.`，缓存基于 workspace 根的 Cargo.lock；`projectPath` 仍指向 `SiyecaoTV-Cross`（构建入口不变）。
+- 限制：本轮无 shell/cargo 可用，所有改动均 `[已修复-待验证]`，不打 `[已验证]`；需要后续在可编译环境下执行 `cargo check --all-targets / cargo test --all-targets`。

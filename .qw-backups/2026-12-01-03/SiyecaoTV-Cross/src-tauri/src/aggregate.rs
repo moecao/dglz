@@ -1,0 +1,555 @@
+//! 聚合首页与分类列表。对应 main.js 的 aggregateSections / aggregateCategorySection / aggregateCategory /
+//! aggregateQuickHome / aggregateHome 及其纯函数。搜索与详情聚合尚未迁移。
+
+use crate::{cms, config, config::Site, names};
+use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use once_cell::sync::Lazy;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use parking_lot::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct Section {
+    pub type_id: String,
+    pub type_name: String,
+    /// (siteKey, typeId)
+    pub sources: Vec<(String, String)>,
+}
+
+struct Cache {
+    signature: String,
+    full: Option<Vec<Section>>,
+    quick: Option<Arc<Mutex<Vec<Section>>>>,
+    pages: HashMap<String, Vec<Value>>,
+}
+
+static CACHE: Lazy<Mutex<Cache>> = Lazy::new(|| Mutex::new(Cache { signature: String::new(), full: None, quick: None, pages: HashMap::new() }));
+
+fn re(p: &str) -> Regex {
+    crate::logx::re(p)
+}
+
+static R_MOVIE: Lazy<Regex> = Lazy::new(|| re(r"^(电影|電影|电影片|電影區|电影区)$"));
+static R_TV: Lazy<Regex> = Lazy::new(|| re(r"^(电视剧|電視劇|连续剧|連續劇|电视连续剧|電視連續劇|剧集|劇集)$"));
+static R_VARIETY: Lazy<Regex> = Lazy::new(|| re(r"^(综艺|綜藝|综艺片|綜藝片|综艺节目|綜藝節目|综艺频道|綜藝頻道)$"));
+static R_ANIME: Lazy<Regex> = Lazy::new(|| re(r"^(动漫|動漫|动漫片|動漫片|动画|動畫|动画片|動畫片)$"));
+static R_DOC: Lazy<Regex> = Lazy::new(|| re(r"^(纪录片|記錄片|记录片|紀錄片|记录|紀錄)$"));
+static R_WS: Lazy<Regex> = Lazy::new(|| re(r"\s+"));
+// 「电视剧」子类别名（数据驱动：只改名称归一，来源仍取各站点自己的分类 id）
+static R_SUB_HK: Lazy<Regex> = Lazy::new(|| re(r"(?i)^(港剧|港劇|香港剧|香港劇|港产剧|港產劇|香港电视剧|香港電視劇|tvb剧|tvb|港澳剧|港澳劇|港澳电视剧|港澳電視劇|港剧区|港劇區)$"));
+static R_SUB_CN: Lazy<Regex> = Lazy::new(|| re(r"^(国产剧|國產劇|国产电视剧|國產電視劇|大陆剧|大陸劇|内地剧|內地劇)$"));
+static R_SUB_KR: Lazy<Regex> = Lazy::new(|| re(r"^(韩剧|韓劇|韩国剧|韓國劇|韩国电视剧|韓國電視劇)$"));
+static R_SUB_JP: Lazy<Regex> = Lazy::new(|| re(r"^(日剧|日劇|日本剧|日本劇|日本电视剧|日本電視劇)$"));
+static R_SUB_US: Lazy<Regex> = Lazy::new(|| re(r"^(美剧|美劇|美国剧|美國劇|美国电视剧|美國電視劇)$"));
+static R_SUB_TW: Lazy<Regex> = Lazy::new(|| re(r"^(台剧|台劇|台湾剧|台灣劇|台湾电视剧|台灣電視劇)$"));
+
+/// 「电视剧」二级分类的固定展示顺序：港剧强制第一
+pub const TV_SUB_ORDER: [&str; 10] = ["港剧", "国产剧", "韩剧", "日剧", "欧美剧", "美剧", "台剧", "港台剧", "泰剧", "海外剧"];
+
+pub fn is_tv_sub(name: &str) -> bool {
+    TV_SUB_ORDER.contains(&name.trim())
+}
+
+const BASE_SECTION_NAMES: [&str; 9] = ["电影", "電影", "电影片", "电视剧", "電視劇", "连续剧", "連續劇", "剧集", "劇集"];
+const PRESET_SECTION_ORDER: [&str; 19] = [
+    "电影", "电视剧", "4K电影", "4K电视剧", "综艺", "动漫", "纪录片", "动作片", "喜剧片", "爱情片", "科幻片", "恐怖片",
+    "剧情片", "战争片", "国产剧", "欧美剧", "日韩剧", "港台剧", "海外剧",
+];
+const UHD_TV_NAME: &str = "4K电视剧";
+
+// ------------------------------------------------------------ 纯函数
+
+pub fn class_key(name: &str) -> String {
+    R_WS.replace_all(name.trim(), " ").to_lowercase()
+}
+
+pub fn canonical_section_name(name: &str) -> String {
+    let t = name.trim();
+    if R_MOVIE.is_match(t) { return "电影".into(); }
+    if R_TV.is_match(t) { return "电视剧".into(); }
+    if R_VARIETY.is_match(t) { return "综艺".into(); }
+    if R_ANIME.is_match(t) { return "动漫".into(); }
+    if R_DOC.is_match(t) { return "纪录片".into(); }
+    if R_SUB_HK.is_match(t) { return "港剧".into(); }
+    if R_SUB_CN.is_match(t) { return "国产剧".into(); }
+    if R_SUB_KR.is_match(t) { return "韩剧".into(); }
+    if R_SUB_JP.is_match(t) { return "日剧".into(); }
+    if R_SUB_US.is_match(t) { return "美剧".into(); }
+    if R_SUB_TW.is_match(t) { return "台剧".into(); }
+    t.to_string()
+}
+
+pub fn is_base_section(name: &str) -> bool {
+    BASE_SECTION_NAMES.contains(&name.trim())
+}
+
+fn sv(v: &Value) -> String {
+    v.as_str().map(|s| s.to_string()).unwrap_or_default()
+}
+
+pub fn valid_aggregate_video(v: &Value) -> bool {
+    let pic_full = sv(&v["pic"]);
+    let pic = pic_full.split("@Referer=").next().unwrap_or("").trim().to_string();
+    let lower = pic.to_lowercase();
+    !sv(&v["vodId"]).is_empty()
+        && !sv(&v["name"]).is_empty()
+        && (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !pic.contains("movie_default")
+        && !pic.contains("/f/frodo/")
+        && !config::is_adult_video(v)
+        && !names::is_commentary(&sv(&v["name"]))
+}
+
+pub fn prioritize_sections(sections: &[Section]) -> Vec<Section> {
+    // 预设项间隔 100，给「电视剧」子类留出紧随其后的 101.. 位置（港剧第一）
+    let rank = |name: &str| -> i32 {
+        if let Some(j) = TV_SUB_ORDER.iter().position(|p| *p == name.trim()) {
+            return 100 + 1 + j as i32;
+        }
+        if let Some(i) = PRESET_SECTION_ORDER.iter().position(|p| *p == name.trim()) {
+            return i as i32 * 100;
+        }
+        if names::is_sensitive_category(name) { 90000 } else { 10000 }
+    };
+    let mut v: Vec<(usize, Section)> = sections.iter().cloned().enumerate().collect();
+    v.sort_by_key(|(i, s)| (rank(&s.type_name), *i)); // 稳定：同级保持原顺序
+    v.into_iter().map(|(_, s)| s).collect()
+}
+
+pub fn preferred_section(sections: &[Section]) -> Option<&Section> {
+    sections.iter().find(|s| s.type_name == "电影")
+        .or_else(|| sections.iter().find(|s| s.type_name == "电视剧"))
+        .or_else(|| sections.iter().find(|s| s.type_name.contains("电影")))
+        .or_else(|| sections.iter().find(|s| s.type_name.contains("电视剧") || s.type_name.contains("剧集")))
+        .or_else(|| sections.first())
+}
+
+fn is_uhd_site_key(key: &str) -> bool {
+    key.starts_with("syc_uhd_")
+}
+
+fn is_tv_leaf_section_name(name: &str) -> bool {
+    let t = name.trim();
+    if t.is_empty() || t.contains("动漫") || t.contains("动画") || t.contains("動畫") { return false; }
+    if t.starts_with("4K") || t.starts_with("4k") { return false; }
+    (t.ends_with('剧') || t.ends_with('劇')) && !R_TV.is_match(t)
+}
+
+/// 由内置 4K 源的剧集叶子分类合成「4K电视剧」
+pub fn augment_uhd_tv(mut list: Vec<Section>) -> Vec<Section> {
+    if list.iter().any(|s| s.type_name == UHD_TV_NAME) { return list; }
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for s in &list {
+        if !is_tv_leaf_section_name(&s.type_name) { continue; }
+        for src in &s.sources {
+            if is_uhd_site_key(&src.0) && !sources.contains(src) {
+                sources.push(src.clone());
+            }
+        }
+    }
+    if sources.is_empty() { return list; }
+    list.push(Section { type_id: UHD_TV_NAME.into(), type_name: UHD_TV_NAME.into(), sources });
+    list
+}
+
+fn signature(sites: &[Site]) -> String {
+    sites.iter().map(|s| format!("{}|{}", s.key, s.api)).collect::<Vec<_>>().join("\n")
+}
+
+fn sections_json(list: &[Section]) -> Value {
+    Value::Array(list.iter().map(|s| {
+        if is_tv_sub(&s.type_name) { json!({ "typeId": s.type_id, "typeName": s.type_name, "parent": "电视剧" }) }
+        else { json!({ "typeId": s.type_id, "typeName": s.type_name }) }
+    }).collect())
+}
+
+// ------------------------------------------------------------ 完整目录
+
+async fn discover(sites: &[Site]) -> Vec<Section> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, Section> = HashMap::new();
+    // 全部站点并发探测（单站点上限 4s），总耗时约等于最慢一个，而不是 4 组串行；join_all 保持原有顺序
+    for chunk in sites.chunks(sites.len().max(1)) {
+        let results = join_all(chunk.iter().map(|site| async move { (site.clone(), cms::home(site, 4).await) })).await;
+        for (site, r) in results {
+            let home = match r { Ok(h) => h, Err(_) => continue };
+            for c in &home.classes {
+                let name = canonical_section_name(&c.type_name);
+                let tid = c.type_id.trim().to_string();
+                let key = class_key(&name);
+                if key.is_empty() || tid.is_empty() { continue; }
+                let sec = map.entry(key.clone()).or_insert_with(|| { order.push(key.clone()); Section { type_id: name.clone(), type_name: name.clone(), sources: vec![] } });
+                let pair = (site.key.clone(), tid);
+                if !sec.sources.contains(&pair) { sec.sources.push(pair); }
+            }
+        }
+    }
+    augment_uhd_tv(order.into_iter().filter_map(|k| map.remove(&k)).collect())
+}
+
+/// 站点集合变化时清空缓存；返回完整目录（并发重复调用可能重复扫描，结果一致）
+pub async fn sections() -> Result<Vec<Section>, String> {
+    let sites = config::current_sites();
+    if sites.is_empty() { return Err("没有可用站点".into()); }
+    let sig = signature(&sites);
+    {
+        let mut c = CACHE.lock();
+        if c.signature != sig {
+            c.signature = sig.clone();
+            c.full = None;
+            c.quick = None;
+            c.pages.clear();
+        } else if let Some(f) = &c.full {
+            return Ok(f.clone());
+        }
+    }
+    let result = discover(&sites).await;
+    if result.is_empty() { return Err("聚合配置源没有返回可用分类".into()); }
+    let mut c = CACHE.lock();
+    if c.signature == sig { c.full = Some(result.clone()); }
+    Ok(result)
+}
+
+// ------------------------------------------------------------ 分类列表
+
+pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> Vec<Value> {
+    let page_num = page.max(1);
+    let sites = config::current_sites();
+    let source_key = section.sources.iter().map(|(k, t)| format!("{}:{}", k, t)).collect::<Vec<_>>().join(",");
+    let cache_key = format!("{}|{}|{}|{}", signature(&sites), section.type_id, page_num, source_key);
+    if let Some(hit) = CACHE.lock().pages.get(&cache_key) { return hit.clone(); }
+    let site_map: HashMap<String, Site> = sites.into_iter().map(|s| (s.key.clone(), s)).collect();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut loose_seen: HashSet<String> = HashSet::new();
+    let (mut list, mut loose): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
+    let limited: Vec<&(String, String)> = section.sources.iter().take(24).collect();
+    for chunk in limited.chunks(8) {
+        if Instant::now() >= deadline { break; }
+        let found = join_all(chunk.iter().map(|src| {
+            let site = site_map.get(&src.0).cloned();
+            let tid = src.1.clone();
+            let name = section.type_name.clone();
+            async move {
+                let site = match site { Some(s) => s, None => return (vec![], vec![]) };
+                match cms::list(&site, &tid, page_num, 7).await {
+                    Ok(r) => {
+                        let valid: Vec<Value> = r.list.into_iter().filter(valid_aggregate_video).collect();
+                        let strict = valid.iter().filter(|v| names::matches_aggregate_category(v, &name)).cloned().collect::<Vec<_>>();
+                        (strict, valid)
+                    }
+                    Err(_) => (vec![], vec![]),
+                }
+            }
+        })).await;
+        for (strict, all) in found {
+            for v in strict {
+                if seen.insert(names::aggregate_video_key(&v)) { list.push(v); }
+            }
+            for v in all {
+                if loose_seen.insert(names::aggregate_video_key(&v)) { loose.push(v); }
+            }
+        }
+        if list.len() >= 20 { break; }
+    }
+    // 电影分类不用剧集兜底；其余基础分类不足 6 条时用同类目宽松结果补到 30
+    let movie_section = R_MOVIE.is_match(&section.type_name);
+    if !movie_section && is_base_section(&section.type_name) && list.len() < 6 {
+        let mut merged: HashSet<String> = list.iter().map(names::aggregate_video_key).collect();
+        for v in loose {
+            let key = names::aggregate_video_key(&v);
+            if key.is_empty() || !merged.insert(key) { continue; }
+            list.push(v);
+            if list.len() >= 30 { break; }
+        }
+    }
+    // 空结果可能只是源暂时超时，不缓存
+    if !list.is_empty() { CACHE.lock().pages.insert(cache_key, list.clone()); }
+    log::info!("[aggCatSection] {} sources={} list={}", section.type_name, section.sources.len(), list.len());
+    list
+}
+
+pub async fn category(tid: &str, page: i64) -> Result<Vec<Value>, String> {
+    let quick = CACHE.lock().quick.clone();
+    let cached_full = CACHE.lock().full.clone();
+    let secs: Vec<Section> = match (cached_full, &quick) {
+        (Some(f), _) => f,
+        (None, Some(q)) => q.lock().clone(),
+        (None, None) => sections().await?,
+    };
+    let section = secs.iter().find(|s| s.type_id == tid).cloned();
+    let mut list = match &section { Some(s) => category_section(s, page, 7000).await, None => vec![] };
+    if list.len() < 6 {
+        let full = sections().await?;
+        if let Some(fs) = full.iter().find(|s| s.type_id == tid) {
+            if section.as_ref().map(|s| fs.sources.len() > s.sources.len()).unwrap_or(true) {
+                let retried = category_section(fs, page, 7000).await;
+                if retried.len() > list.len() { list = retried; }
+            }
+        }
+    }
+    if list.len() < 6 {
+        if let Some(q) = &quick {
+            let qs = q.lock().clone();
+            if let Some(qsec) = qs.iter().find(|s| s.type_id == tid) {
+                if !qsec.sources.is_empty() {
+                    let mut merged = section.as_ref().map(|s| s.sources.clone()).unwrap_or_default();
+                    for src in &qsec.sources { if !merged.contains(src) { merged.push(src.clone()); } }
+                    let retried = category_section(&Section { type_id: tid.into(), type_name: tid.into(), sources: merged }, page, 7000).await;
+                    if retried.len() > list.len() { list = retried; }
+                }
+            }
+        }
+    }
+    // 父分类（电影/电视剧）在不少站点是空的：用同类型子分类的来源补数据
+    let kind = names::aggregate_base_kind(tid, "");
+    if list.len() < 6 && kind != 0 && is_base_section(tid) {
+        let full = sections().await?;
+        let mut srcs: Vec<(String, String)> = Vec::new();
+        for sec in full.iter() {
+            let n = &sec.type_name;
+            if sec.type_id == tid || names::aggregate_base_kind(n, "") != kind { continue; }
+            if n.starts_with("4K") || names::is_sensitive_category(n) || ["预告", "伦理", "解说", "三级"].iter().any(|w| n.contains(w)) { continue; }
+            for src in &sec.sources { if !srcs.contains(src) && srcs.len() < 24 { srcs.push(src.clone()); } }
+        }
+        if !srcs.is_empty() {
+            let retried = category_section(&Section { type_id: tid.into(), type_name: tid.into(), sources: srcs }, page, 9000).await;
+            if retried.len() > list.len() { list = retried; }
+        }
+    }
+    Ok(list)
+}
+
+// ------------------------------------------------------------ 首屏
+
+type Pools = Arc<Mutex<Vec<Section>>>; // [电影, 电视剧]
+type Probe = Option<(&'static str, Vec<Value>)>;
+
+async fn probe(site: Site, pools: Pools, series_fallback: Arc<Mutex<Option<Vec<Value>>>>) -> Probe {
+    let home = cms::home(&site, 5).await.ok()?;
+    for (idx, kind) in ["电影", "电视剧"].into_iter().enumerate() {
+        let kind_num = if idx == 0 { 1 } else { 2 };
+        let cands: Vec<&cms::Class> = home.classes.iter()
+            .filter(|c| names::aggregate_base_kind(&c.type_name, &c.type_id) == kind_num && !c.type_id.trim().is_empty())
+            .collect();
+        if cands.is_empty() { continue; }
+        let num_tid = if idx == 0 { "1" } else { "2" };
+        let mut ordered: Vec<&cms::Class> = Vec::new();
+        for c in cands.iter() { if canonical_section_name(&c.type_name) == kind { ordered.push(*c); } }
+        for c in cands.iter() { if c.type_id.trim() == num_tid && !ordered.iter().any(|o| o.type_id == c.type_id) { ordered.push(*c); } }
+        for c in cands.iter() { if !ordered.iter().any(|o| o.type_id == c.type_id) { ordered.push(*c); } }
+        let mut hit: Option<(String, Vec<Value>)> = None;
+        for cls in ordered.into_iter().take(4) {
+            let t = cls.type_id.trim().to_string();
+            let r = match cms::list(&site, &t, 1, 5).await { Ok(r) => r, Err(_) => continue };
+            let mut seen = HashSet::new();
+            let l: Vec<Value> = r.list.into_iter()
+                .filter(|v| valid_aggregate_video(v) && names::matches_aggregate_category(v, kind))
+                .filter(|v| seen.insert(names::aggregate_video_key(v)))
+                .collect();
+            log::info!("[probe] {} {} #{} matched={}", site.key, kind, t, l.len());
+            if !l.is_empty() { hit = Some((t, l)); break; }
+        }
+        let (tid, list) = match hit { Some(h) => h, None => continue };
+        {
+            let mut p = pools.lock();
+            let pair = (site.key.clone(), tid.clone());
+            if !p[idx].sources.contains(&pair) { p[idx].sources.push(pair); }
+        }
+        if idx == 0 { return Some(("电影", list)); }
+        let mut fb = series_fallback.lock();
+        if fb.is_none() { *fb = Some(list); }
+    }
+    None
+}
+
+pub async fn quick_home() -> Result<Value, String> {
+    let sites = config::current_sites();
+    if sites.is_empty() { return Err("没有可用站点".into()); }
+    let pools: Pools = Arc::new(Mutex::new(vec![
+        Section { type_id: "电影".into(), type_name: "电影".into(), sources: vec![] },
+        Section { type_id: "电视剧".into(), type_name: "电视剧".into(), sources: vec![] },
+    ]));
+    let fallback: Arc<Mutex<Option<Vec<Value>>>> = Arc::new(Mutex::new(None));
+    // 分波探测：第 1 波前 6 个站点，仍无电影且无剧集兜底时再扫下一波（每波 12 个、最多 3 波）。
+    // 首个非空电影立即返回，其余探测在后台继续补充来源池；每个探测任务自身限时 20 秒。
+    let mut movie_win: Option<Vec<Value>> = None;
+    let mut rest = sites.into_iter();
+    for (wave, size) in [6usize, 12, 12].into_iter().enumerate() {
+        let batch: Vec<Site> = rest.by_ref().take(size).collect();
+        if batch.is_empty() { break; }
+        if wave > 0 && fallback.lock().is_some() { break; }
+        let mut tasks: FuturesUnordered<_> = batch.into_iter()
+            .map(|s| { let (p, f) = (pools.clone(), fallback.clone()); tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(20), probe(s, p, f)).await.unwrap_or(None) }) })
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, tasks.next()).await {
+                Ok(Some(Ok(Some(("电影", list))))) => { movie_win = Some(list); break; }
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        if movie_win.is_some() { break; }
+    }
+    let (kind, list) = match (movie_win, fallback.lock().clone()) {
+        (Some(l), _) => ("电影", l),
+        (None, Some(l)) => ("电视剧", l),
+        _ => return Err("首批配置源没有可用的电影/电视剧封面".into()),
+    };
+    CACHE.lock().quick = Some(pools);
+    Ok(json!({
+        "classes": [{ "typeId": "电影", "typeName": "电影" }, { "typeId": "电视剧", "typeName": "电视剧" }],
+        "tid": kind, "list": list, "emptyIds": []
+    }))
+}
+
+pub async fn home() -> Result<Value, String> {
+    let secs = sections().await?;
+    let preferred = preferred_section(&secs).map(|s| s.type_id.clone()).unwrap_or_default();
+    Ok(json!({ "classes": sections_json(&prioritize_sections(&secs)), "tid": preferred, "list": [], "emptyIds": [] }))
+}
+
+// ------------------------------------------------------------ IPC
+
+fn with_ok(r: Result<Value, String>) -> Value {
+    match r {
+        Ok(mut v) => { v["ok"] = json!(true); v }
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+pub async fn ipc_home() -> Value {
+    if !config::ensure_config_loaded() { return json!({ "ok": false, "error": "配置未加载" }); }
+    with_ok(home().await)
+}
+
+pub async fn ipc_quick_home() -> Value {
+    if !config::ensure_config_loaded() { return json!({ "ok": false, "error": "配置未加载" }); }
+    with_ok(quick_home().await)
+}
+
+pub async fn ipc_list(args: &Value) -> Value {
+    if !config::ensure_config_loaded() { return json!({ "ok": false, "error": "配置未加载" }); }
+    let tid = match &args["tid"] { Value::String(s) => s.clone(), Value::Number(n) => n.to_string(), _ => String::new() };
+    let page = args["page"].as_i64().or_else(|| args["page"].as_str().and_then(|s| s.parse().ok())).unwrap_or(1);
+    match category(&tid, page).await {
+        Ok(list) => json!({ "ok": true, "list": list }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sec(name: &str, srcs: &[(&str, &str)]) -> Section {
+        Section { type_id: name.into(), type_name: name.into(), sources: srcs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() }
+    }
+
+    #[test]
+    fn canonical_names_merge_variants() {
+        assert_eq!(canonical_section_name(" 电影片 "), "电影");
+        assert_eq!(canonical_section_name("連續劇"), "电视剧");
+        assert_eq!(canonical_section_name("动画片"), "动漫");
+        assert_eq!(canonical_section_name("动作片"), "动作片");
+        assert_eq!(class_key("  A   B "), "a b");
+        for a in ["香港剧", "港產劇", "TVB", "香港电视剧", "港剧", "港澳剧", "港澳劇", " 港澳剧 "] { assert_eq!(canonical_section_name(a), "港剧", "{}", a); }
+        assert_eq!(canonical_section_name("韓劇"), "韩剧");
+        assert_eq!(canonical_section_name("国产电视剧"), "国产剧");
+        // 港剧排在电视剧之后、4K电影之前，且在其它子类之前
+        let secs = vec![sec("4K电影", &[]), sec("韩剧", &[]), sec("综艺", &[]), sec("港剧", &[]), sec("电视剧", &[]), sec("电影", &[]), sec("国产剧", &[])];
+        let names: Vec<String> = prioritize_sections(&secs).into_iter().map(|s| s.type_name).collect();
+        assert_eq!(names, ["电影", "电视剧", "港剧", "国产剧", "韩剧", "4K电影", "综艺"]);
+        let j = sections_json(&[sec("港剧", &[]), sec("综艺", &[])]);
+        assert_eq!(j[0]["parent"], "电视剧");
+        assert!(j[1].get("parent").is_none());
+    }
+
+    #[test]
+    fn prioritize_is_stable_and_pushes_sensitive_last() {
+        let secs = vec![sec("福利视频", &[]), sec("某自定义", &[]), sec("综艺", &[]), sec("电影", &[]), sec("另一自定义", &[])];
+        let names: Vec<_> = prioritize_sections(&secs).into_iter().map(|s| s.type_name).collect();
+        assert_eq!(names, vec!["电影", "综艺", "某自定义", "另一自定义", "福利视频"]);
+    }
+
+    #[test]
+    fn preferred_section_order() {
+        let secs = vec![sec("综艺", &[]), sec("国产电视剧", &[]), sec("4K电影", &[])];
+        assert_eq!(preferred_section(&secs).unwrap().type_name, "4K电影");
+        assert_eq!(preferred_section(&[sec("综艺", &[])]).unwrap().type_name, "综艺");
+        assert!(preferred_section(&[]).is_none());
+    }
+
+    #[test]
+    fn uhd_tv_section_is_synthesized_from_uhd_leaf_sections() {
+        let secs = vec![
+            sec("国产剧", &[("syc_uhd_a", "13"), ("other", "13")]),
+            sec("欧美剧", &[("syc_uhd_a", "14")]),
+            sec("电视剧", &[("syc_uhd_b", "2")]),
+            sec("动漫剧", &[("syc_uhd_c", "9")]),
+        ];
+        let out = augment_uhd_tv(secs.clone());
+        let uhd = out.iter().find(|s| s.type_name == "4K电视剧").unwrap();
+        assert_eq!(uhd.sources.len(), 2);
+        assert!(uhd.sources.iter().all(|(k, _)| k == "syc_uhd_a"));
+        assert_eq!(augment_uhd_tv(out.clone()).len(), out.len());
+        assert_eq!(augment_uhd_tv(vec![sec("国产剧", &[("x", "1")])]).len(), 1);
+    }
+
+    #[test]
+    fn aggregate_video_validity() {
+        let ok = json!({"vodId":"1","name":"流浪地球","pic":"https://a/b.jpg@Referer=x"});
+        assert!(valid_aggregate_video(&ok));
+        assert!(!valid_aggregate_video(&json!({"vodId":"1","name":"x","pic":""})));
+        assert!(!valid_aggregate_video(&json!({"vodId":"1","name":"x","pic":"https://a/movie_default.png"})));
+        assert!(!valid_aggregate_video(&json!({"vodId":"1","name":"某电影解说","pic":"https://a/b.jpg"})));
+    }
+
+    #[test]
+    fn base_section_names() {
+        assert!(is_base_section(" 电视剧 "));
+        assert!(!is_base_section("动作片"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_quick_home_and_category() {
+        let r = crate::config::load_config(true, None).await;
+        println!("config: {}", r);
+        let q = quick_home().await;
+        println!("quick_home: {:?}", q.as_ref().map(|v| (v["tid"].clone(), v["list"].as_array().map(|a| a.len()))));
+        let c = category("电影", 1).await;
+        println!("category: {:?}", c.as_ref().map(|l| l.len()));
+        assert!(q.is_ok() || c.is_ok(), "全部失败");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn diag_first_sites() {
+        let _ = crate::config::load_config(true, None).await;
+        for site in crate::config::current_sites().into_iter().take(6) {
+            match cms::home(&site, 8).await {
+                Err(e) => println!("DIAG {} home ERR {}", site.key, e),
+                Ok(h) => {
+                    let cls: Vec<String> = h.classes.iter().take(6).map(|c| format!("{}#{}", c.type_name, c.type_id)).collect();
+                    println!("DIAG {} home ok list={} classes={} {:?}", site.key, h.list.len(), h.classes.len(), cls);
+                    for c in h.classes.iter().filter(|c| names::aggregate_base_kind(&c.type_name, &c.type_id) == 1).take(2) {
+                        match cms::list(&site, &c.type_id, 1, 8).await {
+                            Err(e) => println!("DIAG   list {}#{} ERR {}", c.type_name, c.type_id, e),
+                            Ok(r) => {
+                                let valid = r.list.iter().filter(|v| valid_aggregate_video(v)).count();
+                                let pic = r.list.first().map(|v| v["pic"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+                                println!("DIAG   list {}#{} raw={} valid={} pic0={}", c.type_name, c.type_id, r.list.len(), valid, pic);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

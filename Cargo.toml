@@ -1,0 +1,24 @@
+# 四叶草TV —— Cargo workspace 根
+# 业务逻辑集中在 crates/core，两个 app 壳只保留 tauri 入口与打包配置。
+# 改一次 core，Windows / macOS / Linux / Android 全部同步生效。
+# 平台差异（凭据存储、防息屏、安装包、设备标识）在 core 内用 #[cfg] 隔离。
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "build-win/SiyecaoTV-Rust/src-tauri",
+    "SiyecaoTV-Cross/src-tauri",
+]
+
+[workspace.package]
+version = "6.1.4"
+edition = "2021"
+
+# release profile 统一在 workspace 根定义（子 crate 内的 [profile.release] 会被 Cargo 忽略）
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
