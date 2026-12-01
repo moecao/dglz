@@ -64,7 +64,7 @@ async fn hostile_server_payloads_never_touch_local_data() {
 /// CSP 回归防线：不得为空，脚本不得放行 unsafe-inline / unsafe-eval / 外部域名，且必须兼容封面协议与本地代理。
 #[test]
 fn csp_is_strict_but_compatible() {
-    let conf = include_str!("../tauri.conf.json");
+    let conf = include_str!("../../../SiyecaoTV-Cross/src-tauri/tauri.conf.json");
     let v: serde_json::Value = serde_json::from_str(conf).expect("tauri.conf.json");
     let csp = v["app"]["security"]["csp"].as_str().expect("csp must be set");
     let dir = |name: &str| csp.split(';').map(|s| s.trim()).find(|s| s.starts_with(name)).unwrap_or("").to_string();
@@ -94,7 +94,7 @@ fn source_has_no_self_destruct_primitives() {
         ("config.rs", include_str!("config.rs")), ("cover.rs", include_str!("cover.rs")),
         ("danmaku.rs", include_str!("danmaku.rs")), ("detail.rs", include_str!("detail.rs")),
         ("douban.rs", include_str!("douban.rs")), ("http.rs", include_str!("http.rs")),
-        ("live.rs", include_str!("live.rs")), ("main.rs", include_str!("main.rs")),
+        ("live.rs", include_str!("live.rs")), ("lib.rs", include_str!("lib.rs")),
         ("matching.rs", include_str!("matching.rs")), ("names.rs", include_str!("names.rs")),
         ("parse.rs", include_str!("parse.rs")), ("proxy.rs", include_str!("proxy.rs")),
         ("search.rs", include_str!("search.rs")), ("state.rs", include_str!("state.rs")),
@@ -120,7 +120,7 @@ fn system_clock_is_never_used_for_expiry() {
         ("config.rs", include_str!("config.rs")), ("cover.rs", include_str!("cover.rs")),
         ("danmaku.rs", include_str!("danmaku.rs")), ("detail.rs", include_str!("detail.rs")),
         ("douban.rs", include_str!("douban.rs")), ("http.rs", include_str!("http.rs")),
-        ("live.rs", include_str!("live.rs")), ("main.rs", include_str!("main.rs")),
+        ("live.rs", include_str!("live.rs")), ("lib.rs", include_str!("lib.rs")),
         ("matching.rs", include_str!("matching.rs")), ("names.rs", include_str!("names.rs")),
         ("parse.rs", include_str!("parse.rs")), ("proxy.rs", include_str!("proxy.rs")),
         ("search.rs", include_str!("search.rs")), ("state.rs", include_str!("state.rs")),
