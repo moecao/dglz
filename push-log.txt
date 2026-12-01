@@ -1,0 +1,38 @@
+START 周二 2026/12/01 17:29:26.28 
+GIT=C:\Users\Administrator\AppData\Local\GitHubDesktop\app-3.7.1\resources\app\git\cmd\git.exe 
+ 
+[1/6] STATUS BEFORE 
+ M crates/core/src/immunity_tests.rs
+?? push-and-release.bat
+?? push-log.txt
+ 
+[2/6] STAGE FIX 
+warning: in the working copy of 'crates/core/src/immunity_tests.rs', LF will be replaced by CRLF the next time Git touches it
+ crates/core/src/immunity_tests.rs | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+ 
+[3/6] COMMIT FIX 
+[main c46805d] fix: correct broken include_str! paths in immunity_tests.rs
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+ 
+[4/6] PUSH MAIN 
+remote: error: GH007: Your push would publish a private email address.        
+remote: You can make your email public or disable this protection by visiting:        
+remote: https://github.com/settings/emails        
+To https://github.com/moecao/dglz.git
+ ! [remote rejected] main -> main (push declined due to email privacy restrictions)
+error: failed to push some refs to 'https://github.com/moecao/dglz.git'
+ 
+[5/6] RECREATE TAG v6.1.4 AND PUSH 
+To https://github.com/moecao/dglz.git
+ - [deleted]         v6.1.4
+Deleted tag 'v6.1.4' (was b4d7970)
+remote: error: GH007: Your push would publish a private email address.        
+remote: You can make your email public or disable this protection by visiting:        
+remote: https://github.com/settings/emails        
+To https://github.com/moecao/dglz.git
+ ! [remote rejected] v6.1.4 -> v6.1.4 (push declined due to email privacy restrictions)
+error: failed to push some refs to 'https://github.com/moecao/dglz.git'
+ 
+[6/6] DONE - check https://github.com/moecao/dglz/actions 
+END 周二 2026/12/01 17:29:47.33 
