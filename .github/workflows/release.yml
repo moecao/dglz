@@ -9,22 +9,49 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release 标签，例如 v6.1.4'
-        required: true
-        default: 'v6.1.4'
+        description: 'Release 标签（留空则按当天日期自动生成 v6.1.4-YYYYMMDD）'
+        required: false
+        default: ''
+  # 每天北京时间 08:00（UTC 00:00）自动编译并发布一个当日版本
+  schedule:
+    - cron: '0 0 * * *'
 
 permissions:
   contents: write
 
 env:
   APP_DIR: SiyecaoTV-Cross
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  # 统一计算本次发布的 TAG：手动填的优先，推送 tag 用 tag 名，定时/留空用当天日期
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: t
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            BASE=$(python3 -c "import json;print(json.load(open('SiyecaoTV-Cross/src-tauri/tauri.conf.json'))['package']['version'])" 2>/dev/null || echo 6.1.4)
+            TAG="v${BASE}-$(TZ=Asia/Shanghai date +%Y%m%d)"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $TAG"
+
   create-release:
+    needs: prepare
     runs-on: ubuntu-latest
     outputs:
       release_id: ${{ steps.rel.outputs.id }}
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - name: Create or reuse release
@@ -33,26 +60,42 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
-          # checkout 出来的 HEAD 解引用到真正的 commit SHA，轻量 tag / annotated tag 都兼容。
           TARGET_SHA=$(git rev-parse 'HEAD^{commit}')
-          echo "Resolved target commit SHA: $TARGET_SHA"
           API="repos/${{ github.repository }}"
+          NOTES="自动构建：Windows / macOS / Linux / Android（基于最新 Rust/Tauri 跨平台代码）"
+          echo "TAG=[$TAG]  TARGET_SHA=[$TARGET_SHA]  API=[$API]"
 
-          # 幂等创建：release 不存在就建；建失败也不让脚本中断，后面统一兜底。
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "四叶草TV $TAG" --notes "自动构建：Windows / macOS / Linux / Android（基于最新 Rust/Tauri 跨平台代码）" --target "$TARGET_SHA" || true
+          # 1) 不存在就创建（明确非 draft）；已存在则复用
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists -> reuse"
+          else
+            echo "creating release $TAG ..."
+            gh release create "$TAG" --title "四叶草TV $TAG" --notes "$NOTES" --target "$TARGET_SHA"
+            echo "gh release create exit=$?"
           fi
 
-          # 重跑时清掉同名旧资产，避免 already_exists
+          # 2) 重跑时清掉同名旧资产，避免 already_exists
           for aid in $(gh api "$API/releases/tags/$TAG" --jq '.assets[].id' 2>/dev/null); do
-            gh api -X DELETE "$API/releases/assets/$aid" >/dev/null 2>&1 || true
+            gh api -X DELETE "$API/releases/assets/$aid" >/dev/null 2>&1
           done
 
+          # 3) 取 release id（gh 视图 + REST 双通道）
           id=$(gh api "$API/releases/tags/$TAG" --jq .id 2>/dev/null)
+          echo "release id via tags=[$id]"
           if [ -z "$id" ]; then
-            echo "release not found, retrying create via REST API"
-            gh api -X POST "$API/releases" -f tag_name="$TAG" -f name="四叶草TV $TAG" -f target_commitish="$TARGET_SHA" -f body="自动构建：Windows / macOS / Linux / Android（基于最新 Rust/Tauri 跨平台代码）" >/dev/null 2>&1 || true
+            echo "not found via tags, retry via REST POST"
+            gh api -X POST "$API/releases" -f tag_name="$TAG" -f name="四叶草TV $TAG" -f target_commitish="$TARGET_SHA" -f body="$NOTES" -f draft=false -f prerelease=false
+            echo "REST POST exit=$?"
             id=$(gh api "$API/releases/tags/$TAG" --jq .id 2>/dev/null)
+            echo "release id via REST=[$id]"
+          fi
+
+          # 4) 明确发布态校验：确认 release 存在且不是 draft
+          draft=$(gh api "$API/releases/tags/$TAG" --jq .draft 2>/dev/null)
+          echo "release draft=[$draft]"
+          if [ "$draft" = "true" ]; then
+            gh api -X PATCH "$API/releases/$id" -f draft=false >/dev/null 2>&1
+            echo "patched draft->false"
           fi
 
           if [ -z "$id" ]; then
@@ -60,6 +103,7 @@ jobs:
             exit 1
           fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "::notice::release $TAG ready, id=$id, platforms will upload installers as assets"
 
   windows:
     needs: create-release
@@ -153,8 +197,10 @@ jobs:
           args: --bundles appimage,deb
 
   android:
-    needs: create-release
+    needs: [create-release, prepare]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
