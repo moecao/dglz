@@ -32,12 +32,33 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set +e
+          # checkout 出来的 HEAD 解引用到真正的 commit SHA，轻量 tag / annotated tag 都兼容。
+          TARGET_SHA=$(git rev-parse 'HEAD^{commit}')
+          echo "Resolved target commit SHA: $TARGET_SHA"
+          API="repos/${{ github.repository }}"
+
+          # 幂等创建：release 不存在就建；建失败也不让脚本中断，后面统一兜底。
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "四叶草TV $TAG" --notes "自动构建：Windows / macOS / Linux / Android（基于最新 Rust/Tauri 跨平台代码）" --target "${{ github.sha }}"
+            gh release create "$TAG" --title "四叶草TV $TAG" --notes "自动构建：Windows / macOS / Linux / Android（基于最新 Rust/Tauri 跨平台代码）" --target "$TARGET_SHA" || true
           fi
+
           # 重跑时清掉同名旧资产，避免 already_exists
-          for aid in $(gh api repos/${{ github.repository }}/releases/tags/"$TAG" --jq ".assets[].id"); do gh api -X DELETE repos/${{ github.repository }}/releases/assets/$aid || true; done
-          id=$(gh api repos/${{ github.repository }}/releases/tags/"$TAG" --jq .id)
+          for aid in $(gh api "$API/releases/tags/$TAG" --jq '.assets[].id' 2>/dev/null); do
+            gh api -X DELETE "$API/releases/assets/$aid" >/dev/null 2>&1 || true
+          done
+
+          id=$(gh api "$API/releases/tags/$TAG" --jq .id 2>/dev/null)
+          if [ -z "$id" ]; then
+            echo "release not found, retrying create via REST API"
+            gh api -X POST "$API/releases" -f tag_name="$TAG" -f name="四叶草TV $TAG" -f target_commitish="$TARGET_SHA" -f body="自动构建：Windows / macOS / Linux / Android（基于最新 Rust/Tauri 跨平台代码）" >/dev/null 2>&1 || true
+            id=$(gh api "$API/releases/tags/$TAG" --jq .id 2>/dev/null)
+          fi
+
+          if [ -z "$id" ]; then
+            echo "::error::无法创建或定位 release $TAG，请检查 GITHUB_TOKEN 的 contents:write 权限"
+            exit 1
+          fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
   windows:

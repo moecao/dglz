@@ -1,0 +1,23 @@
+START 周二 2026/12/01 17:36:18.43 
+GIT=C:\Users\Administrator\AppData\Local\GitHubDesktop\app-3.7.1\resources\app\git\cmd\git.exe 
+ 
+[1/5] SET LOCAL REPO EMAIL TO VERIFIED ADDRESS 
+ 
+[2/5] VERIFY HEAD (must show verified email) 
+commit df5d3969b505f6223a4700b3756554c9bdfe4673
+Author: chenhubing1994dev <12372732+moecao@users.noreply.github.com>
+Date:   Tue Dec 1 17:34:13 2026 +0800
+
+    Create tag-and-release.bat
+ 
+[3/5] DELETE OLD LOCAL TAG v6.1.4 
+Deleted tag 'v6.1.4' (was c46805d)
+ 
+[4/5] CREATE ANNOTATED TAG v6.1.4 ON HEAD (verified tagger) 
+ 
+[5/5] PUSH TAG v6.1.4 (triggers Build & Release) 
+To https://github.com/moecao/dglz.git
+ * [new tag]         v6.1.4 -> v6.1.4
+ 
+DONE - check https://github.com/moecao/dglz/actions 
+END 周二 2026/12/01 17:36:27.36 
