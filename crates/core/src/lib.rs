@@ -92,7 +92,7 @@ pub fn init_all(app: tauri::AppHandle, dir: PathBuf) {
     cover::init(dir.clone());
     state::init(dir);
     proxy::start();
-    sync::start(app);
+    sync::start(&app);
 }
 
 /// cover:// 协议请求处理：由 app 壳注册的异步 URI scheme 调用。
