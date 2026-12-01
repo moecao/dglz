@@ -56,7 +56,7 @@ pub fn parse_xml(xml: &str) -> Vec<Value> {
     for c in DM.captures_iter(xml) {
         let p = c.get(1).map(|m| m.as_str()).unwrap_or("");
         let parts: Vec<&str> = p.split(',').collect();
-        let time: f64 = match parts.first().and_then(|t| t.parse().ok()) {
+        let time: f64 = match parts.first().and_then(|t| t.parse::<f64>().ok()) {
             // Rust 的 f64::parse 会接受 "nan"/"inf"/"-inf" 等字符串；若不过滤，
             // json!() 对 NaN/Infinity 会静默序列化为 null（serde_json 无法表示非有限浮点数），
             // 前端会收到一条 time:null 的异常弹幕。直接丢弃该条，而不是让它污染输出。

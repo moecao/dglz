@@ -26,6 +26,11 @@ pub const MIRRORS: [&str; 15] = [
     "https://raw.githubusercontent.com/xyq254245/xyqonlinerule/main/XYQTVBox.json",
 ];
 
+// state::MIRROR_COUNT 是 state.rs 里 sanitize_preferences 收口 mirrorIndex 上限用的常量，
+// 之所以没有让 state 直接 `use crate::config::MIRRORS`（更自然）是因为 config.rs 已经
+// `use crate::state`，双向 use 会循环依赖。这条编译期断言保证两边的数字不会悄悄漂移。
+const _ASSERT_MIRROR_COUNT_IN_SYNC: () = assert!(state::MIRROR_COUNT == MIRRORS.len());
+
 const ADULT_SITE_WORDS: [&str; 26] = [
     "成人影院", "成人专区", "成人片", "成人视频", "成人网站", "黄站", "黃站", "黄色网站", "色情网", "情色网",
     "三级片", "三级影院", "三級片", "三級影院", "福利站", "福利影", "福利播", "福利吧", "福利av", "激情影院",
@@ -433,7 +438,9 @@ async fn load_config_inner(force: bool, exact_url: Option<String>, fallback: boo
 
     // 自动：从上次成功的镜像开始轮换，至少 3 个可用站点才算合格
     const MIN_USABLE_SITES: usize = 3;
-    let start = (js_num(prefs.get("mirrorIndex"), 0).max(0) as usize).min(MIRRORS.len() - 1);
+    // mirrorIndex 的上下限收口已经统一收进 state::sanitize_preferences（落盘前做一次），
+    // 这里的 clamp 只是防御性兜底：万一 state.json 是旧版本写的、还没经过新 sanitize 逻辑。
+    let start = (js_num(prefs.get("mirrorIndex"), 0)).clamp(0, MIRRORS.len() as i64 - 1) as usize;
     let started = Instant::now();
     let mut best: Option<(Value, usize, usize, String)> = None;
     for i in 0..MIRRORS.len() {
@@ -501,8 +508,9 @@ pub async fn ipc_load(args: &Value) -> Value {
         return load_config(true, None).await;
     }
     if let Some(i) = args.get("mirrorIndex").and_then(|v| v.as_i64()) {
-        let idx = i.max(0).min(MIRRORS.len() as i64 - 1);
-        state::save(&json!({ "preferences": { "mirrorIndex": idx, "useCustomConfig": false, "exactConfigURL": "" } }));
+        // 不在这里重复 clamp：state::save -> sanitize_preferences 已经统一做上下限收口，
+        // 这里再手写一遍 .max(0).min(...) 只是重复逻辑，万一镜像数变了容易漏改。
+        state::save(&json!({ "preferences": { "mirrorIndex": i, "useCustomConfig": false, "exactConfigURL": "" } }));
         return load_config(true, None).await;
     }
     let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);

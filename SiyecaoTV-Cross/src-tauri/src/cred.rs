@@ -39,9 +39,10 @@ mod imp {
         }
     }
 
-    pub fn delete(target: &str) {
+    pub fn delete(target: &str) -> bool {
         let t = wide(target);
-        unsafe { let _ = CredDeleteW(PCWSTR(t.as_ptr()), CRED_TYPE_GENERIC, None); }
+        // #10：删除失败不能静默当成功，否则调用方（state::save）会误判敏感值已清除
+        unsafe { CredDeleteW(PCWSTR(t.as_ptr()), CRED_TYPE_GENERIC, None).is_ok() }
     }
 }
 
@@ -76,8 +77,8 @@ mod imp {
         run(&["find-generic-password", "-a", target, "-s", "SiyecaoTV", "-w"], None)
     }
 
-    pub fn delete(target: &str) {
-        let _ = run(&["delete-generic-password", "-a", target, "-s", "SiyecaoTV"], None);
+    pub fn delete(target: &str) -> bool {
+        run(&["delete-generic-password", "-a", target, "-s", "SiyecaoTV"], None).is_some()
     }
 }
 
@@ -110,8 +111,8 @@ mod imp {
         secret_tool(&["lookup", "service", "siyecao-tv", "account", target], None)
     }
 
-    pub fn delete(target: &str) {
-        let _ = secret_tool(&["clear", "service", "siyecao-tv", "account", target], None);
+    pub fn delete(target: &str) -> bool {
+        secret_tool(&["clear", "service", "siyecao-tv", "account", target], None).is_some()
     }
 }
 
@@ -134,8 +135,10 @@ mod imp {
         std::fs::read_to_string(file(target)).ok().filter(|s| !s.is_empty())
     }
 
-    pub fn delete(target: &str) {
-        let _ = std::fs::remove_file(file(target));
+    pub fn delete(target: &str) -> bool {
+        let p = file(target);
+        if !p.exists() { return true; }
+        std::fs::remove_file(&p).is_ok()
     }
 }
 
@@ -143,7 +146,7 @@ mod imp {
 mod imp {
     pub fn write(_: &str, _: &str) -> bool { false }
     pub fn read(_: &str) -> Option<String> { None }
-    pub fn delete(_: &str) {}
+    pub fn delete(_: &str) -> bool { false }
 }
 
 #[cfg(not(test))]
@@ -152,7 +155,11 @@ pub const SYNC_TOKEN: &str = "SiyecaoTV/syncToken";
 pub const SYNC_TOKEN: &str = "SiyecaoTV/syncToken-TEST";
 
 pub fn set(target: &str, secret: &str) -> bool {
-    if secret.is_empty() { imp::delete(target); return true; }
+    if secret.is_empty() {
+        let ok = imp::delete(target);
+        if !ok { log::warn!("[cred] 删除凭据失败: {}", target); }
+        return ok;
+    }
     imp::write(target, secret)
 }
 

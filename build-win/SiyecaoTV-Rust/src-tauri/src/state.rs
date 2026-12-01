@@ -9,6 +9,11 @@ use parking_lot::Mutex;
 pub static STATE: Lazy<Mutex<Value>> = Lazy::new(|| Mutex::new(default_state()));
 static DIR: Lazy<Mutex<PathBuf>> = Lazy::new(|| Mutex::new(PathBuf::new()));
 
+/// config::MIRRORS 的长度。此处单独声明一份常量而不是让 state 反向依赖 config
+/// （config 已经 `use crate::state`，两边互相 use 会循环依赖），
+/// 由 config.rs 里的 const _ 编译期断言保证两者不会悄悄漂移。
+pub const MIRROR_COUNT: usize = 15;
+
 fn default_state() -> Value {
     json!({
         "preferences": {
@@ -116,7 +121,9 @@ fn sanitize_preferences(patch: &serde_json::Map<String, Value>) -> serde_json::M
         }
     }
     if let Some(v) = out.get("mirrorIndex").and_then(|v| v.as_i64()) {
-        out.insert("mirrorIndex".into(), json!(v.max(0)));
+        // 上下限一起收口在这里（之前只做了 .max(0)，上限散落在 config.rs 三处调用点，
+        // 容易在新增/修改镜像列表时漏改导致越界）。
+        out.insert("mirrorIndex".into(), json!(v.clamp(0, MIRROR_COUNT as i64 - 1)));
     }
     out
 }
@@ -259,6 +266,10 @@ mod cred_tests {
         assert_eq!(out["danmakuOpacity"], json!(1.0));
         assert_eq!(out["mirrorIndex"], json!(0));
         assert_eq!(out["syncUsername"], json!("kept"), "无关键不受影响");
+
+        // 回归：上限也要收口，不能只收下限
+        let too_big = json!({ "mirrorIndex": 999 }).as_object().unwrap().clone();
+        assert_eq!(sanitize_preferences(&too_big)["mirrorIndex"], json!(MIRROR_COUNT as i64 - 1));
 
         let within = json!({ "danmakuSize": 20, "danmakuOpacity": 0.5 }).as_object().unwrap().clone();
         let out2 = sanitize_preferences(&within);
