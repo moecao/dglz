@@ -1,0 +1,22 @@
+START 2026/12/01 周二 20:08:27.63 
+=== git status === 
+ M .github/workflows/release.yml
+?? daily-release-trigger-log.txt
+?? daily-release-trigger.bat
+=== add workflow === 
+=== commit === 
+[main 8f032b9] ci: daily scheduled release at 08:00 CST with auto date tag
+ 1 file changed, 60 insertions(+), 14 deletions(-)
+=== push main === 
+To https://github.com/moecao/dglz.git
+   7065c76..8f032b9  main -> main
+=== delete old daily tag === 
+error: unable to delete 'v6.1.4-20261201': remote ref does not exist
+error: failed to push some refs to 'https://github.com/moecao/dglz.git'
+error: tag 'v6.1.4-20261201' not found.
+=== create daily tag === 
+=== push tag to trigger build === 
+To https://github.com/moecao/dglz.git
+ * [new tag]         v6.1.4-20261201 -> v6.1.4-20261201
+=== done === 
+END 2026/12/01 周二 20:08:56.41 
