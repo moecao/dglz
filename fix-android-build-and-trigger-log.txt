@@ -1,0 +1,43 @@
+START 周二 2026/12/01 18:25:04.67 
+GIT=C:\Users\Administrator\AppData\Local\GitHubDesktop\app-3.7.1\resources\app\git\cmd\git.exe 
+ 
+[1/8] SET GIT IDENTITY TO GITHUB NOREPLY (no GH007) 
+ 
+[2/8] STATUS BEFORE 
+ M crates/core/src/lib.rs
+?? crates/core/assets/
+?? fix-android-build-and-trigger-log.txt
+?? fix-android-build-and-trigger.bat
+?? fix-release-and-trigger-log.txt
+f7a44f9808868ed700b22c2a46be0a2b5bb47c04
+ 
+[3/8] STAGE ANDROID BUILD FIXES 
+warning: in the working copy of 'crates/core/src/lib.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'crates/core/assets/douban_catalog.json', LF will be replaced by CRLF the next time Git touches it
+ crates/core/assets/douban_catalog.json | 1 +
+ crates/core/src/lib.rs                 | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+ 
+[4/8] COMMIT ANDROID BUILD FIXES (noreply author) 
+[main c0055ce] fix: android build - add douban_catalog.json and fix sync::start arg type
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+ create mode 100644 crates/core/assets/douban_catalog.json
+ 
+[5/8] PUSH MAIN 
+To https://github.com/moecao/dglz.git
+   f7a44f9..c0055ce  main -> main
+ 
+[6/8] DELETE OLD TAG v6.1.4 (remote + local) 
+To https://github.com/moecao/dglz.git
+ - [deleted]         v6.1.4
+Deleted tag 'v6.1.4' (was f7a44f9)
+ 
+[7/8] CREATE LIGHTWEIGHT TAG v6.1.4 ON NEW HEAD 
+c0055ce165ed34c744f170148482cd216b231d37 refs/tags/v6.1.4
+ 
+[8/8] PUSH TAG v6.1.4 (triggers Build & Release) 
+To https://github.com/moecao/dglz.git
+ * [new tag]         v6.1.4 -> v6.1.4
+ 
+DONE - check https://github.com/moecao/dglz/actions 
+END 周二 2026/12/01 18:25:24.91 

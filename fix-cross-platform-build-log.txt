@@ -1,0 +1,55 @@
+START 周二 2026/12/01 19:29:56.56 
+[1/8] Git status 
+ M SiyecaoTV-Cross/src-tauri/gen/schemas/acl-manifests.json
+ M SiyecaoTV-Cross/src-tauri/gen/schemas/desktop-schema.json
+ M SiyecaoTV-Cross/src-tauri/gen/schemas/windows-schema.json
+ M SiyecaoTV-Cross/src-tauri/src/lib.rs
+ M build-win/SiyecaoTV-Rust/src-tauri/src/lib.rs
+?? Cargo.lock
+?? build-windows-installer-fix-log.txt
+?? build-windows-installer-fix.bat
+?? build-windows-installer-log.txt
+?? build-windows-installer.bat
+?? fix-android-build-and-trigger-log.txt
+?? fix-android-build-and-trigger.bat
+?? fix-cross-platform-build-log.txt
+?? fix-cross-platform-build.bat
+?? fix-release-and-trigger-log.txt
+[2/8] Stage shared shell fixes + Cargo.lock + catalog 
+warning: in the working copy of 'build-win/SiyecaoTV-Rust/src-tauri/src/lib.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'Cargo.lock', LF will be replaced by CRLF the next time Git touches it
+ Cargo.lock                                    | 5497 +++++++++++++++++++++++++
+ SiyecaoTV-Cross/src-tauri/src/lib.rs          |    3 +-
+ build-win/SiyecaoTV-Rust/src-tauri/src/lib.rs |    3 +-
+ 3 files changed, 5501 insertions(+), 2 deletions(-)
+[3/8] Commit 
+[main 288e4d8] fix: cross-platform compile + lock deps for reproducible CI
+ 3 files changed, 5501 insertions(+), 2 deletions(-)
+ create mode 100644 Cargo.lock
+[4/8] Push main 
+To https://github.com/moecao/dglz.git
+   c0055ce..288e4d8  main -> main
+[5/8] Delete old release tag 
+To https://github.com/moecao/dglz.git
+ - [deleted]         v6.1.4
+Deleted tag 'v6.1.4' (was c0055ce)
+[6/8] Recreate v6.1.4 on fixed main 
+288e4d854f26e8d130e9845f0846a7f8841a04d6 refs/tags/v6.1.4
+[7/8] Push tag to start all platform builds 
+To https://github.com/moecao/dglz.git
+ * [new tag]         v6.1.4 -> v6.1.4
+[8/8] Final status 
+288e4d8 fix: cross-platform compile + lock deps for reproducible CI
+ M SiyecaoTV-Cross/src-tauri/gen/schemas/acl-manifests.json
+ M SiyecaoTV-Cross/src-tauri/gen/schemas/desktop-schema.json
+ M SiyecaoTV-Cross/src-tauri/gen/schemas/windows-schema.json
+?? build-windows-installer-fix-log.txt
+?? build-windows-installer-fix.bat
+?? build-windows-installer-log.txt
+?? build-windows-installer.bat
+?? fix-android-build-and-trigger-log.txt
+?? fix-android-build-and-trigger.bat
+?? fix-cross-platform-build-log.txt
+?? fix-cross-platform-build.bat
+?? fix-release-and-trigger-log.txt
+END 周二 2026/12/01 19:30:44.10 

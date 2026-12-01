@@ -1,0 +1,158 @@
+START 周二 2026/12/01 19:21:26.13 
+C:\Users\Administrator\.cargo\bin\cargo.exe
+C:\Users\Administrator\.cargo\bin\cargo-tauri.exe
+Building latest local source as Windows NSIS installer... 
+        Info Looking up installed tauri packages to check mismatched versions...
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   D:\四叶草TV-源码-6.1.4\build-win\SiyecaoTV-Rust\src-tauri\Cargo.toml
+workspace: D:\四叶草TV-源码-6.1.4\Cargo.toml
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   D:\四叶草TV-源码-6.1.4\SiyecaoTV-Cross\src-tauri\Cargo.toml
+workspace: D:\四叶草TV-源码-6.1.4\Cargo.toml
+    Updating crates.io index
+     Locking 501 packages to highest compatible versions
+      Adding axum v0.7.9 (available: v0.8.9)
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding generic-array v0.14.7 (available: v0.14.9)
+      Adding parking_lot v0.12.5 (available: v0.13.0)
+      Adding reqwest v0.12.28 (available: v0.13.5)
+      Adding sha2 v0.10.9 (available: v0.11.3)
+      Adding target-lexicon v0.13.5 (available: v0.13.6)
+      Adding windows v0.62.2 (available: v0.101.0)
+ Downloading crates ...
+  Downloaded rfd v0.18.0
+  Downloaded cargo-platform v0.3.3
+  Downloaded cargo_metadata v0.23.1
+  Downloaded sha2 v0.11.3
+  Downloaded muda v0.22.0
+  Downloaded brotli-decompressor v6.4.1
+  Downloaded h2 v0.4.21
+  Downloaded tao v0.38.0
+  Downloaded tauri-codegen v2.8.0
+  Downloaded tauri-plugin v2.8.0
+  Downloaded tauri-build v2.8.0
+  Downloaded tauri-macros v2.8.0
+  Downloaded tauri v2.13.0
+  Downloaded tauri-runtime v2.13.0
+  Downloaded tauri-plugin-dialog v2.9.0
+  Downloaded tauri-plugin-fs v2.8.0
+  Downloaded tauri-runtime-wry v2.13.0
+  Downloaded windows-link v0.101.0
+  Downloaded tray-icon v0.27.0
+  Downloaded wry v0.58.2
+  Downloaded windows-sys v0.101.0
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.229
+   Compiling parking_lot_core v0.9.12
+   Compiling windows-link v0.2.1
+   Compiling icu_properties_data v2.4.0
+   Compiling icu_normalizer_data v2.4.0
+   Compiling cfg-if v1.0.5
+   Compiling siphasher v1.0.4
+   Compiling stable_deref_trait v1.2.1
+   Compiling zmij v1.0.23
+   Compiling fastrand v2.5.0
+   Compiling thiserror v2.0.21
+   Compiling smallvec v1.16.6
+   Compiling getrandom v0.4.3
+   Compiling memchr v2.8.3
+   Compiling typeid v1.0.3
+   Compiling phf_shared v0.14.0
+   Compiling serde v1.0.229
+   Compiling num-conv v0.2.2
+   Compiling time-core v0.1.9
+   Compiling windows-sys v0.61.2
+   Compiling phf_generator v0.14.0
+   Compiling erased-serde v0.4.11
+   Compiling strsim v0.11.1
+   Compiling ident_case v1.0.1
+   Compiling litemap v0.8.3
+   Compiling itoa v1.0.19
+   Compiling writeable v0.6.4
+   Compiling utf_types v1.0.0
+   Compiling new_debug_unreachable v1.0.6
+   Compiling scopeguard v1.2.0
+error: failed to run custom build command for `thiserror v2.0.21`
+
+Caused by:
+  process didn't exit successfully: `D:\四叶草TV-源码-6.1.4\target\release\build\thiserror/09719b6843e7b507\out\build_script_build` (exit code: 101)
+  --- stdout
+  cargo:rerun-if-changed=build/probe.rs
+  cargo:rustc-check-cfg=cfg(error_generic_member_access)
+  cargo:rustc-check-cfg=cfg(thiserror_nightly_testing)
+  cargo:rustc-check-cfg=cfg(thiserror_no_backtrace_type)
+
+  --- stderr
+
+  thread 'main' (27448) panicked at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\thiserror-2.0.21\build.rs:28:51:
+  called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "拒绝访问。" }
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+warning: build failed, waiting for other jobs to finish...
+error: failed to run custom build command for `serde_core v1.0.229`
+
+Caused by:
+  process didn't exit successfully: `D:\四叶草TV-源码-6.1.4\target\release\build\serde_core/49dd27228386cc67\out\build_script_build` (exit code: 101)
+  --- stdout
+  cargo:rerun-if-changed=build.rs
+
+  --- stderr
+
+  thread 'main' (41424) panicked at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde_core-1.0.229\build.rs:24:51:
+  called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "拒绝访问。" }
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: failed to run custom build command for `proc-macro2 v1.0.107`
+
+Caused by:
+  process didn't exit successfully: `D:\四叶草TV-源码-6.1.4\target\release\build\proc-macro2/6e974dc2a56b6af5\out\build_script_build` (exit code: 1)
+  --- stdout
+  cargo:rustc-check-cfg=cfg(fuzzing)
+  cargo:rustc-check-cfg=cfg(no_is_available)
+  cargo:rustc-check-cfg=cfg(no_literal_byte_character)
+  cargo:rustc-check-cfg=cfg(no_literal_c_string)
+  cargo:rustc-check-cfg=cfg(no_source_text)
+  cargo:rustc-check-cfg=cfg(proc_macro_span)
+  cargo:rustc-check-cfg=cfg(proc_macro_span_file)
+  cargo:rustc-check-cfg=cfg(proc_macro_span_location)
+  cargo:rustc-check-cfg=cfg(procmacro2_backtrace)
+  cargo:rustc-check-cfg=cfg(procmacro2_build_probe)
+  cargo:rustc-check-cfg=cfg(procmacro2_nightly_testing)
+  cargo:rustc-check-cfg=cfg(procmacro2_semver_exempt)
+  cargo:rustc-check-cfg=cfg(randomize_layout)
+  cargo:rustc-check-cfg=cfg(span_locations)
+  cargo:rustc-check-cfg=cfg(super_unstable)
+  cargo:rustc-check-cfg=cfg(wrap_proc_macro)
+  cargo:rustc-cfg=span_locations
+  cargo:rerun-if-changed=src/probe/proc_macro_span.rs
+
+  --- stderr
+  Failed to create D:\四叶草TV-源码-6.1.4\target\release\build\proc-macro2/a8ececda56d7046a\out\probe: 拒绝访问。 (os error 5)
+error: failed to run custom build command for `serde v1.0.229`
+
+Caused by:
+  process didn't exit successfully: `D:\四叶草TV-源码-6.1.4\target\release\build\serde/e89682c2ff7f67b7\out\build_script_build` (exit code: 101)
+  --- stdout
+  cargo:rerun-if-changed=build.rs
+  cargo:rustc-cfg=if_docsrs_then_no_serde_core
+
+  --- stderr
+
+  thread 'main' (45228) panicked at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\build.rs:27:51:
+  called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "拒绝访问。" }
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: failed to run custom build command for `serde_core v1.0.229`
+
+Caused by:
+  process didn't exit successfully: `D:\四叶草TV-源码-6.1.4\target\release\build\serde_core/c0bd7cda6de1ed98\out\build_script_build` (exit code: 101)
+  --- stdout
+  cargo:rerun-if-changed=build.rs
+
+  --- stderr
+
+  thread 'main' (22284) panicked at C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde_core-1.0.229\build.rs:24:51:
+  called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "拒绝访问。" }
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+       Error failed to build app: failed to build app
+BUILD FAILED with errorlevel 1 
+END 周二 2026/12/01 19:22:27.93 
