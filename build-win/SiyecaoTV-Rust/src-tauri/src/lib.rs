@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 use siyecao_core as core; // 通过 workspace member 依赖 crates/core
+use tauri::Manager;
 
 /// 统一 IPC 命令：channel 名与旧版 Electron ipcMain 保持一致，分派到 core::dispatch。
 #[tauri::command]
@@ -21,7 +22,7 @@ pub fn run() {
         })
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
-            core::init_all(app.handle(), dir);
+            core::init_all(app.handle().clone(), dir);
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
