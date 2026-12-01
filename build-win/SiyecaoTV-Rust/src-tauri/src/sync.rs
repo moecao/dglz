@@ -34,11 +34,18 @@ fn s(v: &Value) -> String {
     }
 }
 
-/// JS Number(x) || 0
+/// JS Number(x) || 0。对超界/非有限数值回退为 0，避免 float→i64 饱和转换
+/// （如 updatedAt: 1e30 会饱和成 i64::MAX，导致该记录在所有后续合并里永远"最新"，
+/// 从而永久锁死同步——见 CHANGELOG 2026-11-30 #1）。
+const SAFE_INT_BOUND: f64 = 9_007_199_254_740_992.0; // 2^53，JS Number.MAX_SAFE_INTEGER
 fn n(v: &Value) -> i64 {
-    match v {
-        Value::Number(x) => x.as_f64().map(|f| f as i64).unwrap_or(0),
-        Value::String(x) => x.trim().parse::<f64>().map(|f| f as i64).unwrap_or(0),
+    let f = match v {
+        Value::Number(x) => x.as_f64(),
+        Value::String(x) => x.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match f {
+        Some(f) if f.is_finite() && f.abs() <= SAFE_INT_BOUND => f as i64,
         _ => 0,
     }
 }
@@ -434,6 +441,20 @@ pub async fn ipc(channel: &str, args: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 复现用例：恶意/异常同步记录里的超大数值（如 updatedAt: 1e30）曾会被 n() 饱和成
+    /// i64::MAX，导致该记录在所有后续合并比较里永远"最新"，永久锁死同步。
+    #[test]
+    fn non_finite_and_overflow_numbers_do_not_poison_sort_order() {
+        assert_eq!(n(&json!(1e30)), 0);
+        assert_eq!(n(&json!(-1e30)), 0);
+        assert_eq!(n(&json!(f64::INFINITY)), 0);
+        assert_eq!(n(&json!(f64::NEG_INFINITY)), 0);
+        assert_eq!(n(&json!("not a number")), 0);
+        assert_eq!(n(&json!(1_700_000_000_000i64)), 1_700_000_000_000);
+        assert_eq!(n(&json!("1700000000000")), 1_700_000_000_000);
+        assert_eq!(n(&Value::Null), 0);
+    }
 
     fn hist(site: &str, vod: &str, ts: i64, pos: f64) -> Value {
         json!({ "id": format!("{}|{}", site, vod), "name": "片", "video": { "siteKey": site, "vodId": vod, "siteName": "站" }, "epIndex": 2, "epName": "第3集", "lineFlag": "m3u8", "position": pos, "updatedAt": ts })

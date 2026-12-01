@@ -329,6 +329,21 @@ pub async fn category(tid: &str, page: i64) -> Result<Vec<Value>, String> {
 type Pools = Arc<Mutex<Vec<Section>>>; // [电影, 电视剧]
 type Probe = Option<(&'static str, Vec<Value>)>;
 
+/// 持有本轮 quick_home() 所有探测任务的取消把手；无论函数从哪个分支返回（命中结果、
+/// 用完所有波次、还是出错），Drop 时都会 abort 所有还没完成的任务——避免外层放弃一个
+/// 探测任务后，它仍在后台跑到自己的 20s 兜底上限才自然结束（见 ISSUES #12）。
+/// probe() 内部的 pools/series_fallback 两把 parking_lot 锁都只在同步代码块里临时持有，
+/// 从不跨 await 点，所以 abort 不会留下被锁死的锁或撕裂的中间状态。
+struct ProbeGuard(Vec<tokio::task::AbortHandle>);
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
 async fn probe(site: Site, pools: Pools, series_fallback: Arc<Mutex<Option<Vec<Value>>>>) -> Probe {
     let home = cms::home(&site, 5).await.ok()?;
     for (idx, kind) in ["电影", "电视剧"].into_iter().enumerate() {
@@ -379,13 +394,18 @@ pub async fn quick_home() -> Result<Value, String> {
     // 首个非空电影立即返回，其余探测在后台继续补充来源池；每个探测任务自身限时 20 秒。
     let mut movie_win: Option<Vec<Value>> = None;
     let mut rest = sites.into_iter();
+    let mut guard = ProbeGuard(Vec::new());
     for (wave, size) in [6usize, 12, 12].into_iter().enumerate() {
         let batch: Vec<Site> = rest.by_ref().take(size).collect();
         if batch.is_empty() { break; }
         if wave > 0 && fallback.lock().is_some() { break; }
-        let mut tasks: FuturesUnordered<_> = batch.into_iter()
-            .map(|s| { let (p, f) = (pools.clone(), fallback.clone()); tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(20), probe(s, p, f)).await.unwrap_or(None) }) })
-            .collect();
+        let mut tasks: FuturesUnordered<tokio::task::JoinHandle<Probe>> = FuturesUnordered::new();
+        for s in batch {
+            let (p, f) = (pools.clone(), fallback.clone());
+            let handle = tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(20), probe(s, p, f)).await.unwrap_or(None) });
+            guard.0.push(handle.abort_handle());
+            tasks.push(handle);
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             match tokio::time::timeout_at(deadline, tasks.next()).await {
@@ -396,6 +416,9 @@ pub async fn quick_home() -> Result<Value, String> {
         }
         if movie_win.is_some() { break; }
     }
+    // 不管上面是命中电影、用完所有波次、还是中途出错，都在这里统一 abort 掉所有还没完成的
+    // 探测任务——它们不会再发起新的 HTTP 请求，而不是继续在后台跑到自己的 20s 上限。
+    drop(guard);
     let (kind, list) = match (movie_win, fallback.lock().clone()) {
         (Some(l), _) => ("电影", l),
         (None, Some(l)) => ("电视剧", l),
@@ -551,5 +574,101 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// ISSUES #12 的取消能力集成测试：起一个真实的本地 mock CMS 服务器，验证
+/// quick_home() 放弃一个探测任务后，该任务确实停止向服务器发请求，而不是在
+/// 后台悄悄跑到自己的 20s 兜底上限。
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+    use axum::{extract::{Query, State}, routing::get, Json, Router};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc as StdArc;
+    use std::time::Duration as StdDuration;
+
+    #[derive(Default)]
+    struct MockCounters {
+        /// list 请求（带 ac 参数）命中服务器的次数——用于确认请求真的发出去了。
+        hits: AtomicUsize,
+        /// 服务器端那次慢响应真正跑完（睡眠结束并返回数据）的次数。
+        completed: AtomicUsize,
+    }
+
+    async fn mock_handler(State(state): State<StdArc<MockCounters>>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+        if !q.contains_key("ac") {
+            // cms::home()：立即返回一个「电影」分类，让 probe() 走到 list 这一步。
+            return Json(json!({ "class": [{ "type_id": "1", "type_name": "电影" }], "list": [] }));
+        }
+        // cms::list()：模拟一个还在处理中的慢请求。
+        state.hits.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(StdDuration::from_millis(1500)).await;
+        state.completed.fetch_add(1, Ordering::SeqCst);
+        Json(json!({ "list": [{ "vod_id": "1", "vod_name": "示例", "vod_pic": "https://x/p.jpg" }] }))
+    }
+
+    /// 绑定 127.0.0.1:0（随机空闲端口），返回 mock 服务器的 api 地址与共享计数器。
+    async fn spawn_mock_server() -> (String, StdArc<MockCounters>) {
+        let counters = StdArc::new(MockCounters::default());
+        let app = Router::new().route("/api.php", get(mock_handler)).with_state(counters.clone());
+        let std_l = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定本地端口失败");
+        std_l.set_nonblocking(true).expect("设置非阻塞失败");
+        let port = std_l.local_addr().expect("读取端口失败").port();
+        let listener = tokio::net::TcpListener::from_std(std_l).expect("转换 tokio listener 失败");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{}/api.php", port), counters)
+    }
+
+    fn mock_site(api: &str) -> Site {
+        Site { key: "mock".into(), name: "mock".into(), title: "mock".into(), api: api.to_string(), searchable: 1 }
+    }
+
+    fn fresh_pools() -> Pools {
+        Arc::new(Mutex::new(vec![
+            Section { type_id: "电影".into(), type_name: "电影".into(), sources: vec![] },
+            Section { type_id: "电视剧".into(), type_name: "电视剧".into(), sources: vec![] },
+        ]))
+    }
+
+    /// 复现用例：quick_home() 放弃一个探测任务（这里直接复现 ProbeGuard 的 abort 路径）后，
+    /// 该任务必须真正停止发请求——探测刚把 list 请求发到服务器（hits==1）就立刻 abort，
+    /// 等够服务器那次慢响应原本需要的时长后，completed 必须仍为 0：证明请求被真正中断，
+    /// 而不是在后台悄悄跑完。
+    #[tokio::test]
+    async fn aborting_probe_task_stops_in_flight_request_before_server_completes_it() {
+        let (api, counters) = spawn_mock_server().await;
+        let site = mock_site(&api);
+        let fallback: Arc<Mutex<Option<Vec<Value>>>> = Arc::new(Mutex::new(None));
+        let handle = tokio::spawn(probe(site, fresh_pools(), fallback));
+        let abort_handle = handle.abort_handle();
+
+        // 等到请求确实已经发到服务器再 abort，否则测不出“请求被中断”，只测出“任务还没来得及发请求”。
+        for _ in 0..50 {
+            if counters.hits.load(Ordering::SeqCst) >= 1 { break; }
+            tokio::time::sleep(StdDuration::from_millis(20)).await;
+        }
+        assert_eq!(counters.hits.load(Ordering::SeqCst), 1, "list 请求应已发到 mock 服务器");
+
+        abort_handle.abort();
+        let result = handle.await;
+        assert!(result.is_err() && result.unwrap_err().is_cancelled(), "任务应被标记为已取消");
+
+        tokio::time::sleep(StdDuration::from_millis(1800)).await;
+        assert_eq!(counters.completed.load(Ordering::SeqCst), 0, "被 abort 的请求不应该跑到自然完成");
+    }
+
+    /// 对照组：同样的慢请求如果不 abort，1.5s 后会正常完成——证明上一个测试里 completed
+    /// 始终为 0 是因为 abort 真的掐断了请求，而不是 mock 服务器本来就从不响应。
+    #[tokio::test]
+    async fn without_aborting_the_same_slow_request_completes_normally() {
+        let (api, counters) = spawn_mock_server().await;
+        let site = mock_site(&api);
+        let fallback: Arc<Mutex<Option<Vec<Value>>>> = Arc::new(Mutex::new(None));
+        let _ = probe(site, fresh_pools(), fallback).await;
+        assert_eq!(counters.completed.load(Ordering::SeqCst), 1, "未被取消的请求应该正常跑完");
     }
 }

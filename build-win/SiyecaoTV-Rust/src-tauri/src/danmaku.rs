@@ -57,8 +57,11 @@ pub fn parse_xml(xml: &str) -> Vec<Value> {
         let p = c.get(1).map(|m| m.as_str()).unwrap_or("");
         let parts: Vec<&str> = p.split(',').collect();
         let time: f64 = match parts.first().and_then(|t| t.parse().ok()) {
-            Some(t) => t,
-            None => continue,
+            // Rust 的 f64::parse 会接受 "nan"/"inf"/"-inf" 等字符串；若不过滤，
+            // json!() 对 NaN/Infinity 会静默序列化为 null（serde_json 无法表示非有限浮点数），
+            // 前端会收到一条 time:null 的异常弹幕。直接丢弃该条，而不是让它污染输出。
+            Some(t) if t.is_finite() => t,
+            _ => continue,
         };
         let text = decode_xml_entities(c.get(2).map(|m| m.as_str()).unwrap_or("")).trim().to_string();
         if text.is_empty() {
@@ -253,5 +256,16 @@ mod tests {
         assert_eq!(c[0]["color"], "#ffffff");
         assert_eq!(c[1]["color"], "#ff0000");
         assert_eq!(c[1]["text"], "后面&的");
+    }
+
+    /// 复现用例：恶意/异常弹幕源可能给出 p="nan,..." 或 p="inf,..."，Rust 的 f64::parse 会将其解析成
+    /// NaN/Infinity，若不过滤，json!() 序列化时会静默变成 time:null（见 CHANGELOG）。
+    #[test]
+    fn non_finite_timestamps_are_dropped_not_serialized_as_null() {
+        let xml = "<i><d p=\"nan,1,25,0\">坏1</d><d p=\"inf,1,25,0\">坏2</d><d p=\"-inf,1,25,0\">坏3</d><d p=\"3,1,25,0\">好</d></i>";
+        let c = parse_xml(xml);
+        assert_eq!(c.len(), 1, "非有限 time 的弹幕应被丢弃");
+        assert_eq!(c[0]["text"], "好");
+        assert!(c[0]["time"].as_f64().unwrap().is_finite());
     }
 }

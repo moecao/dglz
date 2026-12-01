@@ -1,0 +1,8 @@
+# 备份清单 2026-11-30 批次01
+# 冲刺模式首轮：对抗式自审 + 边界输入加固
+
+| 原始路径（相对 build-win/） | 备份文件 | 修改原因 |
+|---|---|---|
+| SiyecaoTV-Rust/src-tauri/src/sync.rs | sync.rs.orig | n() 对超界/非有限数值做饱和转换，可被单条同步记录永久污染 updatedAt 排序（见 CHANGELOG #1） |
+| SiyecaoTV-Rust/src-tauri/src/state.rs | state.rs.orig | save() 对 danmakuSize/danmakuOpacity/mirrorIndex 无服务端边界校验，仅依赖前端 <input type=range> 约束（见 CHANGELOG #2） |
+| ISSUES.md | ISSUES.md.orig | 更新「待核实」4/11/12/13/15 条的核实结论，新增本轮发现 |

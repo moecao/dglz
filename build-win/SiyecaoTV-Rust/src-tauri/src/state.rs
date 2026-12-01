@@ -69,12 +69,36 @@ pub fn pref_str(key: &str) -> String {
     STATE.lock()["preferences"][key].as_str().unwrap_or("").to_string()
 }
 
+/// 对偏好设置里的数值类字段做服务端边界校验，不能只依赖前端 <input type="range"> 的
+/// 浏览器级约束——withGlobalTauri=true 下任何页面内脚本都能直接 invoke state:set，
+/// 越界/非有限值此前会被原样落盘并在下次启动回放给前端（见 CHANGELOG 2026-11-30 #2）。
+/// 非有限值（NaN/Infinity）直接丢弃该键，保留旧值；越界有限值做 clamp。
+fn sanitize_preferences(patch: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let mut out = patch.clone();
+    if let Some(raw) = out.get("danmakuSize") {
+        match raw.as_f64() {
+            Some(v) if v.is_finite() => { out.insert("danmakuSize".into(), json!(v.clamp(14.0, 34.0))); }
+            _ => { out.remove("danmakuSize"); }
+        }
+    }
+    if let Some(raw) = out.get("danmakuOpacity") {
+        match raw.as_f64() {
+            Some(v) if v.is_finite() => { out.insert("danmakuOpacity".into(), json!(v.clamp(0.2, 1.0))); }
+            _ => { out.remove("danmakuOpacity"); }
+        }
+    }
+    if let Some(v) = out.get("mirrorIndex").and_then(|v| v.as_i64()) {
+        out.insert("mirrorIndex".into(), json!(v.max(0)));
+    }
+    out
+}
+
 /// 合并 patch（preferences 浅合并，history/favorites 整体替换）并落盘
 pub fn save(patch: &Value) -> Value {
     {
         let mut st = STATE.lock();
         if let Some(p) = patch.get("preferences").and_then(|v| v.as_object()) {
-            for (k, v) in p {
+            for (k, v) in &sanitize_preferences(p) {
                 st["preferences"][k] = v.clone();
             }
         }
@@ -160,5 +184,26 @@ mod cred_tests {
         let v = json!({ "preferences": { "syncToken": "secret-value" } });
         assert!(!strip_token(v.clone(), true).to_string().contains("secret-value"));
         assert!(strip_token(v, false).to_string().contains("secret-value"));
+    }
+
+    /// 复现用例：越界/非有限的偏好数值此前会被原样落盘，下次启动回放给前端。
+    #[test]
+    fn sanitize_preferences_clamps_and_rejects_non_finite() {
+        let p = json!({ "danmakuSize": -999999, "danmakuOpacity": 99.0, "mirrorIndex": -5, "syncUsername": "kept" }).as_object().unwrap().clone();
+        let out = sanitize_preferences(&p);
+        assert_eq!(out["danmakuSize"], json!(14.0));
+        assert_eq!(out["danmakuOpacity"], json!(1.0));
+        assert_eq!(out["mirrorIndex"], json!(0));
+        assert_eq!(out["syncUsername"], json!("kept"), "无关键不受影响");
+
+        let within = json!({ "danmakuSize": 20, "danmakuOpacity": 0.5 }).as_object().unwrap().clone();
+        let out2 = sanitize_preferences(&within);
+        assert_eq!(out2["danmakuSize"], json!(20.0));
+        assert_eq!(out2["danmakuOpacity"], json!(0.5));
+
+        let bad = json!({ "danmakuSize": "not-a-number", "danmakuOpacity": null }).as_object().unwrap().clone();
+        let out3 = sanitize_preferences(&bad);
+        assert!(!out3.contains_key("danmakuSize"), "非有限/非数值应被丢弃而非写入 0");
+        assert!(!out3.contains_key("danmakuOpacity"));
     }
 }

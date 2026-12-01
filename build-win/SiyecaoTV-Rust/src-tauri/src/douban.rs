@@ -35,6 +35,26 @@ static PENDING: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::
 static SEM: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(PREFETCH_PARALLEL));
 static BUILTIN: Lazy<Vec<Value>> = Lazy::new(load_builtin);
 
+const CATALOG_CACHE_MAX: usize = 200;
+const RESOLVED_MAX: usize = 1000;
+
+/// 容量受限地写入一个 HashMap：满了就整体清空再写入（简单、低风险的淘汰策略，
+/// 避免 CATALOG_CACHE / RESOLVED 被重复的 IPC 调用无限撑大内存）。
+fn bounded_insert<K: std::hash::Hash + Eq, V>(m: &mut HashMap<K, V>, max: usize, key: K, value: V) {
+    if m.len() >= max && !m.contains_key(&key) {
+        m.clear();
+    }
+    m.insert(key, value);
+}
+
+fn catalog_cache_insert(key: String, value: Cat) {
+    bounded_insert(&mut CATALOG_CACHE.lock(), CATALOG_CACHE_MAX, key, value);
+}
+
+fn resolved_insert(id: String, value: Resolved) {
+    bounded_insert(&mut RESOLVED.lock(), RESOLVED_MAX, id, value);
+}
+
 fn flex(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -149,16 +169,28 @@ async fn fetch_subjects(tags: &str, start: i64) -> Result<Vec<Value>, String> {
     Ok(data.iter().take(20).filter(|i| !is_default_poster(&flex(&i["cover"]))).cloned().collect())
 }
 
+/// IPC 入参 page 来自前端脚本，理论上可为任意 i64（withGlobalTauri=true 下任意页面脚本
+/// 都能直接 invoke douban:list）；先夹紧到合理范围，避免下面的减法/乘法整数溢出
+/// （debug/test 构建会直接 panic，见 sanitize_preferences 的同类考虑）。
+const MAX_CATALOG_PAGE: i64 = 100_000;
+
+/// 根据分页计算豆瓣"年份,标签"查询串与起始偏移；page 必须已被夹紧到 [1, MAX_CATALOG_PAGE]，
+/// 否则 `year - (page-1)/5` 或 `(page-1)*20` 存在整数溢出风险。
+fn page_window(latest: bool, tname: &str, year: i64, page: i64) -> (String, i64) {
+    let tags = if latest { format!("{},{}", tname, year - (page - 1) / 5) } else { tname.to_string() };
+    let start = if latest { ((page - 1) % 5) * 20 } else { (page - 1) * 20 };
+    (tags, start)
+}
+
 pub async fn category(type_id: &str, page: i64) -> Cat {
     let (tid, tname, base) = type_of(type_id);
-    let page = page.max(1);
+    let page = page.clamp(1, MAX_CATALOG_PAGE);
     let key = format!("{}_{}", tid, page);
     if let Some(c) = CATALOG_CACHE.lock().get(&key) { return c.clone(); }
     let display = if base.is_empty() { tname } else { base };
     let latest = type_id == "movie" || type_id == "tv";
     let year = current_year();
-    let tags = if latest { format!("{},{}", tname, year - (page - 1) / 5) } else { tname.to_string() };
-    let start = if latest { ((page - 1) % 5) * 20 } else { (page - 1) * 20 };
+    let (tags, start) = page_window(latest, tname, year, page);
     let result: Cat = match fetch_subjects(&tags, start).await {
         Ok(data) => {
             let mut list = online_details(&data, display).await;
@@ -169,11 +201,11 @@ pub async fn category(type_id: &str, page: i64) -> Cat {
             }
             if list.is_empty() && page == 1 {
                 let fb = (fallback(tid), true);
-                CATALOG_CACHE.lock().insert(key, fb.clone());
+                catalog_cache_insert(key, fb.clone());
                 schedule_prefetch(&fb.0);
                 return fb;
             }
-            CATALOG_CACHE.lock().insert(key.clone(), (list.clone(), false));
+            catalog_cache_insert(key.clone(), (list.clone(), false));
             schedule_prefetch(&list);
             return (list, false);
         }
@@ -182,7 +214,7 @@ pub async fn category(type_id: &str, page: i64) -> Cat {
             if page == 1 { (fallback(tid), true) } else { (vec![], false) }
         }
     };
-    CATALOG_CACHE.lock().insert(key, result.clone());
+    catalog_cache_insert(key, result.clone());
     if page == 1 { schedule_prefetch(&result.0); }
     result
 }
@@ -242,7 +274,7 @@ pub async fn resolve(reference: &Value) -> Value {
     video["doubanResolved"] = json!(true);
     video["name"] = json!(name);
     for k in ["pic", "year", "typeName", "remarks", "content"] { video[k] = json!(pick(k)); }
-    if !did.is_empty() { RESOLVED.lock().insert(did, (video.clone(), cands.clone())); }
+    if !did.is_empty() { resolved_insert(did, (video.clone(), cands.clone())); }
     json!({ "ok": true, "video": video, "sources": cands })
 }
 
@@ -286,5 +318,34 @@ mod tests {
         assert!(fallback("suspense").is_empty());
         assert_eq!(type_of("nope").0, "movie");
         assert_eq!(classes().as_array().unwrap().len(), 23);
+    }
+
+    /// 复现用例：IPC 的 page 入参来自前端脚本，理论上可为任意 i64；clamp 必须先发生，
+    /// 否则 page_window() 里的减法/乘法可能整数溢出（debug/test 构建会直接 panic）。
+    #[test]
+    fn page_is_clamped_before_arithmetic_to_avoid_overflow() {
+        assert_eq!(i64::MAX.clamp(1, MAX_CATALOG_PAGE), MAX_CATALOG_PAGE);
+        assert_eq!((-999_999_999_999i64).clamp(1, MAX_CATALOG_PAGE), 1);
+    }
+
+    #[test]
+    fn page_window_stays_within_i64_bounds_at_max_clamped_page() {
+        let (tags, start) = page_window(true, "电影", 2026, MAX_CATALOG_PAGE);
+        assert!(tags.starts_with("电影,"));
+        assert!((0..100).contains(&start));
+        let (_, start2) = page_window(false, "电影", 2026, MAX_CATALOG_PAGE);
+        assert_eq!(start2, (MAX_CATALOG_PAGE - 1) * 20);
+    }
+
+    /// 复现用例：CATALOG_CACHE / RESOLVED 原来只插入、从不淘汰，可被重复 IPC 调用无限撑大；
+    /// bounded_insert() 必须让条目数不超过给定上限（用独立的本地 HashMap 测，不碰全局静态，避免并行测试互相干扰）。
+    #[test]
+    fn bounded_insert_caps_size_by_clearing_when_full() {
+        let mut m: HashMap<String, i32> = HashMap::new();
+        for i in 0..15 {
+            bounded_insert(&mut m, 10, format!("k{}", i), i);
+        }
+        assert!(m.len() <= 10, "容量不应超过上限");
+        assert!(m.contains_key("k14"), "最近一次插入应该在");
     }
 }

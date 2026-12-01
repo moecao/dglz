@@ -1,0 +1,7 @@
+# 备份清单 2026-12-01 批次01
+# 本轮：A 对抗式自审（danmaku.rs 优先）发现的真实问题
+
+| 原始路径（相对 build-win/） | 备份文件 | 修改原因 |
+|---|---|---|
+| SiyecaoTV-Rust/src-tauri/src/danmaku.rs | danmaku.rs.orig | parse_xml() 对弹幕 p= 属性的时间戳做 f64 解析，但未校验有限性；Rust 的 f64::parse 会接受 "nan"/"inf"/"-inf" 等字符串，解析出的 NaN/Infinity 经 serde_json 的 json!() 序列化会静默变成 null（serde_json::Number 不能表示非有限浮点数），前端收到一条 time:null 的异常弹幕。修复：跳过非有限 time 的弹幕条目（与 sync.rs 的 n() 同属一类问题）。 |
+| SiyecaoTV-Rust/src-tauri/src/douban.rs | douban.rs.orig | (1) category() 对 IPC 传入的 page 仅做 `page.max(1)`，没有上界；page 在 Tauri 的 withGlobalTauri=true 下可被页面内任意脚本以任意 i64 调用（含 i64::MAX），后续 `year - (page-1)/5` 与 `(page-1)*20` 存在整数减法/乘法溢出风险（debug/test 构建会直接 panic）。修复：改为 `page.clamp(1, 100_000)`，并把溢出敏感的算术抽成纯函数 page_window() 便于测试。 (2) CATALOG_CACHE 与 RESOLVED 两个全局缓存只插入、从不淘汰，可被重复的 douban:list / douban:resolve IPC 调用（不同 page 或不同 doubanId/name）无限撑大，是未设上限的内存增长。修复：仿照 detail.rs 已有的 CACHE_MAX 做法，为两个缓存加入容量上限，超限时整体清空重建（简单、低风险的淘汰策略）。 |
