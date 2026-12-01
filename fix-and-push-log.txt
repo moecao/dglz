@@ -1,0 +1,33 @@
+START 周二 2026/12/01 17:31:53.27 
+GIT=C:\Users\Administrator\AppData\Local\GitHubDesktop\app-3.7.1\resources\app\git\cmd\git.exe 
+ 
+[1/5] REWRITE COMMIT AUTHOR AND COMMITTER TO VERIFIED EMAIL 
+[main b210e32] Create fix-and-push.bat
+ Date: Tue Dec 1 17:30:34 2026 +0800
+ 1 file changed, 32 insertions(+)
+ create mode 100644 fix-and-push.bat
+ 
+[2/5] VERIFY LAST COMMIT 
+commit b210e324419dd09053cc2b7a752921976b27a1f8
+Author: chenhubing1994dev <wxyd2019@icloud.com>
+Date:   Tue Dec 1 17:30:34 2026 +0800
+
+    Create fix-and-push.bat
+ 
+[3/5] PUSH MAIN 
+To https://github.com/moecao/dglz.git
+   2d95e89..b210e32  main -> main
+ 
+[4/5] CREATE TAG v6.1.4 ON HEAD 
+fatal: tag 'v6.1.4' already exists
+ 
+[5/5] PUSH TAG v6.1.4 
+remote: error: GH007: Your push would publish a private email address.        
+remote: You can make your email public or disable this protection by visiting:        
+remote: https://github.com/settings/emails        
+To https://github.com/moecao/dglz.git
+ ! [remote rejected] v6.1.4 -> v6.1.4 (push declined due to email privacy restrictions)
+error: failed to push some refs to 'https://github.com/moecao/dglz.git'
+ 
+DONE - check https://github.com/moecao/dglz/actions 
+END 周二 2026/12/01 17:32:13.10 
