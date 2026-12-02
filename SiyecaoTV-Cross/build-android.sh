@@ -47,17 +47,35 @@ if [ ! -f "$KEYSTORE_PATH" ]; then
 fi
 # 同时写 Tauri 官方模板用到的 key 名（password/keyAlias/storeFile）与常见 Gradle 习惯用名
 # （storePassword/keyPassword），兼容不同版本的 gen/android 模板，多余字段 Properties 解析时会被忽略。
+GRADLE_KEYSTORE_PATH="$KEYSTORE_PATH"
+if command -v cygpath >/dev/null 2>&1; then
+  GRADLE_KEYSTORE_PATH="$(cygpath -m "$KEYSTORE_PATH")"
+fi
 cat > src-tauri/gen/android/keystore.properties <<EOF
 password=$KEY_PASSWORD
 storePassword=$KEY_PASSWORD
 keyPassword=$KEY_PASSWORD
 keyAlias=$KEY_ALIAS
-storeFile=$KEYSTORE_PATH
+storeFile=$GRADLE_KEYSTORE_PATH
 EOF
 
 echo "== [7/8] 构建 APK =="
 npx tauri android build --apk --target aarch64
 npx tauri android build --apk --target armv7
 
-echo "== [8/8] 产物 =="
+echo "== [8/8] 校验并兜底签名未签名 APK =="
+bt=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1 || true)
+while IFS= read -r apk; do
+  [ -n "$apk" ] || continue
+  if [[ "$apk" == *-unsigned.apk ]] && [ -n "$bt" ] && [ -x "$bt/apksigner" ]; then
+    signed="${apk%-unsigned.apk}-signed.apk"
+    aligned="${apk%.apk}-aligned.apk"
+    "$bt/zipalign" -f -p 4 "$apk" "$aligned"
+    "$bt/apksigner" sign --ks "$KEYSTORE_PATH" --ks-pass "pass:$KEY_PASSWORD" --ks-key-alias "$KEY_ALIAS" --out "$signed" "$aligned"
+    rm -f "$aligned"
+    "$bt/apksigner" verify "$signed"
+    echo "已签名: $signed"
+  fi
+done < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk')
+
 find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -exec ls -lh {} \;

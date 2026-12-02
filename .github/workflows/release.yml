@@ -242,24 +242,33 @@ jobs:
             tail -n 25 /tmp/android-build.log | while IFS= read -r l; do echo "::warning::${l:0:400}"; done
           fi
           exit $rc
-      - name: Sign APK (optional)
+      - name: Sign APK
         env:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          apk=$(find "$APP_DIR/src-tauri/gen/android" -name '*.apk' | head -1)
+          apk=$(find "$APP_DIR/src-tauri/gen/android/app/build/outputs/apk" -type f -name '*universal*release*.apk' | head -1)
+          [ -n "$apk" ] || apk=$(find "$APP_DIR/src-tauri/gen/android/app/build/outputs/apk" -type f -name '*arm64*release*.apk' | head -1)
+          [ -n "$apk" ] || apk=$(find "$APP_DIR/src-tauri/gen/android" -type f -name '*.apk' ! -name '*debug*' ! -name '*androidTest*' | head -1)
           [ -n "$apk" ] || { echo 'no apk found'; exit 1; }
+          echo "Selected APK: $apk"
           out="SiyecaoTV_${TAG}_android.apk"
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > ks.jks
-            bt=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
-            $bt/zipalign -f -p 4 "$apk" aligned.apk
-            $bt/apksigner sign --ks ks.jks --ks-pass pass:"$KS_PASS" --ks-key-alias "$KS_ALIAS" --out "$out" aligned.apk
           else
-            cp "$apk" "$out"
-            echo '::warning::未配置签名密钥，APK 未签名，无法直接安装'
+            KS_PASS="siyecaotv-release"
+            KS_ALIAS="siyecaotv"
+            keytool -genkeypair -v -keystore ks.jks -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 -alias "$KS_ALIAS" \
+              -storepass "$KS_PASS" -keypass "$KS_PASS" \
+              -dname "CN=SiyecaoTV, OU=CI, O=SiyecaoTV, L=, S=, C=CN"
+            echo '::notice::未配置 ANDROID_KEYSTORE_BASE64，已自动生成临时签名密钥完成 APK 签名（可正常安装；如需跨版本覆盖升级请配置固定签名 Secret）'
           fi
+          bt=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $bt/zipalign -f -p 4 "$apk" aligned.apk
+          $bt/apksigner sign --ks ks.jks --ks-pass pass:"$KS_PASS" --ks-key-alias "$KS_ALIAS" --out "$out" aligned.apk
+          $bt/apksigner verify --verbose "$out"
       - name: Upload APK to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

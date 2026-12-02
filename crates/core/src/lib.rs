@@ -32,7 +32,6 @@ mod immunity_tests;
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tauri::Manager;
 
 /// 统一 IPC 分派：channel 名与旧版 Electron ipcMain 保持一致。
 /// 由 app 壳的 #[tauri::command] ipc 调用；未实现的 channel 返回 {ok:false}。
