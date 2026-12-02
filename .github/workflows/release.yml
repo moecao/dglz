@@ -70,7 +70,7 @@ jobs:
             echo "release $TAG already exists -> reuse"
           else
             echo "creating release $TAG ..."
-            gh release create "$TAG" --title "四叶草TV $TAG" --notes "$NOTES" --target "$TARGET_SHA"
+            gh release create "$TAG" --title "四叶草TV 终极版本1.0 $TAG" --notes "$NOTES" --target "$TARGET_SHA"
             echo "gh release create exit=$?"
           fi
 

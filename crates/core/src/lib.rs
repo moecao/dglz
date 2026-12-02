@@ -19,6 +19,7 @@ mod douban;
 mod http;
 mod live;
 mod logx;
+mod magnet;
 mod matching;
 mod names;
 mod parse;
@@ -64,6 +65,12 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
         "cache:start" => Ok(cache::start(&args)),
         "cache:status" => Ok(cache::status(&args)),
         "cache:save" => Ok(cache::save(&app, &args).await),
+        "cache:info" => Ok(cache::info()),
+        "cache:clear" => Ok(cache::clear().await),
+        "cache:open-dir" => Ok(cache::open_dir(&args)),
+        "magnet:search" => Ok(magnet::search(&args).await),
+        "magnet:play" => Ok(magnet::play(&args).await),
+        "magnet:status" => Ok(magnet::status(&args)),
         "open:external" => {
             let u = args["url"].as_str().unwrap_or("");
             if u.starts_with("http://") || u.starts_with("https://") {

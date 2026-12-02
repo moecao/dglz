@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>四叶草TV</title>
+  <title>四叶草TV 终极版本1.0</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -16,7 +16,7 @@
           <i></i><i></i><i></i><i></i>
         </div>
         <div class="brand-text">
-          <strong>四叶草TV</strong>
+          <strong>四叶草TV · 终极版本1.0</strong>
           <span id="brand-sub">正在加载配置…</span>
         </div>
       </div>
@@ -33,6 +33,7 @@
         </svg>
         <input id="search-input" type="search" placeholder="搜索全网影视，回车开始" autocomplete="off" />
         <button id="search-clear" class="icon-btn hidden" title="清空搜索">×</button>
+        <button id="magnet-search-btn" class="btn ghost small-btn" type="button" title="磁力搜索（P2P 边下边播）">磁力</button>
       </div>
       <button id="nav-pin" class="btn ghost small-btn" title="固定导航栏（关闭后自动隐藏，鼠标移到顶边呼出）">📌</button>
       <button id="top-ontop" class="btn ghost small-btn ontop-btn" title="窗口始终显示在最前">置顶</button>
@@ -252,9 +253,44 @@
             <p id="update-notes" class="muted small"></p>
           </div>
 
+          <div class="settings-card">
+            <h3>视频缓存与存储路径</h3>
+            <p id="settings-cache-summary" class="muted small">正在统计缓存大小…</p>
+            <div class="settings-cache-list">
+              <div class="settings-cache-row">
+                <div class="settings-cache-info">
+                  <b>点播边看边缓存</b>
+                  <span id="settings-cache-media-size" class="muted small">-</span>
+                  <div id="settings-cache-media-path" class="settings-cache-path">-</div>
+                </div>
+                <button class="btn ghost small-btn" data-open-cache="media">打开</button>
+              </div>
+              <div class="settings-cache-row">
+                <div class="settings-cache-info">
+                  <b>P2P 磁力边下边播缓存</b>
+                  <span id="settings-cache-p2p-size" class="muted small">-</span>
+                  <div id="settings-cache-p2p-path" class="settings-cache-path">-</div>
+                </div>
+                <button class="btn ghost small-btn" data-open-cache="p2p">打开</button>
+              </div>
+              <div class="settings-cache-row">
+                <div class="settings-cache-info">
+                  <b>封面图缓存</b>
+                  <span id="settings-cache-cover-size" class="muted small">-</span>
+                  <div id="settings-cache-cover-path" class="settings-cache-path">-</div>
+                </div>
+                <button class="btn ghost small-btn" data-open-cache="cover">打开</button>
+              </div>
+            </div>
+            <div class="btn-row" style="margin-top:10px">
+              <button id="settings-clear-cache" class="btn primary">一键清除视频缓存</button>
+              <button id="settings-refresh-cache" class="btn ghost">刷新</button>
+            </div>
+          </div>
+
           <div class="settings-card about">
             <h3>关于</h3>
-            <p class="muted small">四叶草TV Windows 客户端 · <span id="version-text"></span></p>
+            <p class="muted small">四叶草TV 终极版本1.0 · <span id="version-text"></span></p>
             <p class="muted small">本站不内置、不分发任何影视内容，接口均来自用户自行填写或公开的第三方站点。</p>
           </div>
         </div>
@@ -274,6 +310,7 @@
           <div class="detail-actions">
             <button id="detail-play" class="btn primary">立即播放</button>
             <button id="detail-fav" class="btn ghost">收藏</button>
+            <button id="detail-magnet-btn" class="btn ghost" title="搜索磁力链接并通过 P2P 边下边播">磁力/P2P</button>
           </div>
           <p id="detail-content" class="detail-content"></p>
         </div>
@@ -354,7 +391,10 @@
         <div class="cache-actions">
           <button id="cache-save-btn" class="btn primary small-btn" disabled>另存到本地</button>
           <button id="cache-retry-btn" class="btn ghost small-btn hidden">重新缓存</button>
+          <button id="cache-clear-btn" class="btn ghost small-btn">一键清除缓存</button>
         </div>
+        <div class="cache-url-label muted small">缓存目录</div>
+        <div id="cache-dir-text" class="settings-cache-path">-</div>
         <div class="cache-url-label muted small">下载地址</div>
         <div class="cache-url-row">
           <input id="cache-url-input" type="text" readonly value="" placeholder="暂无地址" />

@@ -568,6 +568,102 @@ pub fn base() -> String {
     BASE.get().cloned().unwrap_or_default()
 }
 
+fn p2p_content_type(name: &str) -> &'static str {
+    let low = name.to_lowercase();
+    if low.ends_with(".mp4") || low.ends_with(".m4v") {
+        "video/mp4"
+    } else if low.ends_with(".mkv") {
+        "video/x-matroska"
+    } else if low.ends_with(".webm") {
+        "video/webm"
+    } else if low.ends_with(".mov") {
+        "video/quicktime"
+    } else if low.ends_with(".ts") {
+        "video/mp2t"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn parse_range_hdr(val: &str, total: u64) -> Option<(u64, u64)> {
+    let s = val.trim().strip_prefix("bytes=")?;
+    let first = s.split(',').next()?.trim();
+    let (a, b) = first.split_once('-')?;
+    if a.is_empty() {
+        let suffix: u64 = b.parse().ok()?;
+        if suffix == 0 || total == 0 { return None; }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = a.parse().ok()?;
+    if start >= total { return None; }
+    let end = if b.is_empty() {
+        total - 1
+    } else {
+        b.parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start { return None; }
+    Some((start, end))
+}
+
+async fn handle_p2p(
+    method: Method,
+    Path((token, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if method == Method::OPTIONS {
+        return cors(Response::builder().status(StatusCode::NO_CONTENT)).body(Body::empty()).unwrap_or_default();
+    }
+    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
+        return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
+    }
+    let Some(entry) = crate::magnet::get_stream(&id) else {
+        return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+    };
+    let total = entry.file_len;
+    let ct = p2p_content_type(&entry.file_name);
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|r| parse_range_hdr(r, total));
+    let (status, start, end) = match range {
+        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+        None => (StatusCode::OK, 0, total.saturating_sub(1)),
+    };
+    let len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
+    let mut b = cors(Response::builder().status(status))
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::CACHE_CONTROL, "no-store");
+    if status == StatusCode::PARTIAL_CONTENT {
+        b = b.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, total));
+    }
+    if method == Method::HEAD || len == 0 {
+        return b.body(Body::empty()).unwrap_or_default();
+    }
+    let Ok(mut stream) = entry.handle.clone().stream(entry.file_id).await else {
+        return cors(Response::builder().status(StatusCode::BAD_GATEWAY)).body(Body::empty()).unwrap_or_default();
+    };
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    if start > 0 && stream.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return cors(Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE)).body(Body::empty()).unwrap_or_default();
+    }
+    let body_stream = futures_util::stream::unfold((stream, len), |(mut st, rem)| async move {
+        if rem == 0 {
+            return None;
+        }
+        let want = (rem as usize).min(64 * 1024);
+        let mut buf = vec![0u8; want];
+        match st.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), (st, rem - n as u64)))
+            }
+            Err(e) => Some((Err(e), (st, 0))),
+        }
+    });
+    b.body(Body::from_stream(body_stream)).unwrap_or_default()
+}
+
 pub fn start() {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let _ = TOKEN.set(token.clone());
@@ -592,7 +688,10 @@ pub fn start() {
     if let Err(_) = BASE.set(format!("http://127.0.0.1:{}/{}", port, token)) {
         log::warn!("[proxy] BASE 已初始化，重复启动被忽略");
     }
-    let app = Router::new().route("/:token/proxy", any(handle)).route("/:token/health", any(health));
+    let app = Router::new()
+        .route("/:token/proxy", any(handle))
+        .route("/:token/p2p/:id", any(handle_p2p))
+        .route("/:token/health", any(health));
     tauri::async_runtime::spawn(async move {
         match tokio::net::TcpListener::from_std(std_l) {
             Ok(l) => {

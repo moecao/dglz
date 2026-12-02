@@ -373,7 +373,7 @@ pub fn start(args: &Value) -> Value {
         }
     });
 
-    json!({ "ok": true, "status": "caching", "progress": 0, "done": 0, "total": 0, "bytes": 0, "ext": ext, "url": sv(&args["url"]) })
+    json!({ "ok": true, "status": "caching", "progress": 0, "done": 0, "total": 0, "bytes": 0, "ext": ext, "url": sv(&args["url"]), "cacheDir": cache_dir().to_string_lossy() })
 }
 
 fn status_json(e: &CacheEntry) -> Value {
@@ -393,20 +393,117 @@ fn status_json(e: &CacheEntry) -> Value {
         "bytes": e.bytes,
         "ext": e.ext,
         "url": e.url,
-        "error": e.error
+        "error": e.error,
+        "cacheDir": cache_dir().to_string_lossy()
     })
 }
 
 pub fn status(args: &Value) -> Value {
     let raw_url = sv(&args["url"]).trim().to_string();
+    let dir_str = cache_dir().to_string_lossy().to_string();
     if raw_url.is_empty() {
-        return json!({ "ok": true, "status": "idle", "progress": 0, "done": 0, "total": 0, "bytes": 0 });
+        return json!({ "ok": true, "status": "idle", "progress": 0, "done": 0, "total": 0, "bytes": 0, "cacheDir": dir_str });
     }
     let key = key_of(&raw_url);
     if let Some(e) = JOBS.lock().get(&key) {
         return status_json(e);
     }
-    json!({ "ok": true, "status": "idle", "progress": 0, "done": 0, "total": 0, "bytes": 0, "url": raw_url })
+    json!({ "ok": true, "status": "idle", "progress": 0, "done": 0, "total": 0, "bytes": 0, "url": raw_url, "cacheDir": dir_str })
+}
+
+fn dir_stats(dir: &std::path::Path) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0); };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(m) = entry.metadata() {
+            if m.is_dir() {
+                let (b, f) = dir_stats(&p);
+                bytes += b;
+                files += f;
+            } else {
+                bytes += m.len();
+                files += 1;
+            }
+        }
+    }
+    (bytes, files)
+}
+
+fn clear_dir_contents(dir: &std::path::Path) -> (u64, u64) {
+    let mut freed = 0u64;
+    let mut removed = 0u64;
+    let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0); };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(m) = entry.metadata() {
+            if m.is_dir() {
+                let (b, f) = clear_dir_contents(&p);
+                freed += b;
+                removed += f;
+                let _ = std::fs::remove_dir(&p);
+            } else {
+                let len = m.len();
+                if std::fs::remove_file(&p).is_ok() {
+                    freed += len;
+                    removed += 1;
+                }
+            }
+        }
+    }
+    (freed, removed)
+}
+
+pub fn info() -> Value {
+    let media_dir = cache_dir();
+    let p2p_dir = crate::magnet::p2p_dir();
+    let cover_dir = state::data_dir().join("covercache");
+    let _ = std::fs::create_dir_all(&cover_dir);
+
+    let (mb, mf) = dir_stats(&media_dir);
+    let (pb, pf) = dir_stats(&p2p_dir);
+    let (cb, cf) = dir_stats(&cover_dir);
+    json!({
+        "ok": true,
+        "mediaCache": { "path": media_dir.to_string_lossy(), "bytes": mb, "files": mf },
+        "p2pCache": { "path": p2p_dir.to_string_lossy(), "bytes": pb, "files": pf },
+        "coverCache": { "path": cover_dir.to_string_lossy(), "bytes": cb, "files": cf },
+        "totalBytes": mb + pb + cb
+    })
+}
+
+pub async fn clear() -> Value {
+    GEN.fetch_add(1, Ordering::SeqCst);
+    JOBS.lock().clear();
+    crate::magnet::clear_all().await;
+
+    let media_dir = cache_dir();
+    let p2p_dir = crate::magnet::p2p_dir();
+    let cover_dir = state::data_dir().join("covercache");
+
+    let (mb, mf) = clear_dir_contents(&media_dir);
+    let (pb, pf) = clear_dir_contents(&p2p_dir);
+    let (cb, cf) = clear_dir_contents(&cover_dir);
+    json!({
+        "ok": true,
+        "freedBytes": mb + pb + cb,
+        "filesRemoved": mf + pf + cf
+    })
+}
+
+pub fn open_dir(args: &Value) -> Value {
+    let kind = sv(&args["kind"]);
+    let dir = match kind.as_str() {
+        "p2p" => crate::magnet::p2p_dir(),
+        "cover" => state::data_dir().join("covercache"),
+        _ => cache_dir(),
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    match tauri_plugin_opener::open_path(dir.to_string_lossy().as_ref(), None::<&str>) {
+        Ok(_) => json!({ "ok": true, "path": dir.to_string_lossy() }),
+        Err(e) => json!({ "ok": false, "error": format!("打开目录失败: {}", e), "path": dir.to_string_lossy() }),
+    }
 }
 
 pub async fn save(app: &tauri::AppHandle, args: &Value) -> Value {
