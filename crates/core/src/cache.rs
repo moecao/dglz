@@ -1,0 +1,477 @@
+//! 边看边缓存：在后台将当前播放的 HLS(.m3u8) 或直链(.mp4/.ts 等)影片缓存到本地，
+//! 缓存完成后支持另存到用户指定目录（桌面端弹出保存框，Android 存至下载目录）。
+
+use crate::{proxy, state};
+use futures_util::StreamExt;
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use url::Url;
+
+static GEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    url: String,
+    status: String, // "caching" | "ready" | "error"
+    done: u64,
+    total: u64,
+    bytes: u64,
+    ext: String,
+    file_path: PathBuf,
+    error: String,
+    gen: u64,
+}
+
+static JOBS: Lazy<Mutex<HashMap<String, CacheEntry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn cache_dir() -> PathBuf {
+    let dir = state::data_dir().join("media_cache");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn key_of(url: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(url.as_bytes());
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn sv(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+fn infer_ext(url: &str) -> &'static str {
+    let lower = url.split('?').next().unwrap_or("").to_lowercase();
+    if lower.ends_with(".mp4") || lower.ends_with(".m4v") {
+        "mp4"
+    } else if lower.ends_with(".mov") {
+        "mov"
+    } else if lower.ends_with(".mkv") {
+        "mkv"
+    } else {
+        "ts"
+    }
+}
+
+fn is_m3u8_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    let path = lower.split('?').next().unwrap_or("");
+    path.ends_with(".m3u8") || lower.contains("m3u8")
+}
+
+fn safe_filename(title: &str, ext: &str) -> String {
+    let cleaned: String = title
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = cleaned.trim_matches(['.', ' ', '_']);
+    let stem = if stem.is_empty() { "四叶草TV影片" } else { stem };
+    format!("{}.{}", stem, ext)
+}
+
+async fn fetch_bytes(url: &Url, referer: &str) -> Result<(Vec<u8>, String), String> {
+    if proxy::blocked(url).await {
+        return Err("目标地址被安全策略拦截".into());
+    }
+    let ref_hdr = if referer.is_empty() {
+        url.origin().ascii_serialization()
+    } else {
+        referer.to_string()
+    };
+    let resp = proxy::CLIENT
+        .get(url.as_str())
+        .header("Referer", ref_hdr)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let bytes = resp.bytes().await.map_err(|e| format!("读取失败: {}", e))?;
+    Ok((bytes.to_vec(), ct))
+}
+
+fn parse_master_best(text: &str, base: &Url) -> Option<Url> {
+    let mut best_bw: u64 = 0;
+    let mut best_url: Option<Url> = None;
+    let mut pending_bw: Option<u64> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXT-X-STREAM-INF") {
+            let bw = line
+                .split(',')
+                .find_map(|part| part.trim().strip_prefix("BANDWIDTH="))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1);
+            pending_bw = Some(bw);
+        } else if !line.starts_with('#') {
+            if let Some(bw) = pending_bw.take() {
+                if let Ok(u) = base.join(line) {
+                    if bw >= best_bw || best_url.is_none() {
+                        best_bw = bw;
+                        best_url = Some(u);
+                    }
+                }
+            }
+        }
+    }
+    best_url
+}
+
+fn parse_segments(text: &str, base: &Url) -> Vec<Url> {
+    let mut segs = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            if let Some(rest) = line.split("URI=\"").nth(1) {
+                if let Some(uri) = rest.split('"').next() {
+                    if let Ok(u) = base.join(uri) {
+                        segs.push(u);
+                    }
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Ok(u) = base.join(line) {
+            segs.push(u);
+        }
+    }
+    segs
+}
+
+async fn run_hls(key: String, gen: u64, url: Url, referer: String, out_path: PathBuf) -> Result<(), String> {
+    let (raw, _) = fetch_bytes(&url, &referer).await?;
+    let mut text = String::from_utf8_lossy(&raw).into_owned();
+    let mut media_url = url.clone();
+    if text.contains("#EXT-X-STREAM-INF") {
+        if let Some(next_url) = parse_master_best(&text, &url) {
+            let (sub_raw, _) = fetch_bytes(&next_url, &referer).await?;
+            text = String::from_utf8_lossy(&sub_raw).into_owned();
+            media_url = next_url;
+        }
+    }
+    let segs = parse_segments(&text, &media_url);
+    if segs.is_empty() {
+        return Err("未在播放列表中找到视频分片".into());
+    }
+    let total = segs.len() as u64;
+    {
+        let mut jobs = JOBS.lock();
+        if let Some(e) = jobs.get_mut(&key) {
+            if e.gen != gen {
+                return Ok(());
+            }
+            e.total = total;
+        }
+    }
+
+    let part_path = out_path.with_extension("part");
+    let mut file = std::fs::File::create(&part_path).map_err(|e| format!("创建缓存文件失败: {}", e))?;
+    let mut done = 0u64;
+    let mut total_bytes = 0u64;
+
+    for chunk in segs.chunks(4) {
+        if JOBS.lock().get(&key).map(|e| e.gen != gen).unwrap_or(true) {
+            let _ = std::fs::remove_file(&part_path);
+            return Ok(());
+        }
+        let mut futs = Vec::with_capacity(chunk.len());
+        for seg_url in chunk {
+            let r = referer.clone();
+            futs.push(async move { fetch_bytes(seg_url, &r).await });
+        }
+        let results = futures_util::future::join_all(futs).await;
+        for res in results {
+            let (data, _) = res?;
+            file.write_all(&data).map_err(|e| format!("写入缓存失败: {}", e))?;
+            total_bytes += data.len() as u64;
+            done += 1;
+        }
+        let mut jobs = JOBS.lock();
+        if let Some(e) = jobs.get_mut(&key) {
+            if e.gen != gen {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Ok(());
+            }
+            e.done = done;
+            e.bytes = total_bytes;
+        }
+    }
+    file.flush().map_err(|e| format!("刷新缓存失败: {}", e))?;
+    drop(file);
+    std::fs::rename(&part_path, &out_path).map_err(|e| format!("保存缓存文件失败: {}", e))?;
+    Ok(())
+}
+
+async fn run_direct(key: String, gen: u64, url: Url, referer: String, out_path: PathBuf) -> Result<(), String> {
+    if proxy::blocked(&url).await {
+        return Err("目标地址被安全策略拦截".into());
+    }
+    let ref_hdr = if referer.is_empty() {
+        url.origin().ascii_serialization()
+    } else {
+        referer
+    };
+    let resp = proxy::CLIENT
+        .get(url.as_str())
+        .header("Referer", ref_hdr)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    {
+        let mut jobs = JOBS.lock();
+        if let Some(e) = jobs.get_mut(&key) {
+            if e.gen != gen {
+                return Ok(());
+            }
+            e.total = total;
+        }
+    }
+    let part_path = out_path.with_extension("part");
+    let mut file = std::fs::File::create(&part_path).map_err(|e| format!("创建缓存文件失败: {}", e))?;
+    let mut stream = resp.bytes_stream();
+    let mut bytes = 0u64;
+    while let Some(chunk) = stream.next().await {
+        if JOBS.lock().get(&key).map(|e| e.gen != gen).unwrap_or(true) {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Ok(());
+        }
+        let c = chunk.map_err(|e| format!("下载流中断: {}", e))?;
+        file.write_all(&c).map_err(|e| format!("写入缓存失败: {}", e))?;
+        bytes += c.len() as u64;
+        let mut jobs = JOBS.lock();
+        if let Some(e) = jobs.get_mut(&key) {
+            e.bytes = bytes;
+            e.done = bytes;
+        }
+    }
+    file.flush().map_err(|e| format!("刷新缓存失败: {}", e))?;
+    drop(file);
+    std::fs::rename(&part_path, &out_path).map_err(|e| format!("保存缓存文件失败: {}", e))?;
+    Ok(())
+}
+
+pub fn start(args: &Value) -> Value {
+    let raw_url = sv(&args["url"]).trim().to_string();
+    let referer = sv(&args["referer"]).trim().to_string();
+    if raw_url.is_empty() {
+        return json!({ "ok": false, "error": "播放地址为空" });
+    }
+    let parsed = match Url::parse(&raw_url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        _ => return json!({ "ok": false, "error": "仅支持 http/https 地址缓存" }),
+    };
+
+    let key = key_of(&raw_url);
+    let ext = if is_m3u8_url(&raw_url) { "ts" } else { infer_ext(&raw_url) };
+    let out_path = cache_dir().join(format!("{}.{}", key, ext));
+
+    {
+        let jobs = JOBS.lock();
+        if let Some(cur) = jobs.get(&key) {
+            if cur.status == "caching" || (cur.status == "ready" && cur.file_path.exists()) {
+                return status_json(cur);
+            }
+        }
+    }
+
+    if out_path.exists() {
+        if let Ok(meta) = std::fs::metadata(&out_path) {
+            if meta.len() > 0 {
+                let entry = CacheEntry {
+                    url: raw_url.clone(),
+                    status: "ready".into(),
+                    done: 1,
+                    total: 1,
+                    bytes: meta.len(),
+                    ext: ext.into(),
+                    file_path: out_path,
+                    error: String::new(),
+                    gen: 0,
+                };
+                let res = status_json(&entry);
+                JOBS.lock().insert(key, entry);
+                return res;
+            }
+        }
+    }
+
+    let gen = GEN.fetch_add(1, Ordering::SeqCst);
+    let entry = CacheEntry {
+        url: raw_url.clone(),
+        status: "caching".into(),
+        done: 0,
+        total: 0,
+        bytes: 0,
+        ext: ext.into(),
+        file_path: out_path.clone(),
+        error: String::new(),
+        gen,
+    };
+    JOBS.lock().insert(key.clone(), entry);
+
+    let key_c = key.clone();
+    tauri::async_runtime::spawn(async move {
+        let res = if is_m3u8_url(&raw_url) {
+            run_hls(key_c.clone(), gen, parsed, referer, out_path).await
+        } else {
+            run_direct(key_c.clone(), gen, parsed, referer, out_path).await
+        };
+        let mut jobs = JOBS.lock();
+        if let Some(e) = jobs.get_mut(&key_c) {
+            if e.gen != gen {
+                return;
+            }
+            match res {
+                Ok(()) => {
+                    e.status = "ready".into();
+                    if e.total == 0 {
+                        e.total = e.done.max(1);
+                        e.done = e.total;
+                    }
+                    e.error.clear();
+                }
+                Err(err) => {
+                    e.status = "error".into();
+                    e.error = err;
+                }
+            }
+        }
+    });
+
+    json!({ "ok": true, "status": "caching", "progress": 0, "done": 0, "total": 0, "bytes": 0, "ext": ext, "url": sv(&args["url"]) })
+}
+
+fn status_json(e: &CacheEntry) -> Value {
+    let progress = if e.status == "ready" {
+        100
+    } else if e.total > 0 {
+        ((e.done.saturating_mul(100)) / e.total).min(99)
+    } else {
+        0
+    };
+    json!({
+        "ok": true,
+        "status": e.status,
+        "progress": progress,
+        "done": e.done,
+        "total": e.total,
+        "bytes": e.bytes,
+        "ext": e.ext,
+        "url": e.url,
+        "error": e.error
+    })
+}
+
+pub fn status(args: &Value) -> Value {
+    let raw_url = sv(&args["url"]).trim().to_string();
+    if raw_url.is_empty() {
+        return json!({ "ok": true, "status": "idle", "progress": 0, "done": 0, "total": 0, "bytes": 0 });
+    }
+    let key = key_of(&raw_url);
+    if let Some(e) = JOBS.lock().get(&key) {
+        return status_json(e);
+    }
+    json!({ "ok": true, "status": "idle", "progress": 0, "done": 0, "total": 0, "bytes": 0, "url": raw_url })
+}
+
+pub async fn save(app: &tauri::AppHandle, args: &Value) -> Value {
+    let raw_url = sv(&args["url"]).trim().to_string();
+    let title = sv(&args["title"]);
+    if raw_url.is_empty() {
+        return json!({ "ok": false, "error": "播放地址为空" });
+    }
+    let key = key_of(&raw_url);
+    let entry = match JOBS.lock().get(&key).cloned() {
+        Some(e) => e,
+        None => return json!({ "ok": false, "error": "当前影片尚未开始缓存" }),
+    };
+    if entry.status != "ready" || !entry.file_path.exists() {
+        return json!({ "ok": false, "error": "影片尚未缓存完成，请等待缓存到 100%" });
+    }
+
+    let filename = safe_filename(&title, &entry.ext);
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let app_c = app.clone();
+        let src = entry.file_path.clone();
+        let ext = entry.ext.clone();
+        let fname = filename.clone();
+        return tokio::task::spawn_blocking(move || {
+            let picked = app_c
+                .dialog()
+                .file()
+                .set_title("另存缓存影片")
+                .set_file_name(&fname)
+                .add_filter("视频文件", &[ext.as_str()])
+                .blocking_save_file();
+            let Some(dest) = picked else {
+                return json!({ "ok": false, "canceled": true });
+            };
+            let dest_path = match dest.into_path() {
+                Ok(p) => p,
+                Err(e) => return json!({ "ok": false, "error": format!("保存路径无效: {}", e) }),
+            };
+            match std::fs::copy(&src, &dest_path) {
+                Ok(_) => json!({ "ok": true, "path": dest_path.to_string_lossy() }),
+                Err(e) => json!({ "ok": false, "error": format!("保存失败: {}", e) }),
+            }
+        })
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": format!("保存任务异常: {}", e) }));
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        let candidates = [
+            PathBuf::from("/storage/emulated/0/Download").join(&filename),
+            state::data_dir().join("downloads").join(&filename),
+        ];
+        for dest in candidates {
+            if let Some(p) = dest.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            if std::fs::copy(&entry.file_path, &dest).is_ok() {
+                return json!({ "ok": true, "path": dest.to_string_lossy() });
+            }
+        }
+        json!({ "ok": false, "error": "保存到本地目录失败" })
+    }
+}

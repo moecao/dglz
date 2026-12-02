@@ -303,6 +303,7 @@
         <button id="player-lines-btn" class="btn ghost small-btn">线路</button>
         <button id="player-eps-btn" class="btn ghost small-btn">选集</button>
         <button id="player-danmaku-btn" class="btn ghost small-btn">弹幕</button>
+        <button id="player-cache-btn" class="btn ghost small-btn" title="边看边缓存与下载地址">缓存</button>
         <button id="player-ontop" class="btn ghost small-btn ontop-btn" title="窗口始终显示在最前">置顶</button>
       </div>
     </div>
@@ -339,6 +340,22 @@
     <div id="ep-drawer" class="drawer hidden">
       <div class="drawer-head"><h3>选集</h3><button class="close-btn small" data-close="ep-drawer">×</button></div>
       <div id="ep-list" class="episodes"></div>
+    </div>
+    <div id="cache-drawer" class="drawer hidden">
+      <div class="drawer-head"><h3>边看边缓存 &amp; 下载地址</h3><button class="close-btn small" data-close="cache-drawer">×</button></div>
+      <div class="cache-panel">
+        <div id="cache-status-text" class="muted small">等待播放…</div>
+        <div class="cache-progress-bar"><i id="cache-progress-fill" style="width:0%"></i></div>
+        <div class="cache-actions">
+          <button id="cache-save-btn" class="btn primary small-btn" disabled>另存到本地</button>
+          <button id="cache-retry-btn" class="btn ghost small-btn hidden">重新缓存</button>
+        </div>
+        <div class="cache-url-label muted small">下载地址</div>
+        <div class="cache-url-row">
+          <input id="cache-url-input" type="text" readonly value="" placeholder="暂无地址" />
+          <button id="cache-copy-btn" class="btn ghost small-btn">复制</button>
+        </div>
+      </div>
     </div>
   </div>
 

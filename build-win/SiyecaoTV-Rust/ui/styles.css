@@ -554,3 +554,17 @@ main { flex: 1; overflow-y: auto; overflow-x: hidden; padding-top: 66px; }
 #nav-edge { position: fixed; top: 0; left: 0; right: 0; height: 6px; z-index: 19; }
 #nav-pin { opacity: 0.6; }
 #nav-pin.on { opacity: 1; background: rgba(255,255,255,0.12); }
+
+/* 边看边缓存与下载地址抽屉 */
+.cache-panel { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.cache-progress-bar { width: 100%; height: 6px; border-radius: 999px; background: rgba(255,255,255,0.1); overflow: hidden; }
+.cache-progress-bar > i { display: block; height: 100%; background: var(--accent, #22c55e); transition: width 0.25s ease; }
+.cache-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.cache-url-label { margin-top: 4px; }
+.cache-url-row { display: flex; gap: 8px; align-items: center; }
+.cache-url-row input {
+  flex: 1; min-width: 0; padding: 7px 10px; border-radius: 8px;
+  border: 1px solid var(--stroke, rgba(255,255,255,0.12));
+  background: rgba(0,0,0,0.35); color: var(--text, #eef2f6);
+  font-size: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}

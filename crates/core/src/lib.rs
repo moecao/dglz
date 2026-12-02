@@ -8,6 +8,7 @@
 //! 修改本 crate 一次，Windows / macOS / Linux / Android 全部同步生效。
 
 mod aggregate;
+mod cache;
 mod cms;
 mod config;
 mod cred;
@@ -60,6 +61,9 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
         "update:check" => Ok(update::check().await),
         "update:download" => Ok(update::download(&args).await),
         "update:install" => Ok(update::install()),
+        "cache:start" => Ok(cache::start(&args)),
+        "cache:status" => Ok(cache::status(&args)),
+        "cache:save" => Ok(cache::save(&app, &args).await),
         "open:external" => {
             let u = args["url"].as_str().unwrap_or("");
             if u.starts_with("http://") || u.starts_with("https://") {

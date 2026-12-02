@@ -1687,6 +1687,85 @@ function stopWatchdog() {
   if (P.watchdog) { clearInterval(P.watchdog); P.watchdog = null; }
 }
 
+function formatCacheBytes(b) {
+  const n = Number(b) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+function stopCachePoll() {
+  if (P.cacheTimer) { clearInterval(P.cacheTimer); P.cacheTimer = null; }
+}
+
+function currentCacheTitle() {
+  const line = P.lines && P.lines[P.lineIndex];
+  const ep = line && line.episodes && line.episodes[P.epIndex];
+  const epName = ep && ep.name ? '_' + ep.name : '';
+  return (P.title || '四叶草TV影片') + epName;
+}
+
+function updateCacheUI(st) {
+  const btn = $('#player-cache-btn');
+  const textEl = $('#cache-status-text');
+  const fillEl = $('#cache-progress-fill');
+  const saveBtn = $('#cache-save-btn');
+  const retryBtn = $('#cache-retry-btn');
+  const urlInput = $('#cache-url-input');
+  if (urlInput && P.currentUrl) urlInput.value = P.currentUrl;
+  if (!st || !btn) return;
+  const pct = Math.max(0, Math.min(100, Number(st.progress) || 0));
+  if (fillEl) fillEl.style.width = pct + '%';
+  const sizeStr = st.bytes ? ' · ' + formatCacheBytes(st.bytes) : '';
+  if (st.status === 'ready') {
+    btn.textContent = '已缓存·另存';
+    if (textEl) textEl.textContent = '缓存完成 (100%' + sizeStr + ')，可另存到本地';
+    if (saveBtn) saveBtn.disabled = false;
+    if (retryBtn) retryBtn.classList.add('hidden');
+    stopCachePoll();
+  } else if (st.status === 'caching') {
+    btn.textContent = '缓存 ' + pct + '%';
+    const segInfo = st.total > 0 && st.ext === 'ts' ? ` (${st.done}/${st.total} 分片)` : '';
+    if (textEl) textEl.textContent = `正在边看边缓存 ${pct}%${segInfo}${sizeStr}`;
+    if (saveBtn) saveBtn.disabled = true;
+    if (retryBtn) retryBtn.classList.add('hidden');
+  } else if (st.status === 'error') {
+    btn.textContent = '缓存失败';
+    if (textEl) textEl.textContent = '缓存失败：' + (st.error || '未知错误');
+    if (saveBtn) saveBtn.disabled = true;
+    if (retryBtn) retryBtn.classList.remove('hidden');
+    stopCachePoll();
+  } else {
+    btn.textContent = '缓存';
+    if (textEl) textEl.textContent = P.live ? '电视直播不支持整片缓存，可复制播放地址' : '尚未开始缓存';
+    if (saveBtn) saveBtn.disabled = true;
+    if (retryBtn) retryBtn.classList.toggle('hidden', !!P.live || !P.currentUrl);
+  }
+}
+
+function startMediaCache(url) {
+  stopCachePoll();
+  const urlInput = $('#cache-url-input');
+  if (urlInput) urlInput.value = url || '';
+  if (!url || P.live || !API.cacheStart) {
+    updateCacheUI({ status: 'idle', progress: 0, bytes: 0 });
+    return;
+  }
+  API.cacheStart({ url, referer: P.referer || originOf(url) }).then(st => {
+    if (P.currentUrl !== url) return;
+    updateCacheUI(st);
+    if (st && st.status === 'caching') {
+      P.cacheTimer = setInterval(() => {
+        if (!P.active || P.currentUrl !== url) { stopCachePoll(); return; }
+        API.cacheStatus({ url }).then(s => {
+          if (P.currentUrl === url) updateCacheUI(s);
+        }).catch(() => {});
+      }, 1200);
+    }
+  }).catch(() => {});
+}
+
 function showPlayer() {
   $('#player').classList.remove('hidden');
   P.active = true;
@@ -1699,8 +1778,13 @@ function hidePlayer() {
   P.lines = [];
   destroyHls();
   stopWatchdog();
+  stopCachePoll();
   if (P.startFuse) { clearTimeout(P.startFuse); P.startFuse = null; }
   stopDanmaku();
+  const cd = $('#cache-drawer');
+  if (cd) cd.classList.add('hidden');
+  const cb = $('#player-cache-btn');
+  if (cb) cb.textContent = '缓存';
   const v = $('#video');
   try { v.pause(); } catch (_) {}
   v.removeAttribute('src');
@@ -1774,6 +1858,7 @@ function loadMedia(url, startAt, line) {
   P.mediaErrorRetries = 0;
   P.currentUrl = url;
   P.failed.delete(P.lineIndex);
+  startMediaCache(url);
   const v = $('#video');
   // 切线/切集恢复：load 会把倍速重置，先记下来，就绪后还原
   const resumeRate = startAt > 0 && v.playbackRate ? v.playbackRate : 0;
@@ -2426,11 +2511,60 @@ function bindPlayerControls() {
   $('#player-lines-btn').addEventListener('click', () => {
     $('#line-drawer').classList.toggle('hidden');
     $('#ep-drawer').classList.add('hidden');
+    $('#cache-drawer').classList.add('hidden');
   });
   $('#player-eps-btn').addEventListener('click', () => {
     $('#ep-drawer').classList.toggle('hidden');
     $('#line-drawer').classList.add('hidden');
+    $('#cache-drawer').classList.add('hidden');
     renderEpisodeDrawer(P.lines[P.lineIndex]);
+  });
+  $('#player-cache-btn').addEventListener('click', () => {
+    const cd = $('#cache-drawer');
+    cd.classList.toggle('hidden');
+    $('#line-drawer').classList.add('hidden');
+    $('#ep-drawer').classList.add('hidden');
+    if (!cd.classList.contains('hidden')) {
+      const inp = $('#cache-url-input');
+      if (inp) inp.value = P.currentUrl || P.currentRaw || '';
+      if (P.currentUrl && API.cacheStatus) {
+        API.cacheStatus({ url: P.currentUrl }).then(updateCacheUI).catch(() => {});
+      }
+    }
+  });
+  $('#cache-save-btn').addEventListener('click', async () => {
+    if (!P.currentUrl || !API.cacheSave) return;
+    const btn = $('#cache-save-btn');
+    btn.disabled = true;
+    try {
+      const r = await API.cacheSave({ url: P.currentUrl, title: currentCacheTitle() });
+      if (r && r.ok) toast('已保存到：' + r.path, 3500);
+      else if (r && !r.canceled) toast(r.error || '保存失败');
+    } catch (e) {
+      toast('保存失败：' + (e.message || e));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('#cache-retry-btn').addEventListener('click', () => {
+    if (P.currentUrl) startMediaCache(P.currentUrl);
+  });
+  $('#cache-copy-btn').addEventListener('click', async () => {
+    const inp = $('#cache-url-input');
+    const txt = (inp && inp.value) || P.currentUrl || P.currentRaw || '';
+    if (!txt) { toast('暂无可复制的下载地址'); return; }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(txt);
+      } else if (inp) {
+        inp.select();
+        document.execCommand('copy');
+      }
+      toast('已复制下载地址');
+    } catch (_) {
+      if (inp) { inp.select(); try { document.execCommand('copy'); toast('已复制下载地址'); return; } catch (__) {} }
+      toast('复制失败，请手动选中输入框复制');
+    }
   });
   $('#player-danmaku-btn').addEventListener('click', () => {
     P.danmakuOn = !P.danmakuOn;
