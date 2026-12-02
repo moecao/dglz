@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>四叶草TV</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -10,6 +10,7 @@
   <div id="app">
     <div id="nav-edge" aria-hidden="true"></div>
     <header class="topbar">
+      <button id="nav-back-btn" class="btn ghost small-btn hidden" title="返回上一步">← 返回</button>
       <div class="brand">
         <div class="clover" aria-hidden="true">
           <i></i><i></i><i></i><i></i>
@@ -51,6 +52,7 @@
 
           <section id="search-section" class="block hidden">
             <div class="section-head">
+              <button id="search-back-btn" class="btn ghost small-btn" title="返回上一步">← 返回</button>
               <h2 id="search-title">搜索结果</h2>
               <span id="search-progress" class="muted"></span>
             </div>
@@ -78,7 +80,8 @@
             <div id="category-chips" class="chips"></div>
             <div id="category-grid" class="grid"></div>
             <div id="category-more-wrap" class="more-wrap hidden">
-              <button id="category-more" class="btn ghost">加载更多</button>
+              <button id="category-prev" class="btn ghost hidden">上一页</button>
+              <button id="category-more" class="btn ghost">下一页 / 加载更多</button>
             </div>
           </section>
 
@@ -90,8 +93,9 @@
             <div id="aggregate-chips" class="chips"></div>
             <div id="aggregate-grid" class="grid"></div>
             <div id="aggregate-more-wrap" class="more-wrap hidden">
+              <button id="aggregate-prev" class="btn ghost hidden">上一页</button>
               <span id="aggregate-more-loading" class="more-auto muted hidden"><span class="spinner small"></span>正在加载更多…</span>
-              <button id="aggregate-more" class="btn ghost hidden">加载更多</button>
+              <button id="aggregate-more" class="btn ghost hidden">下一页 / 加载更多</button>
             </div>
           </section>
 
@@ -103,7 +107,8 @@
             <div id="douban-chips" class="chips"></div>
             <div id="douban-grid" class="grid"></div>
             <div id="douban-more-wrap" class="more-wrap hidden">
-              <button id="douban-more" class="btn ghost">加载更多</button>
+              <button id="douban-prev" class="btn ghost hidden">上一页</button>
+              <button id="douban-more" class="btn ghost">下一页 / 加载更多</button>
             </div>
           </section>
 

@@ -1,8 +1,8 @@
 'use strict';
 // 封面加载调度：可见区域优先，视口下方一屏低优先级预取，并发有上限。纯逻辑（pick/next）与 DOM 解耦，便于测试。
 (function (root) {
-  const MAX_HIGH = 6;   // 同时在飞的高优先级（可见）请求数
-  const MAX_LOW = 2;    // 低优先级（预取）并发，仅在高优先级队列为空时放行
+  const MAX_HIGH = 10;  // 同时在飞的高优先级（可见）请求数
+  const MAX_LOW = 4;    // 低优先级（预取）并发
 
   // 纯函数：给定队列状态，返回下一个应启动的任务；没有则 null。
   // state: { high:[{id,top}], low:[{id,top}], inflightHigh, inflightLow }
@@ -66,7 +66,7 @@
       };
       task.cleanup = cleanup;
       img.addEventListener('load', done); img.addEventListener('error', done);
-      timer = win.setTimeout(done, 15000);
+      timer = win.setTimeout(done, 8000);
       img.decoding = 'async';
       img.src = img.dataset.src;
       delete img.dataset.src;
@@ -95,7 +95,7 @@
     // 两个观察器：可见区 → high；视口下方一屏 → low
     const vis = new win.IntersectionObserver(es => es.forEach(e => {
       if (e.isIntersecting) { enqueue(e.target, 'high'); vis.unobserve(e.target); near.unobserve(e.target); }
-    }), { rootMargin: '0px' });
+    }), { rootMargin: '240px 0px' });
     const near = new win.IntersectionObserver(es => es.forEach(e => {
       if (e.isIntersecting) enqueue(e.target, 'low');
     }), { rootMargin: '0px 0px ' + Math.round(win.innerHeight) + 'px 0px' });

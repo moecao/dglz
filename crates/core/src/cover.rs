@@ -18,8 +18,8 @@ use url::Url;
 const MEM_BYTES: usize = 48 * 1024 * 1024;
 const ONE_MAX: usize = 8 * 1024 * 1024;
 const DISK_BYTES: u64 = 256 * 1024 * 1024;
-const UPSTREAM_CONCURRENCY: usize = 12;
-const ATTEMPTS: u32 = 3;
+const UPSTREAM_CONCURRENCY: usize = 24;
+const ATTEMPTS: u32 = 2;
 const NEG_DEAD_TTL: Duration = Duration::from_secs(600); // 404/403/非图片：10 分钟内不再打上游
 const NEG_TRANSIENT_TTL: Duration = Duration::from_secs(30); // 超时/5xx：短负缓存防雪崩
 const NEG_MAX: usize = 4096;
@@ -186,6 +186,7 @@ async fn fetch_once(url: &Url, referer: &str) -> Result<Img, Fail> {
     let referer_hdr = if referer.is_empty() { url.origin().ascii_serialization() } else { referer.to_string() };
     let r = CLIENT
         .get(url.as_str())
+        .timeout(Duration::from_secs(6))
         .header("Accept", "image/*,*/*;q=0.8")
         .header("Referer", referer_hdr)
         .send()

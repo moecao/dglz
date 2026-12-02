@@ -418,17 +418,19 @@ function makeCard(item, opts = {}) {
     </div>
     <div class="caption"><strong title="${escapeHtml(title)}">${escapeHtml(title)}</strong><span title="${escapeHtml(sub)}">${escapeHtml(sub)}</span></div>
   `;
-  // 没有封面地址：占位图下直接显示片名，避免一排空白卡片
-  if (!coverSrc) {
-    const fbNoPic = card.querySelector('.poster-fallback');
-    if (fbNoPic && title) {
-      fbNoPic.classList.add('has-title');
+  const showFallbackTitle = () => {
+    const fb = card.querySelector('.poster-fallback');
+    if (fb) fb.style.display = '';
+    if (fb && title && !fb.classList.contains('has-title')) {
+      fb.classList.add('has-title');
       const t = document.createElement('span');
       t.className = 'fb-title';
       t.textContent = title;
-      fbNoPic.appendChild(t);
+      fb.appendChild(t);
     }
-  }
+  };
+  // 没有封面地址：占位图下直接显示片名，避免一排空白卡片
+  if (!coverSrc) showFallbackTitle();
   const image = card.querySelector('img');
   if (image) {
     const markLoaded = () => {
@@ -438,9 +440,21 @@ function makeCard(item, opts = {}) {
     };
     image.addEventListener('load', () => {
       markLoaded();
-      if (coverEntry && !coverEntry.dataURL) { coverEntry.img = image; storeCoverData(coverSrc, image); if (coverEntry.dataURL) coverEntry.img = null; }
+      if (coverEntry && !coverEntry.dataURL) {
+        coverEntry.img = image;
+        setTimeout(() => {
+          if (image.complete && image.naturalWidth > 0 && !coverEntry.dataURL) {
+            storeCoverData(coverSrc, image);
+            if (coverEntry.dataURL) coverEntry.img = null;
+          }
+        }, 60);
+      }
     });
-    image.addEventListener('error', () => { image.classList.remove('loaded'); image.removeAttribute('src'); });
+    image.addEventListener('error', () => {
+      image.classList.remove('loaded');
+      image.removeAttribute('src');
+      showFallbackTitle();
+    });
     if (image.complete && image.naturalWidth > 0) markLoaded();
     else if (image.dataset.src) coverQueue.register(image);
   }
@@ -522,7 +536,10 @@ function renderAggregateCards() {
   if (!S.aggregateItems.length) {
     grid.innerHTML = '<div class="empty" style="grid-column:1/-1"><p>该分类下暂时没有带封面的影片</p></div>';
   }
-  $('#aggregate-more-wrap').classList.toggle('hidden', !S.aggregateHasMore);
+  $('#aggregate-more-wrap').classList.toggle('hidden', !S.aggregateHasMore && (S.aggregatePage || 1) <= 1);
+  const aggPrev = $('#aggregate-prev');
+  if (aggPrev) aggPrev.classList.toggle('hidden', (S.aggregatePage || 1) <= 1);
+  updateNavBackBtn();
 }
 
 function renderAggregateChips() {
@@ -782,7 +799,10 @@ async function loadAggregateCategory(tid, page, append) {  if (S.aggregateLoadin
       S.aggregateLoading = false;
       setAggregateMoreLoading(false);
       $('#aggregate-more').disabled = false;
-      $('#aggregate-more-wrap').classList.toggle('hidden', !S.aggregateHasMore);
+      $('#aggregate-more-wrap').classList.toggle('hidden', !S.aggregateHasMore && (S.aggregatePage || 1) <= 1);
+  const aggPrev = $('#aggregate-prev');
+  if (aggPrev) aggPrev.classList.toggle('hidden', (S.aggregatePage || 1) <= 1);
+  updateNavBackBtn();
     }
   }
 }
@@ -821,7 +841,10 @@ function renderDoubanCards() {
   if (!S.doubanItems.length) {
     grid.innerHTML = '<div class="empty" style="grid-column:1/-1"><p>该分类下暂时没有豆瓣条目</p></div>';
   }
-  $('#douban-more-wrap').classList.toggle('hidden', !S.doubanHasMore);
+  $('#douban-more-wrap').classList.toggle('hidden', !S.doubanHasMore && (S.doubanPage || 1) <= 1);
+  const dbPrev = $('#douban-prev');
+  if (dbPrev) dbPrev.classList.toggle('hidden', (S.doubanPage || 1) <= 1);
+  updateNavBackBtn();
 }
 
 function renderDoubanChips(classes) {
@@ -1239,7 +1262,10 @@ async function loadCategory(tid, page, append) {
     }
   }
   $('#category-grid').appendChild(frag);
-  if (items.length) $('#category-more-wrap').classList.remove('hidden');
+  const catPrev = $('#category-prev');
+  if (catPrev) catPrev.classList.toggle('hidden', (S.currentPage || 1) <= 1);
+  if (items.length || (S.currentPage || 1) > 1) $('#category-more-wrap').classList.remove('hidden');
+  updateNavBackBtn();
   if (append) toast('已加载第 ' + page + ' 页');
 }
 
@@ -3161,6 +3187,59 @@ function bindSettings() {
 
 const pageScroll = {};
 
+function updateNavBackBtn() {
+  const btn = $('#nav-back-btn');
+  if (!btn) return;
+  const canBack = P.active || !!S.detail || !!S.searchKeyword || S.page !== 'home' || (S.currentPage || 1) > 1 || (S.aggregatePage || 1) > 1 || (S.doubanPage || 1) > 1;
+  btn.classList.toggle('hidden', !canBack);
+}
+
+function pushNavStep() {
+  try {
+    if (window.history && window.history.pushState) {
+      window.history.pushState({ syc: Date.now() }, '');
+    }
+  } catch (_) {}
+}
+
+function goBack() {
+  if (P.active) {
+    const openDrawer = ['#line-drawer', '#ep-drawer', '#cache-drawer'].find(sel => $(sel) && !$(sel).classList.contains('hidden'));
+    if (openDrawer) { $(openDrawer).classList.add('hidden'); return true; }
+    hidePlayer();
+    updateNavBackBtn();
+    return true;
+  }
+  if (S.detail) {
+    closeDetail();
+    updateNavBackBtn();
+    return true;
+  }
+  if (S.searchKeyword) {
+    clearSearch();
+    updateNavBackBtn();
+    return true;
+  }
+  if (S.page !== 'home') {
+    switchPage('home');
+    updateNavBackBtn();
+    return true;
+  }
+  if ((S.aggregatePage || 1) > 1 && S.aggregateTid) {
+    loadAggregateCategory(S.aggregateTid, S.aggregatePage - 1, false);
+    return true;
+  }
+  if ((S.doubanPage || 1) > 1 && S.doubanTid) {
+    loadDoubanCategory(S.doubanTid, S.doubanPage - 1, false);
+    return true;
+  }
+  if ((S.currentPage || 1) > 1 && S.currentTid) {
+    loadCategory(S.currentTid, S.currentPage - 1, false);
+    return true;
+  }
+  return false;
+}
+
 function switchPage(page) {
   const mainEl0 = document.querySelector('main');
   if (mainEl0 && S.page) pageScroll[S.page] = mainEl0.scrollTop;
@@ -3175,6 +3254,7 @@ function switchPage(page) {
   const mainEl1 = document.querySelector('main');
   if (mainEl1) mainEl1.scrollTop = pageScroll[page] || 0;
   updateBackTop(mainEl1?.scrollTop || 0);
+  updateNavBackBtn();
 }
 
 // ---------------------------------------------------------------- 返回顶部
@@ -3289,8 +3369,33 @@ function bindNav() {
     if (!S.currentTid) return;
     loadCategory(S.currentTid, S.currentPage + 1, true);
   });
+  $('#category-prev').addEventListener('click', () => {
+    if (!S.currentTid || (S.currentPage || 1) <= 1) return;
+    loadCategory(S.currentTid, S.currentPage - 1, false);
+    const mainEl = document.querySelector('main');
+    if (mainEl) mainEl.scrollTo({ top: 0, behavior: 'smooth' });
+  });
   $('#aggregate-more').addEventListener('click', () => {
     if (!S.aggregateLoading && S.aggregateHasMore) loadAggregateCategory(S.aggregateTid, S.aggregatePage + 1, true);
+  });
+  $('#aggregate-prev').addEventListener('click', () => {
+    if (!S.aggregateLoading && (S.aggregatePage || 1) > 1) {
+      loadAggregateCategory(S.aggregateTid, S.aggregatePage - 1, false);
+      const mainEl = document.querySelector('main');
+      if (mainEl) mainEl.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  });
+  $('#douban-prev').addEventListener('click', () => {
+    if (!S.doubanLoading && (S.doubanPage || 1) > 1) {
+      loadDoubanCategory(S.doubanTid, S.doubanPage - 1, false);
+      const mainEl = document.querySelector('main');
+      if (mainEl) mainEl.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  });
+  $('#nav-back-btn').addEventListener('click', () => { goBack(); });
+  $('#search-back-btn').addEventListener('click', () => { clearSearch(); updateNavBackBtn(); });
+  window.addEventListener('popstate', () => {
+    if (goBack()) pushNavStep();
   });
   // 分类芯片滚到底部自动加载下一页（与 mac 一致，无需手动点按钮）
   bindAutoLoadMore('aggregate-more-wrap', 'aggregate-more');
