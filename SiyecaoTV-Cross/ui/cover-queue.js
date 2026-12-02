@@ -22,26 +22,58 @@
 
   function create(doc, win) {
     const state = { high: [], low: [], inflightHigh: 0, inflightLow: 0 };
-    const pending = new Map(); // img -> {lane, entry}
+    const pending = new Map(); // img -> {lane, task}
+    const activeHigh = new Set();
+    const activeLow = new Set();
     let seq = 0;
     const topOf = img => { const r = img.getBoundingClientRect(); return r.top + win.scrollY; };
 
+    function prune() {
+      state.high = state.high.filter(t => t.img.isConnected && t.img.dataset.src);
+      state.low = state.low.filter(t => t.img.isConnected && t.img.dataset.src);
+      for (const task of Array.from(activeHigh)) {
+        if (!task.img.isConnected) task.cleanup();
+      }
+      for (const task of Array.from(activeLow)) {
+        if (!task.img.isConnected) task.cleanup();
+      }
+    }
+
     function start(lane, task) {
       const img = task.img;
+      pending.delete(img);
       if (!img.isConnected || !img.dataset.src) { pump(); return; }
+      const active = lane === 'high' ? activeHigh : activeLow;
       if (lane === 'high') state.inflightHigh++; else state.inflightLow++;
+      active.add(task);
+      let finished = false;
+      let timer = null;
+      const cleanup = () => {
+        if (finished) return;
+        finished = true;
+        active.delete(task);
+        if (timer) { win.clearTimeout(timer); timer = null; }
+        if (lane === 'high') state.inflightHigh = Math.max(0, state.inflightHigh - 1);
+        else state.inflightLow = Math.max(0, state.inflightLow - 1);
+        img.removeEventListener('load', done);
+        img.removeEventListener('error', done);
+        vis.unobserve(img);
+        near.unobserve(img);
+      };
       const done = () => {
-        if (lane === 'high') state.inflightHigh--; else state.inflightLow--;
-        img.removeEventListener('load', done); img.removeEventListener('error', done);
+        cleanup();
         pump();
       };
+      task.cleanup = cleanup;
       img.addEventListener('load', done); img.addEventListener('error', done);
+      timer = win.setTimeout(done, 15000);
       img.decoding = 'async';
       img.src = img.dataset.src;
       delete img.dataset.src;
     }
 
     function pump() {
+      prune();
       for (;;) {
         const n = next(state);
         if (!n) return;

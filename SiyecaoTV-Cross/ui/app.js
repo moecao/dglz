@@ -359,10 +359,14 @@ const coverQueue = SiQueue.create(document, window);
 function makeCard(item, opts = {}) {
   const card = document.createElement('div');
   card.className = 'card';
+  if (item && item.id) card.dataset.itemId = String(item.id);
   const title = opts.title || item.name || '';
   const sub = opts.sub != null ? opts.sub : [item.year, item.typeName, item.remarks].filter(Boolean).join(' · ');
   const badge = opts.badge || '';
   const pic = item.pic || '';
+  card._item = item;
+  card._opts = opts;
+  card._pic = pic;
   const coverSrc = pic ? coverUrl(pic, '', title) : '';
   // 已缓存的封面用 dataURL 同步赋值，首次渲染就带 loaded，避免占位图闪一下
   const coverEntry = coverSrc ? warmCover(coverSrc) : null;
@@ -370,8 +374,10 @@ function makeCard(item, opts = {}) {
   const coverLoaded = !!coverData || coverReady(coverEntry && coverEntry.img);
   const img = coverSrc
     ? (coverData
-        ? `<img src="${coverData}" alt="" class="loaded" decoding="async" />`
-        : `<img data-src="${escapeHtml(coverSrc)}" alt="" decoding="async" />`)
+        ? `<img src="${coverData}" crossorigin="anonymous" alt="" class="loaded" decoding="async" />`
+        : (coverLoaded
+            ? `<img src="${escapeHtml(coverSrc)}" crossorigin="anonymous" alt="" class="loaded" decoding="async" />`
+            : `<img data-src="${escapeHtml(coverSrc)}" crossorigin="anonymous" alt="" decoding="async" />`))
     : '';
   const progress = opts.progress != null
     ? `<div class="progress"><i style="width:${Math.min(100, Math.max(0, opts.progress))}%"></i></div>` : '';
@@ -420,12 +426,12 @@ function makeCard(item, opts = {}) {
     else if (image.dataset.src) coverQueue.register(image);
   }
   const removeBtn = card.querySelector('.remove');
-  if (removeBtn) removeBtn.addEventListener('click', e => { e.stopPropagation(); opts.onRemove(); });
+  if (removeBtn) removeBtn.addEventListener('click', e => { e.stopPropagation(); card._opts.onRemove && card._opts.onRemove(card._item); });
   const castBtn = card.querySelector('.cast-hover');
-  if (castBtn) castBtn.addEventListener('click', e => { e.stopPropagation(); opts.onCast(); });
+  if (castBtn) castBtn.addEventListener('click', e => { e.stopPropagation(); card._opts.onCast && card._opts.onCast(card._item); });
   const hover = card.querySelector('.play-hover');
-  if (hover) hover.addEventListener('click', e => { e.stopPropagation(); (opts.onPlay || opts.onClick)(); });
-  card.addEventListener('click', () => opts.onClick && opts.onClick());
+  if (hover) hover.addEventListener('click', e => { e.stopPropagation(); const fn = card._opts.onPlay || card._opts.onClick; fn && fn(card._item); });
+  card.addEventListener('click', () => card._opts.onClick && card._opts.onClick(card._item));
   // 悬停预取：停留 150ms 才触发，离开取消；每张卡片最多预取一次，后端自带去重与并发上限
   if (item && item.siteKey && item.vodId && !item.catalog && !item.doubanId && API.prefetchDetail) {
     let timer = null;
@@ -1242,6 +1248,49 @@ function renderContinue() {
 // ---------------------------------------------------------------- 搜索
 
 let searchProgressHandler = null;
+let searchRenderTimer = null;
+
+function renderSearchGrid(container, items) {
+  const existing = new Map();
+  for (const el of container.querySelectorAll('.card[data-item-id]')) {
+    existing.set(el.dataset.itemId, el);
+  }
+  const opts = searchCardOptions();
+  const frag = document.createDocumentFragment();
+  for (const item of items) {
+    const id = item && item.id ? String(item.id) : '';
+    const pic = item.pic || '';
+    const card = id ? existing.get(id) : null;
+    const title = item.name || '';
+    const sub = opts.subOf(item);
+    const badge = opts.badgeOf(item);
+    if (card && card._pic === pic) {
+      card._item = item;
+      card._opts = {
+        onClick: it => opts.onClick(it),
+        onPlay: it => opts.onPlay(it),
+        onCast: it => opts.onCast(it)
+      };
+      const badgeEl = card.querySelector('.badge');
+      if (badgeEl) badgeEl.textContent = badge;
+      const strongEl = card.querySelector('.caption strong');
+      if (strongEl) { strongEl.textContent = title; strongEl.title = title; }
+      const subEl = card.querySelector('.caption span');
+      if (subEl) { subEl.textContent = sub; subEl.title = sub; }
+      frag.appendChild(card);
+    } else {
+      frag.appendChild(makeCard(item, {
+        title,
+        sub,
+        badge,
+        onClick: it => opts.onClick(it),
+        onPlay: it => opts.onPlay(it),
+        onCast: it => opts.onCast(it)
+      }));
+    }
+  }
+  container.replaceChildren(frag);
+}
 
 function onSearchProgress(data) {
   if (S.searchToken === 0 || S.page !== 'home') return;
@@ -1251,7 +1300,14 @@ function onSearchProgress(data) {
     '已搜索 ' + (p.done || 0) + '/' + (p.total || 0) + ' 个站点' + (p.found ? ' · ' + p.found + ' 个结果' : '');
   if (p.items && p.items.length) {
     S.searchItems = p.items;
-    renderGrid($('#search-grid'), p.items, searchCardOptions());
+    if (!searchRenderTimer) {
+      const token = S.searchToken;
+      searchRenderTimer = setTimeout(() => {
+        searchRenderTimer = null;
+        if (token !== S.searchToken || S.page !== 'home' || !S.searchKeyword) return;
+        renderSearchGrid($('#search-grid'), S.searchItems);
+      }, 220);
+    }
   }
 }
 
@@ -1269,6 +1325,7 @@ async function doSearch(keyword) {
   const kw = String(keyword || '').trim();
   if (!kw) return;
   S.searchToken++;
+  if (searchRenderTimer) { clearTimeout(searchRenderTimer); searchRenderTimer = null; }
   const token = S.searchToken;
   S.searchKeyword = kw;
   S.page = 'home';
@@ -1292,14 +1349,15 @@ async function doSearch(keyword) {
   S.searchItems = [];
   const r = await API.searchAll(kw);
   if (token !== S.searchToken) return;
-  $('#search-grid').innerHTML = '';
+  if (searchRenderTimer) { clearTimeout(searchRenderTimer); searchRenderTimer = null; }
   if (!r.ok) {
+    $('#search-grid').innerHTML = '';
     $('#search-progress').textContent = '搜索失败';
     toast(r.error || '搜索失败');
     return;
   }
   S.searchItems = r.items || [];
-  renderGrid($('#search-grid'), S.searchItems, searchCardOptions());
+  renderSearchGrid($('#search-grid'), S.searchItems);
   $('#search-progress').textContent = '共 ' + S.searchItems.length + ' 部结果';
   if (!S.searchItems.length) $('#search-empty').classList.remove('hidden');
 }

@@ -20,7 +20,67 @@ pub fn cancel() -> Value {
     json!({ "ok": true })
 }
 
+#[allow(dead_code)]
 pub fn build_items(found: &[Value]) -> Vec<Value> {
+    build_items_for(found, "")
+}
+
+fn is_http_pic(p: &str) -> bool {
+    let t = p.trim();
+    t.starts_with("http://") || t.starts_with("https://") || t.starts_with("//")
+}
+
+fn relevance_key(item: &Value, kw: &str) -> (u8, u8, usize, usize, std::cmp::Reverse<usize>, usize, i64, String) {
+    let raw_name = sv(&item["name"]);
+    let raw_lower = raw_name.trim().to_lowercase();
+    let q_lower = kw.trim().to_lowercase();
+    let item_norm = names::normalize_name(&raw_name, false);
+    let q_norm = names::normalize_name(kw, false);
+    let item_no_season = matching::strip_season(&item_norm);
+    let sources_len = item["sources"].as_array().map(|a| a.len()).unwrap_or(0);
+    let speed_ms = item["speedMs"].as_i64().unwrap_or(i64::MAX);
+
+    if q_lower.is_empty() && q_norm.is_empty() {
+        return (0, 0, 0, 0, std::cmp::Reverse(sources_len), 0, speed_ms, raw_name);
+    }
+
+    let commentary_penalty = if names::is_commentary(&raw_name) && !names::is_commentary(kw) { 1 } else { 0 };
+
+    let (tier, match_pos, unmatched_tokens) = if raw_lower == q_lower || (!q_norm.is_empty() && item_norm == q_norm) {
+        (0u8, 0usize, 0usize)
+    } else if !q_norm.is_empty() && item_no_season == q_norm {
+        (1, 0, 0)
+    } else if (!q_norm.is_empty() && item_norm.starts_with(&q_norm)) || (!q_lower.is_empty() && raw_lower.starts_with(&q_lower)) {
+        (2, 0, 0)
+    } else if let Some(pos) = (!q_norm.is_empty()).then(|| item_norm.find(&q_norm)).flatten() {
+        (3, pos, 0)
+    } else if let Some(pos) = (!q_lower.is_empty()).then(|| raw_lower.find(&q_lower)).flatten() {
+        (3, pos, 0)
+    } else {
+        let tokens: Vec<&str> = q_lower.split_whitespace().filter(|t| !t.is_empty()).collect();
+        if tokens.len() > 1 {
+            let matched = tokens.iter().filter(|t| raw_lower.contains(**t)).count();
+            if matched > 0 {
+                (4, 0, tokens.len() - matched)
+            } else {
+                (5, usize::MAX, tokens.len())
+            }
+        } else {
+            let q_chars: Vec<char> = q_norm.chars().collect();
+            let matched = q_chars.iter().filter(|c| item_norm.contains(**c)).count();
+            if matched > 0 && !q_chars.is_empty() {
+                (4, 0, q_chars.len() - matched)
+            } else {
+                (5, usize::MAX, q_chars.len())
+            }
+        }
+    };
+
+    let len_diff = item_norm.chars().count().abs_diff(q_norm.chars().count());
+    (tier, commentary_penalty, match_pos, unmatched_tokens, std::cmp::Reverse(sources_len), len_diff, speed_ms, raw_name)
+}
+
+pub fn build_items_for(found: &[Value], keyword: &str) -> Vec<Value> {
     let mut order: Vec<String> = Vec::new();
     let mut map: HashMap<String, Vec<Value>> = HashMap::new();
     for f in found {
@@ -44,7 +104,12 @@ pub fn build_items(found: &[Value]) -> Vec<Value> {
             .cloned()
             .collect();
         let first = match videos.first() { Some(f) => f, None => continue };
-        let pic = videos.iter().map(|v| sv(&v["pic"])).find(|p| !p.is_empty()).unwrap_or_default();
+        let pic = videos
+            .iter()
+            .map(|v| sv(&v["pic"]))
+            .find(|p| is_http_pic(p))
+            .or_else(|| videos.iter().map(|v| sv(&v["pic"])).find(|p| !p.trim().is_empty()))
+            .unwrap_or_default();
         items.push(json!({
             "id": format!("agg-{}", key),
             "name": first["name"], "pic": pic,
@@ -53,7 +118,11 @@ pub fn build_items(found: &[Value]) -> Vec<Value> {
             "sources": videos, "speedMs": list[0]["speedMs"]
         }));
     }
-    items.sort_by(|a, b| sv(&a["name"]).cmp(&sv(&b["name"])));
+    if keyword.trim().is_empty() {
+        items.sort_by(|a, b| sv(&a["name"]).cmp(&sv(&b["name"])));
+    } else {
+        items.sort_by_key(|item| relevance_key(item, keyword));
+    }
     items
 }
 
@@ -119,14 +188,14 @@ async fn run_search(app: Option<&AppHandle>, keyword: &str, track: bool) -> Vec<
             }
         }
         if let Some(app) = app {
-            let items = build_items(&found);
+            let items = build_items_for(&found, kw);
             let _ = app.emit("search:progress", json!({ "done": done, "total": total, "found": found.len(), "items": items }));
         }
     }
     if track && GENERATION.load(Ordering::SeqCst) != gen {
         return vec![];
     }
-    build_items(&found)
+    build_items_for(&found, kw)
 }
 
 /// 详情聚合用：每个站点取严格同名，其次模糊同名的一条
@@ -193,5 +262,24 @@ mod tests {
         let before = GENERATION.load(Ordering::SeqCst);
         cancel();
         assert!(GENERATION.load(Ordering::SeqCst) > before);
+    }
+
+    #[test]
+    fn relevance_ranks_exact_prefix_contains_and_sources() {
+        let found = vec![
+            v("007：无暇赴死", "a", "1", 50, "https://a/1.jpg"),
+            v("某电影解说 流浪地球", "a", "2", 60, "https://a/2.jpg"),
+            v("大话流浪地球前传", "a", "3", 70, "https://a/3.jpg"),
+            v("流浪地球2", "a", "4", 80, "https://a/4.jpg"),
+            v("流浪地球", "a", "5", 200, "https://a/5.jpg"),
+            v("流浪地球", "b", "6", 150, "https://b/6.jpg"),
+        ];
+        let items = build_items_for(&found, "流浪地球");
+        let names: Vec<String> = items.iter().map(|i| sv(&i["name"])).collect();
+        assert_eq!(names[0], "流浪地球");
+        assert_eq!(names[1], "流浪地球2");
+        assert_eq!(names[2], "大话流浪地球前传");
+        assert_eq!(names[3], "某电影解说 流浪地球");
+        assert_eq!(names[4], "007：无暇赴死");
     }
 }
