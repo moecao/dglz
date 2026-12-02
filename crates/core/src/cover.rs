@@ -24,7 +24,7 @@ const NEG_DEAD_TTL: Duration = Duration::from_secs(600); // 404/403/非图片：
 const NEG_TRANSIENT_TTL: Duration = Duration::from_secs(30); // 超时/5xx：短负缓存防雪崩
 const NEG_MAX: usize = 4096;
 
-type Img = Arc<(Vec<u8>, &'static str)>;
+type Img = Arc<(Arc<Vec<u8>>, &'static str)>;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fail {
@@ -164,7 +164,7 @@ async fn disk_get(k: &str) -> Option<Img> {
     let p = DIR.get()?.join(k);
     let b = tokio::fs::read(&p).await.ok()?;
     match sniff(&b) {
-        Some(ct) => Some(Arc::new((b, ct))),
+        Some(ct) => Some(Arc::new((Arc::new(b), ct))),
         None => {
             let _ = tokio::fs::remove_file(&p).await; // 损坏的缓存文件
             None
@@ -213,7 +213,7 @@ async fn fetch_once(url: &Url, referer: &str) -> Result<Img, Fail> {
         return Err(Fail::Transient);
     }
     let ct = sniff(&buf).ok_or(Fail::Dead)?;
-    Ok(Arc::new((buf, ct)))
+    Ok(Arc::new((Arc::new(buf), ct)))
 }
 
 /// 内网/非法目标、4xx、非图片 = Dead（不重试）；超时/连接失败/429/5xx = Transient（抖动退避重试）
@@ -376,7 +376,7 @@ pub async fn serve(req: Request<Vec<u8>>) -> Response<Vec<u8>> {
             if hit {
                 return reply(StatusCode::NOT_MODIFIED, img.1, Vec::new(), "public, max-age=86400", Some(&etag));
             }
-            reply(StatusCode::OK, img.1, img.0.clone(), "public, max-age=86400", Some(&etag))
+            reply(StatusCode::OK, img.1, img.0.as_ref().clone(), "public, max-age=86400", Some(&etag))
         }
         // 彻底失败：200 + 本地 SVG，<img 永不触发 onerror；短缓存便于上游恢复后重试
         None => reply(StatusCode::OK, "image/svg+xml", placeholder_svg(&title), "public, max-age=60", None),
@@ -425,7 +425,7 @@ mod tests {
         let target = "https://img.test.invalid/etag-case.png";
         let k = key_of(target, "");
         let png: Vec<u8> = b"\x89PNG\r\n\x1a\nxxxxxxxx".to_vec();
-        mem_put(&k, Arc::new((png.clone(), "image/png")));
+        mem_put(&k, Arc::new((Arc::new(png.clone()), "image/png")));
         let enc: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
         let uri = format!("cover://localhost/?url={}", enc);
         let r1 = serve(Request::builder().uri(&uri).body(Vec::new()).unwrap()).await;

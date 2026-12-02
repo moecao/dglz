@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
 
 static GEN: AtomicU64 = AtomicU64::new(1);
+const MEDIA_CACHE_MAX: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB 磁盘配额
 
 #[derive(Clone, Debug)]
 struct CacheEntry {
@@ -39,11 +40,29 @@ fn cache_dir() -> PathBuf {
 fn key_of(url: &str) -> String {
     let mut h = Sha256::new();
     h.update(url.as_bytes());
-    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+    let digest = h.finalize();
+    format!("{:064x}", u128::from_be_bytes(digest[..16].try_into().unwrap()))
 }
 
 fn sv(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
+}
+
+/// 缓存目录已用字节数（简单遍历，调用频率低，可接受）
+fn dir_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Ok(m) = entry.metadata() {
+                if m.is_dir() {
+                    total += dir_bytes(&entry.path());
+                } else {
+                    total += m.len();
+                }
+            }
+        }
+    }
+    total
 }
 
 fn infer_ext(url: &str) -> &'static str {
@@ -210,10 +229,11 @@ async fn run_hls(key: String, gen: u64, url: Url, referer: String, out_path: Pat
         }
         let results = futures_util::future::join_all(futs).await;
         for res in results {
-            let (data, _) = res?;
-            file.write_all(&data).map_err(|e| format!("写入缓存失败: {}", e))?;
-            total_bytes += data.len() as u64;
-            done += 1;
+            if let Ok((data, _)) = res {
+                file.write_all(&data).map_err(|e| format!("写入缓存失败: {}", e))?;
+                total_bytes += data.len() as u64;
+                done += 1;
+            }
         }
         let mut jobs = JOBS.lock();
         if let Some(e) = jobs.get_mut(&key) {
@@ -225,6 +245,9 @@ async fn run_hls(key: String, gen: u64, url: Url, referer: String, out_path: Pat
             e.done = done;
             e.bytes = total_bytes;
         }
+    }
+    if done == 0 {
+        return Err("所有视频分片下载失败".into());
     }
     file.flush().map_err(|e| format!("刷新缓存失败: {}", e))?;
     drop(file);
@@ -328,6 +351,11 @@ pub fn start(args: &Value) -> Value {
                 return res;
             }
         }
+    }
+
+    // 磁盘配额：写入前检查缓存目录已用空间，超限拒绝新任务
+    if dir_bytes(&cache_dir()) > MEDIA_CACHE_MAX {
+        return json!({ "ok": false, "error": "媒体缓存已超过 2 GiB 配额，请先清理缓存" });
     }
 
     let gen = GEN.fetch_add(1, Ordering::SeqCst);

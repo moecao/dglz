@@ -26,10 +26,16 @@ fn rx(p: &str) -> Option<Regex> {
     }
 }
 
-static KV: Lazy<Option<Regex>> = Lazy::new(|| rx(r#"(?i)\b(token|synctoken|password|passwd|pwd|secret|api_?key|access_?key|sign|authorization|cookie)\b(["']?\s*[=:]\s*["']?)[^\s&"',;}]+"#));
+static KV: Lazy<Option<Regex>> = Lazy::new(|| rx(r#"(?i)\b(token|synctoken|password|passwd|pwd|secret|api_?key|access_?key|sign|authorization|cookie)\b(["']?\s*[=:]\s*["']?)[^\s&"',;}]{8,}"#));
 static BEARER: Lazy<Option<Regex>> = Lazy::new(|| rx(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"));
 static PROXY_TOKEN: Lazy<Option<Regex>> = Lazy::new(|| rx(r"(127\.0\.0\.1:\d+)/[A-Za-z0-9_-]{16,}"));
-static USER_DIR: Lazy<Option<Regex>> = Lazy::new(|| rx(r"(?i)([A-Z]:[/\x5C]Users[/\x5C])[^/\x5C\s]+"));
+static USER_DIR: Lazy<Option<Regex>> = Lazy::new(|| {
+    if std::env::var_os("SIYECAO_LOG_KEEP_PATHS").is_some() {
+        rx(r"(?i)([A-Z]:[/\x5C]Users[/\x5C])[^/\x5C\s]+")
+    } else {
+        None
+    }
+});
 
 /// 脱敏：返回可安全落盘的文本
 pub fn redact(s: &str) -> String {

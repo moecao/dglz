@@ -185,15 +185,19 @@ pub fn data_dir() -> PathBuf {
 }
 
 static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 防抖落盘的单写盘任务标记：同一时刻只允许一个写盘线程在跑，避免多个线程并发写盘。
+static PERSISTER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 防抖落盘：300ms 内的多次保存合并为一次写盘（播放进度频繁更新时避免整份 JSON 反复写）。
 fn schedule_persist() {
     use std::sync::atomic::Ordering;
     if DIRTY.swap(true, Ordering::AcqRel) { return; }
+    if PERSISTER_RUNNING.swap(true, Ordering::AcqRel) { return; }
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_millis(300));
         DIRTY.store(false, Ordering::Release);
         persist();
+        PERSISTER_RUNNING.store(false, Ordering::Release);
     });
 }
 

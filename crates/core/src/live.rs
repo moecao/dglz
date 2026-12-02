@@ -4,7 +4,7 @@ use crate::{http, state};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const LIVE_MIRRORS: [&str; 9] = [
     "https://live.zbds.top/tv/iptv4.txt",
@@ -23,12 +23,13 @@ static GROUP_TITLE: Lazy<Regex> = Lazy::new(|| crate::logx::re(r#"group-title="(
 #[derive(Default)]
 struct Builder {
     order: Vec<String>,
+    seen: HashSet<String>,
     map: HashMap<String, Vec<(String, Vec<String>)>>,
 }
 
 impl Builder {
     fn touch(&mut self, group: &str) {
-        if !self.order.iter().any(|g| g == group) {
+        if self.seen.insert(group.to_string()) {
             self.order.push(group.to_string());
         }
     }
@@ -36,13 +37,12 @@ impl Builder {
     fn append(&mut self, name: &str, url: &str, group: &str) {
         self.touch(group);
         let list = self.map.entry(group.to_string()).or_default();
-        match list.iter_mut().find(|c| c.0 == name) {
-            Some(c) => {
-                if !c.1.iter().any(|l| l == url) {
-                    c.1.push(url.to_string());
-                }
+        if let Some(c) = list.iter_mut().find(|c| c.0 == name) {
+            if !c.1.contains(&url.to_string()) {
+                c.1.push(url.to_string());
             }
-            None => list.push((name.to_string(), vec![url.to_string()])),
+        } else {
+            list.push((name.to_string(), vec![url.to_string()]));
         }
     }
 

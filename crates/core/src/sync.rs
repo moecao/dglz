@@ -58,7 +58,10 @@ fn n(v: &Value) -> i64 {
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_else(|e| {
+        log::warn!("[sync] 系统时钟回拨或未初始化: {}", e);
+        0
+    })
 }
 
 fn token() -> String {
@@ -97,7 +100,8 @@ pub fn favorite_to_record(f: &Value) -> Value {
 }
 
 pub fn dedupe_favorites(list: &[Value]) -> Vec<Value> {
-    let mut order: Vec<String> = vec![];
+    // 单 HashMap 保序（插入序即输出序），避免 order Vec 与 map 双份存储；
+    // 更新判定用严格大于（>），同时间戳保留先出现的记录，不再 O(n²) 遍历。
     let mut map: HashMap<String, Value> = HashMap::new();
     for f in list {
         if f.is_null() { continue; }
@@ -106,12 +110,12 @@ pub fn dedupe_favorites(list: &[Value]) -> Vec<Value> {
         if key.is_empty() { key = s(&f["name"]); }
         if key.is_empty() { continue; }
         match map.get(&key) {
-            Some(prev) if n(&f["updatedAt"]) <= n(&prev["updatedAt"]) => {}
-            Some(_) => { map.insert(key, f.clone()); }
-            None => { order.push(key.clone()); map.insert(key, f.clone()); }
+            Some(prev) if n(&f["updatedAt"]) > n(&prev["updatedAt"]) => { map.insert(key, f.clone()); }
+            Some(_) => {}
+            None => { map.insert(key, f.clone()); }
         }
     }
-    let mut out: Vec<Value> = order.into_iter().filter_map(|k| map.remove(&k)).collect();
+    let mut out: Vec<Value> = map.into_values().collect();
     out.sort_by_key(|f| std::cmp::Reverse(n(&f["updatedAt"])));
     out
 }
@@ -148,15 +152,21 @@ pub fn merge_records(history: &[Value], favorites: &[Value], records: &[Value]) 
         list.retain(|h| !deleted.contains(&record_id(&s(&h["video"]["siteKey"]), &s(&h["video"]["vodId"]))));
         merged += (before - list.len()) as i64;
     }
+    // 预建 record_id → 索引 的 HashMap，循环内 O(1) 查找，取代每条云端记录对 list.iter().position 线性扫描。
+    let mut list_idx: HashMap<String, usize> = HashMap::new();
+    for (i, h) in list.iter().enumerate() {
+        list_idx.insert(record_id(&s(&h["video"]["siteKey"]), &s(&h["video"]["vodId"])), i);
+    }
     for r in &hist_r {
         if r["deleted"].as_bool() == Some(true) { continue; }
         let (site, vod) = (s(&r["siteKey"]), s(&r["vodId"]));
         if site.is_empty() || vod.is_empty() { continue; }
         let pos = (n(&r["position"]) as f64 / 1000.0).round() as i64;
         let updated = n(&r["updatedAt"]);
-        let idx = list.iter().position(|h| s(&h["video"]["siteKey"]) == site && s(&h["video"]["vodId"]) == vod);
+        let key = record_id(&site, &vod);
+        let idx = list_idx.get(&key);
         match idx {
-            Some(i) => {
+            Some(&i) => {
                 if updated <= n(&list[i]["updatedAt"]) { continue; }
                 let cur = &mut list[i];
                 if !s(&r["flag"]).is_empty() {
@@ -171,13 +181,15 @@ pub fn merge_records(history: &[Value], favorites: &[Value], records: &[Value]) 
                 merged += 1;
             }
             None => {
+                let new_id = record_id(&site, &vod);
                 list.push(json!({
-                    "id": record_id(&site, &vod), "name": s(&r["name"]), "pic": s(&r["pic"]),
+                    "id": new_id, "name": s(&r["name"]), "pic": s(&r["pic"]),
                     "video": { "name": s(&r["name"]), "pic": s(&r["pic"]), "siteKey": site, "siteName": s(&r["siteName"]), "vodId": vod },
                     "lineId": "", "lineName": s(&r["siteName"]), "lineFlag": s(&r["flag"]),
                     "epIndex": n(&r["episodeIndex"]), "epName": s(&r["episodeRemarks"]), "epUrl": "",
                     "position": pos, "duration": 0, "updatedAt": if updated == 0 { now_ms() } else { updated }
                 }));
+                list_idx.insert(key, list.len() - 1);
                 merged += 1;
             }
         }
@@ -185,6 +197,11 @@ pub fn merge_records(history: &[Value], favorites: &[Value], records: &[Value]) 
     let mut fav = favorites.to_vec();
     let mut fav_merged = 0;
     if !fav_r.is_empty() {
+        // 预建 favorite_record_id → 索引 的 HashMap，循环内 O(1) 查找，避免每条云端记录线性扫描。
+        let mut fav_idx: HashMap<String, usize> = HashMap::new();
+        for (i, f) in fav.iter().enumerate() {
+            fav_idx.insert(favorite_record_id(f), i);
+        }
         let mut tombs: HashMap<String, i64> = HashMap::new();
         let mut latest: Vec<(String, &Value)> = vec![];
         for r in &fav_r {
@@ -202,10 +219,15 @@ pub fn merge_records(history: &[Value], favorites: &[Value], records: &[Value]) 
             }
         }
         for (id, ts) in &tombs {
-            if let Some(i) = fav.iter().position(|f| favorite_record_id(f) == *id) {
+            if let Some(&i) = fav_idx.get(id) {
                 if n(&fav[i]["updatedAt"]) > *ts { continue; }
                 fav.remove(i);
                 fav_merged += 1;
+                // remove 后索引失效：从后往前移除并重建受影响区间，或直接整体重建（fav 规模小）
+                fav_idx.clear();
+                for (i, f) in fav.iter().enumerate() {
+                    fav_idx.insert(favorite_record_id(f), i);
+                }
             }
         }
         for (id, r) in latest {
@@ -213,8 +235,8 @@ pub fn merge_records(history: &[Value], favorites: &[Value], records: &[Value]) 
             let src = if !s(&r["siteKey"]).is_empty() && !s(&r["vodId"]).is_empty() {
                 json!([{ "name": s(&r["name"]), "pic": s(&r["pic"]), "siteKey": s(&r["siteKey"]), "siteName": s(&r["siteName"]), "vodId": s(&r["vodId"]) }])
             } else { Value::Null };
-            match fav.iter().position(|f| favorite_record_id(f) == id) {
-                Some(i) => {
+            match fav_idx.get(&id) {
+                Some(&i) => {
                     if ts <= n(&fav[i]["updatedAt"]) { continue; }
                     if !s(&r["name"]).is_empty() { fav[i]["name"] = r["name"].clone(); }
                     if !s(&r["pic"]).is_empty() { fav[i]["pic"] = r["pic"].clone(); }
@@ -232,7 +254,7 @@ pub fn merge_records(history: &[Value], favorites: &[Value], records: &[Value]) 
                 }
             }
         }
-        if fav_merged > 0 { fav.sort_by_key(|f| std::cmp::Reverse(n(&f["updatedAt"]))); }
+        if fav_merged > 0 { fav.sort_by_key(|f| std::cmp::Reverse(n(&f["updatedAt"]))); fav_idx.clear(); for (i, f) in fav.iter().enumerate() { fav_idx.insert(favorite_record_id(f), i); } }
     }
     let before = favorites.len();
     let fav = dedupe_favorites(&fav);
@@ -376,6 +398,8 @@ pub fn ipc_state_set(patch: &Value) -> Value {
     let mut p = patch.clone();
     if let Some(f) = patch["favorites"].as_array() { p["favorites"] = json!(dedupe_favorites(f)); }
     let st = state::save(&p);
+    // 防抖竞态：save 后先 bump 代数，保证最后一次 save 必触发一次独立上传。
+    UPLOAD_GEN.fetch_add(1, Ordering::SeqCst);
     if p["history"].is_array() { schedule_upload(); }
     if let Some(after) = p["favorites"].as_array() {
         let next: HashSet<String> = after.iter().map(favorite_record_id).collect();

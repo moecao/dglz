@@ -98,7 +98,7 @@ fn results(v: &Value) -> Vec<Value> {
 }
 
 async fn pick_cid_by_page(bvid: &str, target_ep: i64, title_match: bool) -> Option<i64> {
-    let url = format!("https://api.bilibili.com/x/player/pagelist?bvid={}", bvid);
+    let url = format!("https://api.bilibili.com/x/player/pagelist?bvid={}", crate::parse::encode_component(bvid));
     let obj = http::fetch_json(&url, &headers()).await.ok()?;
     let pages = obj["data"].as_array()?.clone();
     if pages.is_empty() {
@@ -179,7 +179,7 @@ async fn bangumi_cid(title: &str, target_ep: i64) -> Option<i64> {
         }
         i["season_id"].as_i64().map(|s| s.to_string())
     })?;
-    let obj = http::fetch_json(&format!("https://api.bilibili.com/pgc/view/web/season?season_id={}", season), &headers()).await.ok()?;
+    let obj = http::fetch_json(&format!("https://api.bilibili.com/pgc/view/web/season?season_id={}", crate::parse::encode_component(&season)), &headers()).await.ok()?;
     let eps = obj["result"]["episodes"].as_array()?.clone();
     if eps.is_empty() {
         return None;
@@ -211,7 +211,7 @@ pub async fn fetch(title: &str, episode: &str) -> Vec<Value> {
     };
     let mut o = headers();
     o.timeout_secs = 12;
-    match http::fetch_text(&format!("https://api.bilibili.com/x/v1/dm/list.so?oid={}", cid), &o).await {
+    match http::fetch_text(&format!("https://api.bilibili.com/x/v1/dm/list.so?oid={}", crate::parse::encode_component(&cid.to_string())), &o).await {
         Ok(xml) => parse_xml(&xml),
         Err(_) => vec![],
     }

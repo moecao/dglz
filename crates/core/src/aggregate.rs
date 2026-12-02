@@ -98,6 +98,17 @@ pub fn is_base_section(name: &str) -> bool {
     BASE_SECTION_NAMES.contains(&name.trim())
 }
 
+/// 兜底分支用：名称命中基础分类，或 tid 为 CMS 约定数字基础分类（1=电影、2=剧集）；
+/// 名称退化为 tid（查不到真实分类名）时按 tid 判定。
+fn is_base_like(name: &str, tid: &str) -> bool {
+    if is_base_section(name) { return true; }
+    let t = tid.trim();
+    let n = name.trim();
+    if t == "1" && (R_MOVIE.is_match(n) || n == t) { return true; }
+    if t == "2" && (R_TV.is_match(n) || n == t) { return true; }
+    false
+}
+
 /// #17：把「优先分类（父分类）」与「叶子分类」交错排列，保证前 N 个探测目标里一定含叶子分类。
 /// 泛型实现便于纯函数测试，不依赖网络或 cms::Class。
 fn interleave_preferred_leaves<T>(preferred: Vec<T>, leaves: Vec<T>) -> Vec<T> {
@@ -235,8 +246,14 @@ pub async fn sections() -> Result<Vec<Section>, String> {
     }
     let result = discover(&sites).await;
     if result.is_empty() { return Err("聚合配置源没有返回可用分类".into()); }
-    let mut c = CACHE.lock();
-    if c.signature == sig { c.full = Some(result.clone()); }
+    // double-checked locking 第二段：discover 期间缓存可能被并发调用写入；
+    // 仅在 signature 未变且 full 仍为 None 时写入，避免并发首启双倍请求。
+    {
+        let mut c = CACHE.lock();
+        if c.signature == sig && c.full.is_none() {
+            c.full = Some(result.clone());
+        }
+    }
     Ok(result)
 }
 
@@ -303,10 +320,6 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
                 insert_dedup(&mut loose, &mut loose_idx, v);
             }
         }
-        if hk_section {
-            list.sort_by_key(|v| if names::has_cantonese(v) { 0u8 } else { 1u8 });
-            loose.sort_by_key(|v| if names::has_cantonese(v) { 0u8 } else { 1u8 });
-        }
         if list.len() >= 20 { break; }
     }
     // 电影分类不用剧集兜底；其余基础分类不足 6 条时用同类目宽松结果补到 30
@@ -354,9 +367,11 @@ pub async fn category(tid: &str, page: i64) -> Result<Vec<Value>, String> {
             let qs = q.lock().clone();
             if let Some(qsec) = qs.iter().find(|s| s.type_id == tid) {
                 if !qsec.sources.is_empty() {
+                    let full = sections().await?;
+                    let type_name = full.iter().find(|s| s.type_id == tid).map(|s| s.type_name.clone()).unwrap_or_else(|| tid.to_string());
                     let mut merged = section.as_ref().map(|s| s.sources.clone()).unwrap_or_default();
                     for src in &qsec.sources { if !merged.contains(src) { merged.push(src.clone()); } }
-                    let retried = category_section(&Section { type_id: tid.into(), type_name: tid.into(), sources: merged }, page, 7000).await;
+                    let retried = category_section(&Section { type_id: tid.into(), type_name, sources: merged }, page, 7000).await;
                     if retried.len() > list.len() { list = retried; }
                 }
             }
@@ -364,7 +379,8 @@ pub async fn category(tid: &str, page: i64) -> Result<Vec<Value>, String> {
     }
     // 父分类（电影/电视剧）在不少站点是空的：用同类型子分类的来源补数据
     let kind = names::aggregate_base_kind(tid, "");
-    if list.len() < 6 && kind != 0 && is_base_section(tid) {
+    let base_name = section.as_ref().map(|s| s.type_name.as_str()).unwrap_or(tid);
+    if list.len() < 6 && kind != 0 && is_base_like(base_name, tid) {
         let full = sections().await?;
         let mut srcs: Vec<(String, String)> = Vec::new();
         for sec in full.iter() {
@@ -465,6 +481,7 @@ pub async fn quick_home() -> Result<Value, String> {
     let mut rest = sites.into_iter();
     let mut guard = ProbeGuard(Vec::new());
     for (wave, size) in [6usize, 12, 12].into_iter().enumerate() {
+        if wave >= 2 { break; } // 显式波次上限：最多 3 波
         let batch: Vec<Site> = rest.by_ref().take(size).collect();
         if batch.is_empty() { break; }
         if wave > 0 && fallback.lock().is_some() { break; }

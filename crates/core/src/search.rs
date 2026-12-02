@@ -82,8 +82,9 @@ fn relevance_key(item: &Value, kw: &str) -> (u8, u8, usize, usize, std::cmp::Rev
 
 pub fn build_items_for(found: &[Value], keyword: &str) -> Vec<Value> {
     let mut order: Vec<String> = Vec::new();
-    let mut map: HashMap<String, Vec<Value>> = HashMap::new();
-    for f in found {
+    // 分组阶段只存索引（usize），避免对每个分组全量 clone 整个 Value
+    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, f) in found.iter().enumerate() {
         let mut key = names::normalize_name(&sv(&f["name"]), false);
         if key.is_empty() {
             key = format!("{}#{}", sv(&f["siteKey"]), sv(&f["vodId"]));
@@ -91,17 +92,17 @@ pub fn build_items_for(found: &[Value], keyword: &str) -> Vec<Value> {
         if !map.contains_key(&key) {
             order.push(key.clone());
         }
-        map.entry(key).or_default().push(f.clone());
+        map.entry(key).or_default().push(i);
     }
     let mut items = Vec::new();
     for key in order {
         let mut list = map.remove(&key).unwrap_or_default();
-        list.sort_by_key(|v| v["speedMs"].as_i64().unwrap_or(0)); // 稳定排序
+        list.sort_by_key(|&i| found[i]["speedMs"].as_i64().unwrap_or(0)); // 稳定排序
         let mut seen = HashSet::new();
-        let videos: Vec<Value> = list
+        let videos: Vec<&Value> = list
             .iter()
-            .filter(|v| seen.insert(format!("{}#{}", sv(&v["siteKey"]), sv(&v["vodId"]))))
-            .cloned()
+            .filter(|&&i| seen.insert(format!("{}#{}", sv(&found[i]["siteKey"]), sv(&found[i]["vodId"]))))
+            .map(|&i| &found[i])
             .collect();
         let first = match videos.first() { Some(f) => f, None => continue };
         let pic = videos
@@ -115,7 +116,7 @@ pub fn build_items_for(found: &[Value], keyword: &str) -> Vec<Value> {
             "name": first["name"], "pic": pic,
             "remarks": format!("{} 个源", videos.len()),
             "year": first["year"], "typeName": first["typeName"], "siteName": first["siteName"],
-            "sources": videos, "speedMs": list[0]["speedMs"]
+            "sources": videos.iter().cloned().collect::<Vec<_>>(), "speedMs": found[list[0]]["speedMs"]
         }));
     }
     if keyword.trim().is_empty() {

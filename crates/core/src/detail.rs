@@ -129,8 +129,20 @@ impl<'a> State<'a> {
                 break;
             }
             let results = join_all(chunk.iter().map(|c| async move {
-                let site = config::site_for_key(&sv(&c.video["siteKey"]))?;
-                let d = cms::detail(&site, &sv(&c.video["vodId"]), 5).await.ok()?;
+                let site = match config::site_for_key(&sv(&c.video["siteKey"])) {
+                    Some(s) => s,
+                    None => {
+                        log::warn!("[detail] 候选站点 key 未配置，跳过该候选: {}", sv(&c.video["siteKey"]));
+                        return None;
+                    }
+                };
+                let d = match cms::detail(&site, &sv(&c.video["vodId"]), 5).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        log::warn!("[detail] 获取详情失败，跳过该候选: {}", e);
+                        return None;
+                    }
+                };
                 if sv(&d["playUrl"]).is_empty() { return None; }
                 Some((d, c.speed, c.order))
             })).await;

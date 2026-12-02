@@ -164,7 +164,10 @@ fn current_year() -> i64 {
 
 async fn fetch_subjects(tags: &str, start: i64) -> Result<Vec<Value>, String> {
     let url = cms::build_url(LIST_URL, &[("sort", "U".into()), ("range", "0,10".into()), ("tags", tags.into()), ("start", start.to_string())]).ok_or("地址无效")?;
-    let root = http::fetch_json(&url, &headers(false)).await?;
+    let root = match tokio::time::timeout(std::time::Duration::from_secs(15), http::fetch_json(&url, &headers(false))).await {
+        Ok(Ok(v)) => v,
+        _ => return Err("在线目录请求超时".into()),
+    };
     let data = root["data"].as_array().ok_or("豆瓣目录返回异常")?;
     Ok(data.iter().take(20).filter(|i| !is_default_poster(&flex(&i["cover"]))).cloned().collect())
 }
@@ -219,18 +222,27 @@ pub async fn category(type_id: &str, page: i64) -> Cat {
     result
 }
 
-/// 后台预解析，最多 8 路并行；未命中不缓存
+static MAX_PREFETCH_TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 后台预解析，最多 8 路并行；未命中不缓存；同时限制并发 spawn 任务总数，防止内存膨胀
 pub fn schedule_prefetch(list: &[Value]) {
     for item in list {
         let id = flex(&item["doubanId"]);
         if id.is_empty() || RESOLVED.lock().contains_key(&id) { continue; }
         if !PENDING.lock().insert(id.clone()) { continue; }
+        let spawned = MAX_PREFETCH_TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if spawned >= 32 {
+            MAX_PREFETCH_TASKS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            PENDING.lock().remove(&id);
+            return;
+        }
         let item = item.clone();
         tokio::spawn(async move {
             if let Ok(_permit) = SEM.acquire().await {
                 let _ = resolve(&item).await;
             }
             PENDING.lock().remove(&id);
+            MAX_PREFETCH_TASKS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
     }
 }

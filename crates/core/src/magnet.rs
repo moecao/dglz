@@ -303,6 +303,11 @@ pub async fn play(args: &Value) -> Value {
         return json!({ "ok": false, "error": "磁力中未包含可播放的视频文件" });
     };
 
+    let base = proxy::base();
+    if base.is_empty() {
+        return json!({ "ok": false, "error": "本地代理未就绪" });
+    }
+
     let hash = format!("{:?}", handle.info_hash());
     let stream_id = format!("{}_{}", hash.trim_matches('"'), file_id);
     let entry = P2pStreamEntry {
@@ -312,11 +317,6 @@ pub async fn play(args: &Value) -> Value {
         file_len,
     };
     STREAMS.lock().insert(stream_id.clone(), entry);
-
-    let base = proxy::base();
-    if base.is_empty() {
-        return json!({ "ok": false, "error": "本地代理未就绪" });
-    }
 
     json!({
         "ok": true,

@@ -78,9 +78,10 @@ pub fn parse_root(obj: &Value, site: &Site) -> Parsed {
         }
     }
     if classes.is_empty() {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for v in &list {
             let t = v["typeName"].as_str().unwrap_or("");
-            if !t.is_empty() && !classes.iter().any(|c| c.type_name == t) {
+            if !t.is_empty() && seen.insert(t) {
                 classes.push(Class { type_id: t.to_string(), type_name: t.to_string() });
             }
         }

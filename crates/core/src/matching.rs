@@ -92,14 +92,11 @@ pub fn same_title(a: &str, b: &str) -> bool {
 /// 0=未知 1=电影 2=剧集
 pub fn media_kind(type_name: &str, remarks: &str) -> i32 {
     let t = type_name.to_lowercase();
-    if t.contains("电影") {
+    if t.contains("电影") || t.contains("剧场版") || t.ends_with('片') {
         return 1;
     }
     if ["剧", "动漫", "动画", "番", "综艺", "记录"].iter().any(|k| t.contains(k)) {
         return 2;
-    }
-    if t.ends_with('片') {
-        return 1;
     }
     let m = remarks.to_lowercase();
     if SERIES_MARK_OLD.is_match(&m) {

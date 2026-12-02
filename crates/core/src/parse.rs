@@ -53,7 +53,7 @@ pub fn encode_component(s: &str) -> String {
 /// 从解析接口返回文本中取出播放地址
 pub fn extract_from_response(text: &str) -> Option<String> {
     let text = text.trim();
-    if text.starts_with("http") && playable(text) {
+    if text.starts_with("https://") && playable(text) {
         return Some(text.to_string());
     }
     if let Some(m) = SNIFF_ANY.find(text) {
@@ -61,7 +61,7 @@ pub fn extract_from_response(text: &str) -> Option<String> {
     }
     let obj: Value = serde_json::from_str(text).ok()?;
     let keys = ["url", "play_url", "video", "m3u8"];
-    let ok = |c: &str| c.starts_with("http") && playable(c);
+    let ok = |c: &str| c.starts_with("https://") && playable(c);
     if obj.is_object() {
         let mut cands: Vec<String> = keys.iter().map(|k| flex(&obj[*k])).collect();
         match &obj["data"] {

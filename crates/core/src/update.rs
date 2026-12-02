@@ -142,7 +142,10 @@ pub fn find_sha256(text: &str) -> Option<String> {
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
-    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+    let result = h.finalize();
+    let h128 = u128::from_be_bytes(result[..16].try_into().unwrap());
+    let h128b = u128::from_be_bytes(result[16..].try_into().unwrap());
+    format!("{:064x}{:064x}", h128, h128b)
 }
 
 /// 只允许 https 的 GitHub 发布下载地址，且仓库限定为 moecao/dglz。
