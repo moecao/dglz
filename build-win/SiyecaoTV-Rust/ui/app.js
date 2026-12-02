@@ -142,6 +142,28 @@ function normalizeTitle(name, keepSeason = false) {
 }
 
 /// 聚合列表去重键：片名去除画质/语言标签，再带上年份，避免不同年份的同名片被误合并
+function isHKCategoryName(name) {
+  return /港|粤语|粵語|TVB/i.test(String(name || ''));
+}
+
+function hasCantonese(v) {
+  if (!v || typeof v !== 'object') return false;
+  const text = [v.name, v.remarks, v.typeName, v.note, v.playFrom].filter(Boolean).join(' ').toLowerCase();
+  return text.includes('粤语') || text.includes('粵語') || text.includes('cantonese');
+}
+
+function isMandarinOnly(v) {
+  if (!v || typeof v !== 'object' || hasCantonese(v)) return false;
+  const text = [v.name, v.remarks, v.typeName, v.note].filter(Boolean).join(' ').toLowerCase();
+  if (text.includes('双语') || text.includes('雙語') || text.includes('粤语') || text.includes('粵語')) return false;
+  return text.includes('国语') || text.includes('國語') || text.includes('普通话');
+}
+
+function filterHKCantonese(list) {
+  const filtered = (list || []).filter(v => !isMandarinOnly(v));
+  return filtered.sort((a, b) => (hasCantonese(a) ? 0 : 1) - (hasCantonese(b) ? 0 : 1));
+}
+
 function aggVideoKey(item) {
   const v = item && typeof item === 'object' ? item : { name: item };
   const name = normalizeTitle(v.name, true);
@@ -700,30 +722,50 @@ async function loadAggregateCategory(tid, page, append) {  if (S.aggregateLoadin
       }
       return;
     }
+    const curSec = (S.aggregateSections || []).find(s => s.typeId === tid);
+    const hkMode = isHKCategoryName(tid) || isHKCategoryName(curSec && curSec.typeName);
+    const cleanList = hkMode ? filterHKCantonese(list) : list;
     if (append) {
       const seenId = new Set(S.aggregateItems.map(item => item.siteKey + '|' + item.vodId));
-      const seenName = new Set(S.aggregateItems.map(item => aggVideoKey(item)));
-      // 同一部片换页后可能从别的镜像源再次出现：按片名再兜一次，避免跨页重复
-      const fresh = list.filter(item => {
-        if (seenId.has(item.siteKey + '|' + item.vodId)) return false;
+      const idxByKey = new Map();
+      S.aggregateItems.forEach((it, idx) => { const k = aggVideoKey(it); if (k && !idxByKey.has(k)) idxByKey.set(k, idx); });
+      const fresh = [];
+      for (const item of cleanList) {
+        if (seenId.has(item.siteKey + '|' + item.vodId)) continue;
         const key = aggVideoKey(item);
-        if (key && seenName.has(key)) return false;
-        if (key) seenName.add(key);
-        return true;
-      });
+        if (key && idxByKey.has(key)) {
+          const prevIdx = idxByKey.get(key);
+          if (hkMode && !hasCantonese(S.aggregateItems[prevIdx]) && hasCantonese(item)) {
+            S.aggregateItems[prevIdx] = item;
+            seenId.add(item.siteKey + '|' + item.vodId);
+          }
+          continue;
+        }
+        if (key) idxByKey.set(key, S.aggregateItems.length + fresh.length);
+        seenId.add(item.siteKey + '|' + item.vodId);
+        fresh.push(item);
+      }
       S.aggregateItems = S.aggregateItems.concat(fresh);
       // 自动加载时若本页没有新增内容就停止，避免同一页反复触发
       S.aggregateHasMore = fresh.length > 0;
     } else {
-      // 同一页内也可能出现同名重复（多镜像源）：保留首个
-      const seenName = new Set();
-      S.aggregateItems = list.filter(item => {
+      // 同一页内也可能出现同名重复（多镜像源）：港剧优先保留粤语版
+      const idxByKey = new Map();
+      const deduped = [];
+      for (const item of cleanList) {
         const key = aggVideoKey(item);
-        if (!key) return true;
-        if (seenName.has(key)) return false;
-        seenName.add(key);
-        return true;
-      });
+        if (!key) { deduped.push(item); continue; }
+        if (idxByKey.has(key)) {
+          const prevIdx = idxByKey.get(key);
+          if (hkMode && !hasCantonese(deduped[prevIdx]) && hasCantonese(item)) {
+            deduped[prevIdx] = item;
+          }
+          continue;
+        }
+        idxByKey.set(key, deduped.length);
+        deduped.push(item);
+      }
+      S.aggregateItems = hkMode ? filterHKCantonese(deduped) : deduped;
       S.aggregateHasMore = list.length > 0;
     }
     S.aggregatePage = page;
@@ -1128,7 +1170,7 @@ async function loadHKCategory() {
     grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><p>${escapeHtml(r.error || '聚合搜索失败')}</p></div>`;
     return;
   }
-  const items = (r.items || []).slice(0, 60);
+  const items = filterHKCantonese(r.items || []).slice(0, 60);
   if (!items.length) {
     grid.innerHTML = '<div class="empty" style="grid-column:1/-1"><p>聚合结果里没找到港产剧，试试搜索「香港」或「TVB」</p></div>';
     return;
@@ -1170,7 +1212,10 @@ async function loadCategory(tid, page, append) {
     return;
   }
   const raw = Array.isArray(r.list) ? r.list : [];
-  const items = raw.filter(v => v && typeof v === 'object');
+  const activeChip = $('#category-chips .chip.active');
+  const hkCat = isHKCategoryName(activeChip && activeChip.textContent);
+  const baseItems = raw.filter(v => v && typeof v === 'object');
+  const items = hkCat ? filterHKCantonese(baseItems) : baseItems;
   if (!append) $('#category-grid').innerHTML = '';
   if (!items.length && !append) {
     $('#category-grid').innerHTML = '<div class="empty" style="grid-column:1/-1"><p>该分类下暂时没有影片</p></div>';

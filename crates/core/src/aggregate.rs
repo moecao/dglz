@@ -250,8 +250,7 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
     if let Some(hit) = CACHE.lock().pages.get(&cache_key) { return hit.clone(); }
     let site_map: HashMap<String, Site> = sites.into_iter().map(|s| (s.key.clone(), s)).collect();
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut loose_seen: HashSet<String> = HashSet::new();
+    let hk_section = names::is_hk_text(&section.type_name);
     let (mut list, mut loose): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
     let limited: Vec<&(String, String)> = section.sources.iter().take(24).collect();
     for chunk in limited.chunks(8) {
@@ -272,13 +271,41 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
                 }
             }
         })).await;
+        let insert_dedup = |target: &mut Vec<Value>, seen_map: &mut HashMap<String, usize>, v: Value| {
+            if hk_section && names::is_mandarin_only(&v) {
+                return;
+            }
+            let key = names::aggregate_video_key(&v);
+            if let Some(&idx) = seen_map.get(&key) {
+                if hk_section && !names::has_cantonese(&target[idx]) && names::has_cantonese(&v) {
+                    target[idx] = v;
+                }
+            } else {
+                seen_map.insert(key, target.len());
+                target.push(v);
+            }
+        };
+        let mut seen_idx: HashMap<String, usize> = list
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (names::aggregate_video_key(x), i))
+            .collect();
+        let mut loose_idx: HashMap<String, usize> = loose
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (names::aggregate_video_key(x), i))
+            .collect();
         for (strict, all) in found {
             for v in strict {
-                if seen.insert(names::aggregate_video_key(&v)) { list.push(v); }
+                insert_dedup(&mut list, &mut seen_idx, v);
             }
             for v in all {
-                if loose_seen.insert(names::aggregate_video_key(&v)) { loose.push(v); }
+                insert_dedup(&mut loose, &mut loose_idx, v);
             }
+        }
+        if hk_section {
+            list.sort_by_key(|v| if names::has_cantonese(v) { 0u8 } else { 1u8 });
+            loose.sort_by_key(|v| if names::has_cantonese(v) { 0u8 } else { 1u8 });
         }
         if list.len() >= 20 { break; }
     }
@@ -287,11 +314,15 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
     if !movie_section && is_base_section(&section.type_name) && list.len() < 6 {
         let mut merged: HashSet<String> = list.iter().map(names::aggregate_video_key).collect();
         for v in loose {
+            if hk_section && names::is_mandarin_only(&v) { continue; }
             let key = names::aggregate_video_key(&v);
             if key.is_empty() || !merged.insert(key) { continue; }
             list.push(v);
             if list.len() >= 30 { break; }
         }
+    }
+    if hk_section {
+        list.sort_by_key(|v| if names::has_cantonese(v) { 0u8 } else { 1u8 });
     }
     // 空结果可能只是源暂时超时，不缓存；#19：用容量受限的写入防止翻页缓存无界增长
     if !list.is_empty() { pages_cache_put(&mut CACHE.lock().pages, cache_key, list.clone()); }

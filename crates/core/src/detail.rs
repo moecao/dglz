@@ -28,6 +28,30 @@ fn origin_of(api: &str) -> String {
     url::Url::parse(api).ok().map(|u| u.origin().ascii_serialization()).filter(|o| o != "null").unwrap_or_default()
 }
 
+fn is_hk_context(v: &Value) -> bool {
+    names::has_cantonese(v)
+        || names::is_hk_text(&sv(&v["typeName"]))
+        || names::is_hk_text(&sv(&v["name"]))
+        || names::is_hk_text(&sv(&v["area"]))
+}
+
+fn line_lang_rank(line: &Value) -> u8 {
+    let flag = sv(&line["flag"]).to_lowercase();
+    let name = sv(&line["vod"]["name"]).to_lowercase();
+    let remarks = sv(&line["vod"]["remarks"]).to_lowercase();
+    let combined = format!("{} {} {}", flag, name, remarks);
+    if combined.contains("粤语") || combined.contains("粵語") || combined.contains("cantonese") {
+        0
+    } else if (combined.contains("国语") || combined.contains("國語") || combined.contains("普通话"))
+        && !combined.contains("双语")
+        && !combined.contains("雙語")
+    {
+        2
+    } else {
+        1
+    }
+}
+
 pub fn merge_line(lines: &mut Vec<Value>, vod: &Value, speed: i64, order: i64) {
     let groups = names::parse_play_groups(vod);
     let referer = config::site_for_key(&sv(&vod["siteKey"])).map(|s| origin_of(&s.api)).unwrap_or_default();
@@ -50,8 +74,12 @@ pub fn merge_line(lines: &mut Vec<Value>, vod: &Value, speed: i64, order: i64) {
             "flag": flag, "episodes": episodes, "speedMs": speed, "order": order, "vod": vod, "referer": referer
         }));
     }
-    // 稳定排序：order==0（当前源）优先，其次速度，其次 order
+    // 稳定排序：粤语优先，其次 order==0（当前源），其次速度，其次 order
     lines.sort_by(|a, b| {
+        let (la, lb) = (line_lang_rank(a), line_lang_rank(b));
+        if la != lb && (la == 0 || lb == 0 || la == 2 || lb == 2) {
+            return la.cmp(&lb);
+        }
         let (oa, ob) = (a["order"].as_i64().unwrap_or(0), b["order"].as_i64().unwrap_or(0));
         if (oa == 0 || ob == 0) && oa != ob {
             return if oa == 0 { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
@@ -118,6 +146,7 @@ impl<'a> State<'a> {
 fn add_candidate(v: &Value, speed: i64, order: i64, video: &Value, reference: &Value, seen: &mut HashSet<String>, strict: &mut Vec<Cand>, fuzzy: &mut Vec<Cand>) {
     if sv(&v["vodId"]).is_empty() { return; }
     if v["siteKey"] == video["siteKey"] && sv(&v["vodId"]) == sv(&video["vodId"]) { return; }
+    if is_hk_context(reference) && names::is_mandarin_only(v) { return; }
     let name = sv(&v["name"]);
     let rname = sv(&reference["name"]);
     let is_strict = matching::same_title(&name, &rname);

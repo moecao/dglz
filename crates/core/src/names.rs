@@ -66,6 +66,37 @@ pub fn is_commentary(name: &str) -> bool {
     !name.is_empty() && COMMENTARY.is_match(name)
 }
 
+pub fn is_hk_text(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("港") || t.contains("粤语") || t.contains("粵語") || t.contains("tvb")
+}
+
+pub fn has_cantonese(video: &Value) -> bool {
+    for k in ["name", "remarks", "typeName", "note", "playFrom"] {
+        let t = s(&video[k]).to_lowercase();
+        if t.contains("粤语") || t.contains("粵語") || t.contains("cantonese") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_mandarin_only(video: &Value) -> bool {
+    if has_cantonese(video) {
+        return false;
+    }
+    for k in ["name", "remarks", "typeName", "note"] {
+        let t = s(&video[k]).to_lowercase();
+        if t.contains("双语") || t.contains("雙語") || t.contains("粤语") || t.contains("粵語") {
+            return false;
+        }
+        if t.contains("国语") || t.contains("國語") || t.contains("普通话") {
+            return true;
+        }
+    }
+    false
+}
+
 /// 聚合列表去重键：去括号/标点/画质语言标签后带年份
 pub fn aggregate_video_key(video: &Value) -> String {
     let raw = s(&video["name"]).to_lowercase();

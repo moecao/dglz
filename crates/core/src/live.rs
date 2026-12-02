@@ -6,11 +6,15 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-const LIVE_MIRRORS: [&str; 5] = [
+const LIVE_MIRRORS: [&str; 9] = [
+    "https://live.zbds.top/tv/iptv4.txt",
+    "https://fastly.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.txt",
+    "https://gcore.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.txt",
+    "https://iptv-org.github.io/iptv/countries/cn.m3u",
     "https://cdn.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.txt",
     "https://raw.gitmirror.com/vbskycn/iptv/master/tv/iptv4.txt",
     "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.txt",
-    "https://cdn.jsdelivr.net/gh/ssili126/tv@main/itvlist.txt",
+    "https://fastly.jsdelivr.net/gh/ssili126/tv@main/itvlist.txt",
     "https://raw.githubusercontent.com/ssili126/tv/main/itvlist.txt",
 ];
 
@@ -126,7 +130,7 @@ pub async fn load_live(force: bool) -> Value {
     }
     let mut last_error = String::new();
     for url in LIVE_MIRRORS.iter() {
-        match http::fetch_text(url, &http::Opts { timeout_secs: 20, ..Default::default() }).await {
+        match http::fetch_text(url, &http::Opts { timeout_secs: 10, ..Default::default() }).await {
             Ok(text) => {
                 let groups = parse_live(&text);
                 if !groups.is_empty() {
