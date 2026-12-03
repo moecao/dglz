@@ -299,14 +299,7 @@ pub fn get_stream(id: &str) -> Option<P2pStreamEntry> {
 pub fn warm_up() {
     tauri::async_runtime::spawn(async {
         let _ = get_session().await;
-        let hot = hot_keywords().await;
-        if let Some(arr) = hot["items"].as_array() {
-            for kw in arr.iter().take(2) {
-                if let Some(q) = kw["keyword"].as_str() {
-                    let _ = search_with_app(None, &json!({ "keyword": q })).await;
-                }
-            }
-        }
+        let _ = hot_keywords().await;
     });
 }
 
@@ -1230,8 +1223,14 @@ async fn query_site(site: SearchSite, kw: &str, imdb_id: &str) -> Vec<Value> {
                             .join("&")
                     })
                     .unwrap_or_default();
-                let ctx_start = m.start().saturating_sub(260);
-                let ctx_end = (m.end() + 260).min(html.len());
+                let mut ctx_start = m.start().saturating_sub(260);
+                while ctx_start > 0 && !html.is_char_boundary(ctx_start) {
+                    ctx_start -= 1;
+                }
+                let mut ctx_end = (m.end() + 260).min(html.len());
+                while ctx_end < html.len() && !html.is_char_boundary(ctx_end) {
+                    ctx_end += 1;
+                }
                 let ctx = &html[ctx_start..ctx_end];
                 let clean_ctx = RE_HTML_TAG.replace_all(ctx, " ");
                 let size_str = RE_SIZE_STR

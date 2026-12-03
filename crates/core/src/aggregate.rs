@@ -206,12 +206,33 @@ fn sections_json(list: &[Section]) -> Value {
 
 // ------------------------------------------------------------ 完整目录
 
+fn sort_healthy_sites(sites: Vec<Site>) -> Vec<Site> {
+    let mut active: Vec<Site> = sites
+        .iter()
+        .filter(|s| !config::is_site_in_cooldown(&s.key))
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        active = sites;
+    }
+    active.sort_by_key(|s| config::site_latency_score(&s.key));
+    active
+}
+
 async fn discover(sites: &[Site]) -> Vec<Section> {
     let mut order: Vec<String> = Vec::new();
     let mut map: HashMap<String, Section> = HashMap::new();
-    // 全部站点并发探测（单站点上限 4s），总耗时约等于最慢一个，而不是 4 组串行；join_all 保持原有顺序
-    for chunk in sites.chunks(sites.len().max(1)) {
-        let results = join_all(chunk.iter().map(|site| async move { (site.clone(), cms::home(site, 4).await) })).await;
+    let ordered = sort_healthy_sites(sites.to_vec());
+    // 全部健康站点并发探测（单站点上限 3s），总耗时约等于最慢一个，保持稳定顺序
+    for chunk in ordered.chunks(ordered.len().max(1)) {
+        let results = join_all(chunk.iter().map(|site| async move {
+            let t0 = Instant::now();
+            let r = cms::home(site, 3).await;
+            let ms = t0.elapsed().as_millis() as u64;
+            config::record_site_health(&site.key, r.is_ok(), ms);
+            (site.clone(), r)
+        }))
+        .await;
         for (site, r) in results {
             let home = match r { Ok(h) => h, Err(_) => continue };
             for c in &home.classes {
@@ -337,6 +358,7 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
     if hk_section {
         list.sort_by_key(|v| if names::has_cantonese(v) { 0u8 } else { 1u8 });
     }
+    crate::pan::enrich_covers(&mut list).await;
     // 空结果可能只是源暂时超时，不缓存；#19：用容量受限的写入防止翻页缓存无界增长
     if !list.is_empty() { pages_cache_put(&mut CACHE.lock().pages, cache_key, list.clone()); }
     log::info!("[aggCatSection] {} sources={} list={}", section.type_name, section.sources.len(), list.len());
@@ -418,7 +440,17 @@ impl Drop for ProbeGuard {
 }
 
 async fn probe(site: Site, pools: Pools, series_fallback: Arc<Mutex<Option<Vec<Value>>>>) -> Probe {
-    let home = cms::home(&site, 5).await.ok()?;
+    let t0 = Instant::now();
+    let home = match cms::home(&site, 3).await {
+        Ok(h) => {
+            config::record_site_health(&site.key, true, t0.elapsed().as_millis() as u64);
+            h
+        }
+        Err(_) => {
+            config::record_site_health(&site.key, false, t0.elapsed().as_millis() as u64);
+            return None;
+        }
+    };
     for (idx, kind) in ["电影", "电视剧"].into_iter().enumerate() {
         let kind_num = if idx == 0 { 1 } else { 2 };
         let cands: Vec<&cms::Class> = home.classes.iter()
@@ -445,7 +477,17 @@ async fn probe(site: Site, pools: Pools, series_fallback: Arc<Mutex<Option<Vec<V
         let mut hit: Option<(String, Vec<Value>)> = None;
         for cls in ordered.into_iter().take(4) {
             let t = cls.type_id.trim().to_string();
-            let r = match cms::list(&site, &t, 1, 5).await { Ok(r) => r, Err(_) => continue };
+            let t_list = Instant::now();
+            let r = match cms::list(&site, &t, 1, 3).await {
+                Ok(r) => {
+                    config::record_site_health(&site.key, true, t_list.elapsed().as_millis() as u64);
+                    r
+                }
+                Err(_) => {
+                    config::record_site_health(&site.key, false, t_list.elapsed().as_millis() as u64);
+                    continue;
+                }
+            };
             let mut seen = HashSet::new();
             let l: Vec<Value> = r.list.into_iter()
                 .filter(|v| valid_aggregate_video(v) && names::matches_aggregate_category(v, kind))
@@ -468,31 +510,30 @@ async fn probe(site: Site, pools: Pools, series_fallback: Arc<Mutex<Option<Vec<V
 }
 
 pub async fn quick_home() -> Result<Value, String> {
-    let sites = config::current_sites();
+    let sites = sort_healthy_sites(config::current_sites());
     if sites.is_empty() { return Err("没有可用站点".into()); }
     let pools: Pools = Arc::new(Mutex::new(vec![
         Section { type_id: "电影".into(), type_name: "电影".into(), sources: vec![] },
         Section { type_id: "电视剧".into(), type_name: "电视剧".into(), sources: vec![] },
     ]));
     let fallback: Arc<Mutex<Option<Vec<Value>>>> = Arc::new(Mutex::new(None));
-    // 分波探测：第 1 波前 6 个站点，仍无电影且无剧集兜底时再扫下一波（每波 12 个、最多 3 波）。
-    // 首个非空电影立即返回，其余探测在后台继续补充来源池；每个探测任务自身限时 20 秒。
+    // 分波探测：按站点健康度/延迟排序，第 1 波前 8 个健康站点，每波限时 3 秒、单任务上限 8 秒。
     let mut movie_win: Option<Vec<Value>> = None;
     let mut rest = sites.into_iter();
     let mut guard = ProbeGuard(Vec::new());
-    for (wave, size) in [6usize, 12, 12].into_iter().enumerate() {
-        if wave >= 2 { break; } // 显式波次上限：最多 3 波
+    for (wave, size) in [8usize, 12, 12].into_iter().enumerate() {
+        if wave >= 2 { break; }
         let batch: Vec<Site> = rest.by_ref().take(size).collect();
         if batch.is_empty() { break; }
         if wave > 0 && fallback.lock().is_some() { break; }
         let mut tasks: FuturesUnordered<tokio::task::JoinHandle<Probe>> = FuturesUnordered::new();
         for s in batch {
             let (p, f) = (pools.clone(), fallback.clone());
-            let handle = tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(20), probe(s, p, f)).await.unwrap_or(None) });
+            let handle = tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(8), probe(s, p, f)).await.unwrap_or(None) });
             guard.0.push(handle.abort_handle());
             tasks.push(handle);
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             match tokio::time::timeout_at(deadline, tasks.next()).await {
                 Ok(Some(Ok(Some(("电影", list))))) => { movie_win = Some(list); break; }
@@ -505,11 +546,12 @@ pub async fn quick_home() -> Result<Value, String> {
     // 不管上面是命中电影、用完所有波次、还是中途出错，都在这里统一 abort 掉所有还没完成的
     // 探测任务——它们不会再发起新的 HTTP 请求，而不是继续在后台跑到自己的 20s 上限。
     drop(guard);
-    let (kind, list) = match (movie_win, fallback.lock().clone()) {
+    let (kind, mut list) = match (movie_win, fallback.lock().clone()) {
         (Some(l), _) => ("电影", l),
         (None, Some(l)) => ("电视剧", l),
         _ => return Err("首批配置源没有可用的电影/电视剧封面".into()),
     };
+    crate::pan::enrich_covers(&mut list).await;
     CACHE.lock().quick = Some(pools);
     Ok(json!({
         "classes": [{ "typeId": "电影", "typeName": "电影" }, { "typeId": "电视剧", "typeName": "电视剧" }],
@@ -532,14 +574,72 @@ fn with_ok(r: Result<Value, String>) -> Value {
     }
 }
 
+fn home_disk_cache_path(kind: &str) -> std::path::PathBuf {
+    crate::state::cache_root_dir().join(format!("home_{}_cache.json", kind))
+}
+
+fn read_home_disk_cache(kind: &str, sig: &str) -> Option<Value> {
+    let raw = std::fs::read_to_string(home_disk_cache_path(kind)).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    if !sig.is_empty() && v["_sig"].as_str().unwrap_or("") != sig {
+        return None;
+    }
+    let has_data = v["list"].as_array().map(|a| !a.is_empty()).unwrap_or(false)
+        || v["classes"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+    if has_data {
+        let mut out = v;
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("_sig");
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn write_home_disk_cache(kind: &str, sig: &str, val: &Value) {
+    if !val["ok"].as_bool().unwrap_or(false) {
+        return;
+    }
+    let mut stored = val.clone();
+    stored["_sig"] = json!(sig);
+    let _ = std::fs::write(home_disk_cache_path(kind), stored.to_string());
+}
+
 pub async fn ipc_home() -> Value {
     if !config::ensure_config_loaded() { return json!({ "ok": false, "error": "配置未加载" }); }
-    with_ok(home().await)
+    let sig = signature(&config::current_sites());
+    if let Some(cached) = read_home_disk_cache("full", &sig) {
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let sig_c = sig.clone();
+            h.spawn(async move {
+                let fresh = with_ok(home().await);
+                write_home_disk_cache("full", &sig_c, &fresh);
+            });
+        }
+        return cached;
+    }
+    let fresh = with_ok(home().await);
+    write_home_disk_cache("full", &sig, &fresh);
+    fresh
 }
 
 pub async fn ipc_quick_home() -> Value {
     if !config::ensure_config_loaded() { return json!({ "ok": false, "error": "配置未加载" }); }
-    with_ok(quick_home().await)
+    let sig = signature(&config::current_sites());
+    if let Some(cached) = read_home_disk_cache("quick", &sig) {
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let sig_c = sig.clone();
+            h.spawn(async move {
+                let fresh = with_ok(quick_home().await);
+                write_home_disk_cache("quick", &sig_c, &fresh);
+            });
+        }
+        return cached;
+    }
+    let fresh = with_ok(quick_home().await);
+    write_home_disk_cache("quick", &sig, &fresh);
+    fresh
 }
 
 pub async fn ipc_list(args: &Value) -> Value {

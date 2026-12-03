@@ -76,6 +76,7 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
         "detail:prefetch" => Ok(detail::ipc_prefetch(&app, &args)),
         "detail:actors" => Ok(detail::ipc_actors(&args).await),
         "detail:actor-works" => Ok(detail::ipc_actor_works(&args).await),
+        "cover:match" => Ok(pan::ipc_match_cover(&args).await),
         "resolve:parse" => Ok(parse::ipc_resolve(&args).await),
         "live:load" => Ok(live::ipc_load(&args).await),
         "danmaku:fetch" => Ok(danmaku::ipc_fetch(&args).await),

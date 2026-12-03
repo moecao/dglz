@@ -323,10 +323,19 @@ pub fn ipc_prefetch(app: &AppHandle, args: &Value) -> Value {
     json!({ "ok": true })
 }
 
-/// 获取影片主演列表（含豆瓣头像封面与角色名，支持 CMS actor 字段兜底）
+static ACTORS_CACHE: Lazy<Mutex<HashMap<String, Vec<Value>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static ACTOR_WORKS_CACHE: Lazy<Mutex<HashMap<String, Vec<Value>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 获取影片主演列表（含豆瓣头像封面与角色名，使用 /credits 接口真实头像 + 内存秒开缓存）
 pub async fn ipc_actors(args: &Value) -> Value {
     let title = sv(&args["title"]).trim().to_string();
     let fallback_actor = sv(&args["actor"]).trim().to_string();
+    let cache_k = format!("{}|{}", title, fallback_actor);
+    if !title.is_empty() {
+        if let Some(cached) = ACTORS_CACHE.lock().get(&cache_k).cloned() {
+            return json!({ "ok": true, "actors": cached, "cached": true });
+        }
+    }
     let mut actors: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
 
@@ -338,30 +347,42 @@ pub async fn ipc_actors(args: &Value) -> Value {
                 ("Referer".into(), "https://m.douban.com/".into()),
                 ("User-Agent".into(), "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into()),
             ],
-            timeout_secs: 4,
+            timeout_secs: 3,
             ..Default::default()
         };
         if let Ok(v) = http::fetch_json(&s_url, &opts).await {
             let items = v["subjects"]["items"].as_array().or_else(|| v["contents"]["items"].as_array());
             let qn = names::normalize_name(&title, false);
-            let sid = items.and_then(|arr| {
+            let picked = items.and_then(|arr| {
                 arr.iter()
                     .find(|it| names::normalize_name(&sv(&it["target"]["title"]), false) == qn)
                     .or_else(|| arr.first())
-                    .map(|it| sv(&it["target"]["id"]))
-            }).unwrap_or_default();
+            });
+            let sid = picked.map(|it| sv(&it["target"]["id"])).unwrap_or_default();
+            let stype = picked.map(|it| sv(&it["target_type"])).unwrap_or_else(|| "movie".into());
             if !sid.is_empty() {
-                let d_url = format!("https://m.douban.com/rexxar/api/v2/subject/{}", sid);
-                if let Ok(dv) = http::fetch_json(&d_url, &opts).await {
-                    if let Some(arr) = dv["actors"].as_array() {
-                        for a in arr.iter().take(12) {
+                let kind = if stype == "tv" { "tv" } else { "movie" };
+                let c_url = format!("https://m.douban.com/rexxar/api/v2/{}/{}/credits", kind, sid);
+                let alt_kind = if kind == "movie" { "tv" } else { "movie" };
+                let c_res = match http::fetch_json(&c_url, &opts).await {
+                    Ok(cv) if cv["items"].as_array().map(|a| !a.is_empty()).unwrap_or(false) => Ok(cv),
+                    _ => http::fetch_json(&format!("https://m.douban.com/rexxar/api/v2/{}/{}/credits", alt_kind, sid), &opts).await,
+                };
+                if let Ok(cv) = c_res {
+                    if let Some(arr) = cv["items"].as_array() {
+                        for a in arr.iter().take(16) {
+                            let cat = sv(&a["category"]);
+                            if !cat.is_empty() && cat != "演员" && cat != "导演" { continue; }
                             let name = sv(&a["name"]).trim().to_string();
                             if name.is_empty() || !seen.insert(name.clone()) { continue; }
+                            let cid = sv(&a["id"]).trim().to_string();
                             let av = sv(&a["avatar"]["large"]);
                             let av = if av.is_empty() { sv(&a["avatar"]["normal"]) } else { av };
                             let avatar = if av.is_empty() { String::new() } else { douban::poster(&av) };
-                            let role = a["roles"].as_array().and_then(|r| r.first()).and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            actors.push(json!({ "name": name, "avatar": avatar, "role": role }));
+                            let role = sv(&a["simple_character"]);
+                            let role = if role.is_empty() { cat } else { role };
+                            actors.push(json!({ "id": cid, "name": name, "avatar": avatar, "role": role }));
+                            if actors.len() >= 12 { break; }
                         }
                     }
                 }
@@ -373,22 +394,138 @@ pub async fn ipc_actors(args: &Value) -> Value {
         for part in fallback_actor.split(|c| c == ',' || c == '，' || c == '/' || c == '、') {
             let name = part.trim().to_string();
             if !name.is_empty() && seen.insert(name.clone()) {
-                actors.push(json!({ "name": name, "avatar": "", "role": "主演" }));
+                actors.push(json!({ "id": "", "name": name, "avatar": "", "role": "主演" }));
                 if actors.len() >= 12 { break; }
             }
         }
     }
 
+    if !title.is_empty() && !actors.is_empty() {
+        let mut c = ACTORS_CACHE.lock();
+        if c.len() >= 256 { c.clear(); }
+        c.insert(cache_k, actors.clone());
+    }
     json!({ "ok": true, "actors": actors })
 }
 
-/// 查询某位演员的全部相关作品（全站并发搜索）
+/// 查询某位演员的全部相关作品（豆瓣影人作品直连 + 健康快站并发搜索，秒级返回且全部带封面）
 pub async fn ipc_actor_works(args: &Value) -> Value {
     let actor = sv(&args["actor"]).trim().to_string();
+    let cid = sv(&args["celebrityId"]).trim().to_string();
     if actor.is_empty() {
         return json!({ "ok": false, "error": "缺少演员名称" });
     }
-    let items = search::search_quiet(&actor).await;
+    let cache_k = format!("{}|{}", actor, cid);
+    if let Some(cached) = ACTOR_WORKS_CACHE.lock().get(&cache_k).cloned() {
+        return json!({ "ok": true, "actor": actor, "items": cached, "cached": true });
+    }
+
+    let opts = http::Opts {
+        headers: vec![
+            ("Referer".into(), "https://m.douban.com/".into()),
+            ("User-Agent".into(), "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into()),
+        ],
+        timeout_secs: 3,
+        ..Default::default()
+    };
+    let db_fut = async {
+        let mut resolved_cid = cid.clone();
+        if resolved_cid.is_empty() {
+            let enc: String = url::form_urlencoded::byte_serialize(actor.as_bytes()).collect();
+            let u = format!("https://m.douban.com/rexxar/api/v2/search?q={}&type=celebrity", enc);
+            if let Ok(v) = http::fetch_json(&u, &opts).await {
+                if let Some(arr) = v["subjects"]["items"].as_array().or_else(|| v["contents"]["items"].as_array()) {
+                    if let Some(first) = arr.first() {
+                        resolved_cid = sv(&first["target"]["id"]);
+                    }
+                }
+            }
+        }
+        if resolved_cid.is_empty() {
+            return vec![];
+        }
+        let w_url = format!("https://m.douban.com/rexxar/api/v2/celebrity/{}/works?count=24", resolved_cid);
+        let Ok(wv) = http::fetch_json(&w_url, &opts).await else { return vec![]; };
+        let mut out = Vec::new();
+        if let Some(arr) = wv["works"].as_array() {
+            for item in arr {
+                let w = &item["work"];
+                let name = sv(&w["title"]).trim().to_string();
+                let id = sv(&w["id"]).trim().to_string();
+                let raw_pic = sv(&w["pic"]["normal"]);
+                let raw_pic = if raw_pic.is_empty() { sv(&w["cover_url"]) } else { raw_pic };
+                if name.is_empty() || id.is_empty() || raw_pic.is_empty() { continue; }
+                let pic = douban::poster(&raw_pic);
+                let year = sv(&w["year"]);
+                let rating = w["rating"]["value"].as_f64().unwrap_or(0.0);
+                let remarks = if rating > 0.0 { format!("豆瓣 {:.1}", rating) } else { sv(&w["card_subtitle"]) };
+                out.push(json!({
+                    "vodId": format!("db:{}", id),
+                    "doubanId": id,
+                    "name": name,
+                    "pic": pic,
+                    "year": year,
+                    "remarks": remarks,
+                    "siteKey": "douban",
+                    "siteName": "豆瓣影视",
+                    "typeName": sv(&w["type"]),
+                }));
+            }
+        }
+        out
+    };
+
+    // 同时仅探测最快健康的 10 个 CMS 站点（2.5s 上限），不扫死站
+    let cms_fut = async {
+        let mut sites: Vec<config::Site> = config::current_sites()
+            .into_iter()
+            .filter(|s| !config::is_site_in_cooldown(&s.key))
+            .collect();
+        sites.sort_by_key(|s| config::site_latency_score(&s.key));
+        sites.truncate(10);
+        let futs = sites.into_iter().map(|s| {
+            let q = actor.clone();
+            async move {
+                let t0 = Instant::now();
+                let r = cms::search(&s, &q, 1, 3).await;
+                config::record_site_health(&s.key, r.is_ok(), t0.elapsed().as_millis() as u64);
+                r.unwrap_or_default()
+            }
+        });
+        let batches = tokio::time::timeout(Duration::from_millis(2600), join_all(futs)).await.unwrap_or_default();
+        batches.into_iter().flatten().filter(|v| !config::is_adult_video(v)).collect::<Vec<Value>>()
+    };
+
+    let (db_works, cms_works) = tokio::join!(db_fut, cms_fut);
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen_names = HashSet::new();
+    for mut v in cms_works {
+        let name = sv(&v["name"]).trim().to_string();
+        if name.is_empty() { continue; }
+        let norm = names::normalize_name(&name, false);
+        if norm.is_empty() || !seen_names.insert(norm) { continue; }
+        if crate::pan::is_bad_cover(&sv(&v["pic"])) {
+            if let Some(m) = db_works.iter().find(|d| names::normalize_name(&sv(&d["name"]), false) == names::normalize_name(&name, false)) {
+                v["pic"] = m["pic"].clone();
+            }
+        }
+        if !crate::pan::is_bad_cover(&sv(&v["pic"])) {
+            items.push(v);
+        }
+    }
+    for v in db_works {
+        let norm = names::normalize_name(&sv(&v["name"]), false);
+        if norm.is_empty() || !seen_names.insert(norm) { continue; }
+        items.push(v);
+    }
+    crate::pan::enrich_covers(&mut items).await;
+    items.retain(|v| !crate::pan::is_bad_cover(&sv(&v["pic"])));
+
+    if !items.is_empty() {
+        let mut c = ACTOR_WORKS_CACHE.lock();
+        if c.len() >= 128 { c.clear(); }
+        c.insert(cache_k, items.clone());
+    }
     json!({ "ok": true, "actor": actor, "items": items })
 }
 

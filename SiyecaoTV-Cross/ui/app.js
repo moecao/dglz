@@ -433,8 +433,37 @@ function makeCard(item, opts = {}) {
       fb.appendChild(t);
     }
   };
-  // 没有封面地址：占位图下直接显示片名，避免一排空白卡片
-  if (!coverSrc) showFallbackTitle();
+  const healCardCover = async () => {
+    if (!title || !API.matchCover || card.dataset.coverHealed === '1') return;
+    card.dataset.coverHealed = '1';
+    try {
+      const res = await API.matchCover({ title });
+      if (res && res.ok && res.pic) {
+        const posterEl = card.querySelector('.poster');
+        let imgEl = card.querySelector('img');
+        if (!imgEl && posterEl) {
+          imgEl = document.createElement('img');
+          imgEl.alt = title;
+          imgEl.referrerPolicy = 'no-referrer';
+          imgEl.addEventListener('load', () => {
+            imgEl.classList.add('loaded');
+            const fb = card.querySelector('.poster-fallback');
+            if (fb) fb.style.display = 'none';
+          });
+          posterEl.insertBefore(imgEl, posterEl.firstChild);
+        }
+        if (imgEl) {
+          const proxied = coverUrl(res.pic, item?.siteKey || '', title);
+          if (proxied) imgEl.src = proxied;
+        }
+      }
+    } catch (_) {}
+  };
+  // 没有封面地址：占位图下直接显示片名并自动匹配豆瓣封面
+  if (!coverSrc) {
+    showFallbackTitle();
+    healCardCover();
+  }
   const image = card.querySelector('img');
   if (image) {
     const markLoaded = () => {
@@ -458,6 +487,7 @@ function makeCard(item, opts = {}) {
       image.classList.remove('loaded');
       image.removeAttribute('src');
       showFallbackTitle();
+      healCardCover();
     });
     if (image.complete && image.naturalWidth > 0) markLoaded();
     else if (image.dataset.src) coverQueue.register(image);
@@ -2184,7 +2214,7 @@ async function loadDetailActors(video, token) {
         ? `<div class="actor-avatar"><img src="${escapeHtml(coverUrl(a.avatar, '', a.name))}" alt="${escapeHtml(a.name)}" referrerpolicy="no-referrer" onerror="this.parentElement.textContent='${initial}'" /></div>`
         : `<div class="actor-avatar">${initial}</div>`;
       card.innerHTML = `${avHtml}<div class="actor-card-name">${escapeHtml(a.name)}</div>`;
-      card.addEventListener('click', () => openActorWorks(a.name));
+      card.addEventListener('click', () => openActorWorks(a.name, a.id || ''));
       frag.appendChild(card);
     }
     box.appendChild(frag);
@@ -2192,7 +2222,7 @@ async function loadDetailActors(video, token) {
   } catch (_) {}
 }
 
-async function openActorWorks(actorName) {
+async function openActorWorks(actorName, celebrityId = '') {
   const actor = String(actorName || '').trim();
   if (!actor) return;
   closeDetail();
@@ -2213,11 +2243,11 @@ async function openActorWorks(actorName) {
   if ($('#vod-search-wrap')) $('#vod-search-wrap').classList.remove('hidden');
   if ($('#magnet-search-wrap')) $('#magnet-search-wrap').classList.add('hidden');
   $('#search-title').textContent = `演员「${actor}」全部作品`;
-  $('#search-progress').textContent = '正在全站聚合该演员作品…';
+  $('#search-progress').textContent = '正在秒级聚合该演员作品…';
   $('#search-grid').innerHTML = '<div class="loading-block" style="grid-column:1/-1"><div class="spinner"></div><p>正在搜索演员作品…</p></div>';
   $('#search-empty').classList.add('hidden');
   try {
-    const r = await API.detailActorWorks(actor);
+    const r = await API.detailActorWorks({ actor, celebrityId });
     if (tok !== S.searchToken) return;
     const items = (r && r.ok && Array.isArray(r.items)) ? r.items : [];
     S.searchItems = items;
@@ -4046,6 +4076,7 @@ function renderTvboxSourcesList(r) {
           <div class="tvbox-source-title">
             <span>${escapeHtml(s.name || '未命名源')}</span>
             <span class="status-pill ${stCls}">${escapeHtml(s.lastStatus || '未检测')}</span>
+            ${s.cached ? '<span class="status-pill completed">已缓存到本地</span>' : ''}
           </div>
           <div class="tvbox-source-url" title="${escapeHtml(s.url || '')}">${escapeHtml(meta)} · ${escapeHtml(s.url || '')}</div>
         </div>
@@ -4163,6 +4194,20 @@ function bindTvboxSourcesAndPanSettings() {
   const selNoneBtn = $('#src-select-none');
   if (selNoneBtn) selNoneBtn.addEventListener('click', () => {
     document.querySelectorAll('.src-batch-chk').forEach(c => { c.checked = false; });
+  });
+  const selUsableBtn = $('#src-select-usable');
+  if (selUsableBtn) selUsableBtn.addEventListener('click', () => {
+    let count = 0;
+    document.querySelectorAll('.tvbox-source-row').forEach(row => {
+      const chk = row.querySelector('.src-batch-chk');
+      const ok = !!row.querySelector('.status-pill.completed');
+      if (chk) {
+        chk.checked = ok;
+        if (ok) count++;
+      }
+    });
+    if (!count) toast('暂无已检测可用的源，请先点击「批量检测可用性」');
+    else toast(`已勾选 ${count} 个经检测可用的源，可点击「批量开启选中」生效`);
   });
   const batchToggle = async enabled => {
     const ids = Array.from(document.querySelectorAll('.src-batch-chk:checked')).map(c => c.dataset.id).filter(Boolean);

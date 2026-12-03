@@ -2,7 +2,7 @@
 //! - 从已启用的 TVBox 多源配置中自动识别网盘站点（夸克 / 阿里云盘 / UC / 百度 / 115 / 迅雷 / 天翼 / PikPak / 移动）
 //! - 并发检索 CMS 站点中的网盘资源并按网盘类型分类筛选，支持设置页自定义各大网盘 Cookie。
 
-use crate::{cms, config, http, state};
+use crate::{cms, config, douban, http, state};
 use futures_util::future::join_all;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -14,6 +14,18 @@ use tauri::{AppHandle, Emitter, Manager};
 
 static PAN_CACHE: Lazy<Mutex<HashMap<String, (Instant, Vec<Value>)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static COVER_CACHE: Lazy<Mutex<HashMap<String, String>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static COVER_DISK_LOADED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
+static RE_CLEAN_TITLE: Lazy<Regex> = Lazy::new(|| {
+    crate::logx::re(r"(?i)(\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）|第[一二三四五六七八九十\d]+[季部集话期]|全\d+集|4K|2160p|1080p|720p|HDR|DV|杜比视界|蓝光|原盘|Remux|WEB-?DL|BD|HD|国语|粤语|中字|特效字幕|合集|更新至.*)")
+});
+static RE_WOGG_CARD: Lazy<Regex> = Lazy::new(|| {
+    crate::logx::re(r#"href="(/voddetail/\d+\.html)"[^>]*title="([^"]+)"[^>]*>.*?data-(?:src|original)="([^"]+)""#)
+});
+static RE_WOGG_CARD_ALT: Lazy<Regex> = Lazy::new(|| {
+    crate::logx::re(r#"data-(?:src|original)="([^"]+)"[^>]*alt="([^"]+)"[^>]*>.*?href="(/voddetail/\d+\.html)""#)
+});
 
 fn map_pansou_type(t: &str) -> (&'static str, &'static str) {
     match t.to_lowercase().as_str() {
@@ -49,7 +61,7 @@ async fn query_pansou(kw: &str) -> Vec<Value> {
     }
     let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
     let url = format!("https://so.252035.xyz/api/search?kw={}", enc);
-    let opts = http::Opts { timeout_secs: 6, ..Default::default() };
+    let opts = http::Opts { timeout_secs: 2, ..Default::default() };
     let Ok(v) = http::fetch_json(&url, &opts).await else {
         return vec![];
     };
@@ -128,10 +140,277 @@ fn is_pan_site_name(name: &str, key: &str) -> bool {
     .any(|w| s.contains(w))
 }
 
-/// 列出当前已启用 TVBox 源中识别到的网盘站点清单 + 最新网盘聚合条目
+fn pan_disk_cache_path(provider: &str) -> std::path::PathBuf {
+    state::cache_root_dir().join(format!("pan_cache_{}.json", provider))
+}
+
+fn read_pan_disk_cache(provider: &str) -> Option<Value> {
+    let raw = std::fs::read_to_string(pan_disk_cache_path(provider)).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    if v["items"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn write_pan_disk_cache(provider: &str, val: &Value) {
+    if val["items"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+        let _ = std::fs::write(pan_disk_cache_path(provider), val.to_string());
+    }
+}
+
+fn clean_title_for_cover(raw: &str) -> String {
+    let cleaned = RE_CLEAN_TITLE.replace_all(raw, " ");
+    let first = cleaned
+        .split(|c| c == '/' || c == '|' || c == '+' || c == '｜')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    first.trim().chars().take(24).collect()
+}
+
+fn ensure_cover_disk_loaded() {
+    let mut loaded = COVER_DISK_LOADED.lock();
+    if *loaded {
+        return;
+    }
+    *loaded = true;
+    let p = state::cache_root_dir().join("cover_match_cache.json");
+    if let Ok(raw) = std::fs::read_to_string(p) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+            let mut c = COVER_CACHE.lock();
+            for (k, v) in map {
+                if !v.is_empty() {
+                    c.insert(k, v);
+                }
+            }
+        }
+    }
+}
+
+fn persist_cover_disk_cache() {
+    let p = state::cache_root_dir().join("cover_match_cache.json");
+    let snap: HashMap<String, String> = {
+        let c = COVER_CACHE.lock();
+        c.iter().take(600).map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    let _ = std::fs::write(p, json!(snap).to_string());
+}
+
+pub fn is_bad_cover(pic: &str) -> bool {
+    let p = pic.trim().to_lowercase();
+    p.is_empty()
+        || (!p.starts_with("http://") && !p.starts_with("https://") && !p.starts_with("cover://"))
+        || p.contains("movie_default")
+        || p.contains("/f/frodo/")
+        || p.contains("nopic")
+        || p.contains("no_pic")
+        || p.contains("placeholder")
+}
+
+pub async fn match_cover_for_title(raw_title: &str) -> String {
+    let clean = clean_title_for_cover(raw_title);
+    if clean.chars().count() < 2 {
+        return String::new();
+    }
+    ensure_cover_disk_loaded();
+    if let Some(hit) = COVER_CACHE.lock().get(&clean).cloned() {
+        return hit;
+    }
+    let enc: String = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
+    let s_url = format!("https://m.douban.com/rexxar/api/v2/search?q={}&type=movie", enc);
+    let opts = http::Opts {
+        headers: vec![
+            ("Referer".into(), "https://m.douban.com/".into()),
+            ("User-Agent".into(), "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into()),
+        ],
+        timeout_secs: 3,
+        ..Default::default()
+    };
+    let mut cover = String::new();
+    if let Ok(v) = http::fetch_json(&s_url, &opts).await {
+        let items = v["subjects"]["items"].as_array().or_else(|| v["contents"]["items"].as_array());
+        if let Some(arr) = items {
+            if let Some(first) = arr.first() {
+                let raw = first["target"]["cover_url"]
+                    .as_str()
+                    .or_else(|| first["target"]["pic"]["normal"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !raw.is_empty() {
+                    cover = douban::poster(raw);
+                }
+            }
+        }
+    }
+    if !cover.is_empty() {
+        let mut c = COVER_CACHE.lock();
+        if c.len() >= 800 {
+            c.clear();
+        }
+        c.insert(clean, cover.clone());
+    }
+    cover
+}
+
+pub async fn enrich_covers(items: &mut [Value]) {
+    ensure_cover_disk_loaded();
+    let mut need_titles: Vec<String> = Vec::new();
+    let mut seen_t = HashSet::new();
+    for it in items.iter() {
+        let pic = it["pic"].as_str().unwrap_or("");
+        if is_bad_cover(pic) {
+            let clean = clean_title_for_cover(it["name"].as_str().unwrap_or(""));
+            if clean.chars().count() >= 2 && COVER_CACHE.lock().get(&clean).is_none() && seen_t.insert(clean.clone()) {
+                need_titles.push(clean);
+                if need_titles.len() >= 14 {
+                    break;
+                }
+            }
+        }
+    }
+    if !need_titles.is_empty() {
+        let futs = need_titles.into_iter().map(|t| async move {
+            let _ = match_cover_for_title(&t).await;
+        });
+        join_all(futs).await;
+        persist_cover_disk_cache();
+    }
+    let cache_snap = COVER_CACHE.lock().clone();
+    for it in items.iter_mut() {
+        let pic = it["pic"].as_str().unwrap_or("");
+        if is_bad_cover(pic) {
+            let clean = clean_title_for_cover(it["name"].as_str().unwrap_or(""));
+            if let Some(hit) = cache_snap.get(&clean) {
+                it["pic"] = json!(hit);
+            }
+        }
+    }
+}
+
+pub async fn ipc_match_cover(args: &Value) -> Value {
+    let title = args["title"].as_str().unwrap_or("").trim();
+    if title.is_empty() {
+        return json!({ "ok": false, "pic": "" });
+    }
+    let pic = match_cover_for_title(title).await;
+    if !pic.is_empty() {
+        persist_cover_disk_cache();
+    }
+    json!({ "ok": !pic.is_empty(), "pic": pic })
+}
+
+async fn query_wogg_pan(kw_opt: Option<&str>, provider_filter: &str) -> Vec<Value> {
+    let opts = http::Opts {
+        headers: vec![("User-Agent".into(), "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".into())],
+        timeout_secs: 3,
+        ..Default::default()
+    };
+    let page_urls: Vec<String> = match kw_opt {
+        Some(kw) if !kw.trim().is_empty() => {
+            let enc: String = url::form_urlencoded::byte_serialize(kw.trim().as_bytes()).collect();
+            vec![format!("https://www.wogg.net/vodsearch/-------------.html?wd={}", enc)]
+        }
+        _ => vec![
+            "https://www.wogg.net/vodtype/1.html".into(),
+            "https://www.wogg.net/vodtype/2.html".into(),
+        ],
+    };
+    let pages = join_all(page_urls.iter().map(|u| http::fetch_text(u, &opts))).await;
+    let mut cards: Vec<(String, String, String)> = Vec::new();
+    let mut seen_href = HashSet::new();
+    for res in pages {
+        let Ok(html) = res else { continue; };
+        let compact = html.replace('\n', " ").replace('\r', " ");
+        for cap in RE_WOGG_CARD.captures_iter(&compact) {
+            let href = cap[1].to_string();
+            let title = cap[2].trim().to_string();
+            let pic = cap[3].replace("&amp;", "&").trim().to_string();
+            if !title.is_empty() && !config::adult_text_hit(&title) && seen_href.insert(href.clone()) {
+                cards.push((href, title, pic));
+                if cards.len() >= 14 { break; }
+            }
+        }
+        if cards.len() < 14 {
+            for cap in RE_WOGG_CARD_ALT.captures_iter(&compact) {
+                let pic = cap[1].replace("&amp;", "&").trim().to_string();
+                let title = cap[2].trim().to_string();
+                let href = cap[3].to_string();
+                if !title.is_empty() && !config::adult_text_hit(&title) && seen_href.insert(href.clone()) {
+                    cards.push((href, title, pic));
+                    if cards.len() >= 14 { break; }
+                }
+            }
+        }
+    }
+    let detail_futs = cards.into_iter().map(|(href, title, pic)| {
+        let opts_c = opts.clone();
+        async move {
+            let detail_url = format!("https://www.wogg.net{}", href);
+            let Ok(html) = http::fetch_text(&detail_url, &opts_c).await else { return vec![]; };
+            let mut out = Vec::new();
+            let mut seen_u = HashSet::new();
+            for m in RE_PAN_URL.find_iter(&html) {
+                let u = m.as_str().trim_end_matches(|c: char| matches!(c, '\\' | '"' | '\'' | '<' | '>')).to_string();
+                if !seen_u.insert(u.clone()) { continue; }
+                let (pk, pl) = detect_pan_provider(&u);
+                out.push(json!({
+                    "vodId": u,
+                    "name": title,
+                    "pic": pic,
+                    "remarks": format!("玩偶直链 · {}", pl),
+                    "siteKey": format!("wogg_{}", pk),
+                    "siteName": "玩偶网盘",
+                    "panProvider": pk,
+                    "panLabel": pl,
+                    "panUrl": u,
+                    "panPwd": "",
+                    "isPanLink": true,
+                }));
+            }
+            out
+        }
+    });
+    let mut items = Vec::new();
+    for batch in join_all(detail_futs).await {
+        for it in batch {
+            let pk = it["panProvider"].as_str().unwrap_or("other");
+            if provider_filter != "all" && pk != provider_filter {
+                continue;
+            }
+            items.push(it);
+        }
+    }
+    items
+}
+
+/// 列出当前已启用 TVBox 源中识别到的网盘站点清单 + 最新网盘聚合条目（支持磁盘秒开缓存 + 后台刷新）
 pub async fn ipc_list(args: &Value) -> Value {
-    let _ = config::ensure_config_loaded();
     let provider = args["provider"].as_str().unwrap_or("all").trim().to_lowercase();
+    let force = args["force"].as_bool().unwrap_or(false);
+    if !force {
+        if let Some(cached) = read_pan_disk_cache(&provider) {
+            let p_clone = provider.clone();
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                h.spawn(async move {
+                    let fresh = ipc_list_live(&p_clone).await;
+                    write_pan_disk_cache(&p_clone, &fresh);
+                });
+            }
+            return cached;
+        }
+    }
+    let fresh = ipc_list_live(&provider).await;
+    write_pan_disk_cache(&provider, &fresh);
+    fresh
+}
+
+async fn ipc_list_live(provider_in: &str) -> Value {
+    let _ = config::ensure_config_loaded();
+    let provider = provider_in.trim().to_lowercase();
     let raw_sites = config::raw_sites_snapshot();
     let mut pan_sites: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
@@ -159,48 +438,25 @@ pub async fn ipc_list(args: &Value) -> Value {
         }));
     }
 
-    // 2. 从 PanSou 聚合接口并发拉取热门电影/4K/剧集资源，确保夸克/UC/阿里/百度/115/迅雷/天翼/PikPak/移动分类均不为空
-    let seed_queries: Vec<&str> = match provider.as_str() {
-        "uc" => vec!["4K", "电影", "剧集", "合集"],
-        "pan115" => vec!["4K", "蓝光", "电影"],
-        "tianyi" => vec!["电影", "4K", "合集"],
-        "pikpak" => vec!["4K", "电影", "2025"],
-        "pan139" => vec!["电影", "剧集", "合集"],
-        _ => vec!["4K", "电影", "剧集"],
-    };
-    let ps_futs = seed_queries.into_iter().map(|q| query_pansou(q));
-    let ps_batches = join_all(ps_futs).await;
-
-    let mut items: Vec<Value> = Vec::new();
-    let mut seen_urls = HashSet::new();
-    for batch in ps_batches {
-        for v in batch {
-            let pk = v["panProvider"].as_str().unwrap_or("other");
-            if provider != "all" && pk != provider {
-                continue;
-            }
-            let u = v["panUrl"].as_str().unwrap_or("").to_string();
-            if !u.is_empty() && seen_urls.insert(u) {
-                items.push(v);
-            }
-        }
-    }
-
-    // 3. 补充已启用 TVBox 源中的网盘直连 CMS 站点条目
+    // 2. 并发拉取：玩偶直链(含UC/夸克/百度/阿里+真实海报) + PanSou(1次快探2s超时) + 健康网盘CMS(3s超时)
     let cms_sites = config::current_sites();
     let mut target_sites: Vec<config::Site> = cms_sites
         .iter()
-        .filter(|s| is_pan_site_name(&s.name, &s.key))
+        .filter(|s| is_pan_site_name(&s.name, &s.key) && !config::is_site_in_cooldown(&s.key))
         .cloned()
         .collect();
+    target_sites.sort_by_key(|s| config::site_latency_score(&s.key));
     target_sites.truncate(6);
 
-    let futs = target_sites.into_iter().map(|site| async move {
-        match cms::list(&site, "", 1, 4).await {
+    let cms_fut = join_all(target_sites.into_iter().map(|site| async move {
+        let t0 = Instant::now();
+        let res = cms::list(&site, "", 1, 3).await;
+        config::record_site_health(&site.key, res.is_ok(), t0.elapsed().as_millis() as u64);
+        match res {
             Ok(res) => res
                 .list
                 .into_iter()
-                .take(6)
+                .take(8)
                 .map(|mut v| {
                     let play_hint = format!(
                         "{} {} {} {}",
@@ -224,9 +480,34 @@ pub async fn ipc_list(args: &Value) -> Value {
                 .collect::<Vec<_>>(),
             Err(_) => vec![],
         }
-    });
+    }));
 
-    for batch in join_all(futs).await {
+    let seed_kw = if provider == "uc" { "电影" } else { "4K" };
+    let (wogg_items, ps_items, cms_batches) = tokio::join!(
+        query_wogg_pan(None, &provider),
+        query_pansou(seed_kw),
+        cms_fut
+    );
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen_urls = HashSet::new();
+    for v in wogg_items {
+        let u = v["panUrl"].as_str().unwrap_or("").to_string();
+        if !u.is_empty() && seen_urls.insert(u) {
+            items.push(v);
+        }
+    }
+    for v in ps_items {
+        let pk = v["panProvider"].as_str().unwrap_or("other");
+        if provider != "all" && pk != provider {
+            continue;
+        }
+        let u = v["panUrl"].as_str().unwrap_or("").to_string();
+        if !u.is_empty() && seen_urls.insert(u) {
+            items.push(v);
+        }
+    }
+    for batch in cms_batches {
         for v in batch {
             if config::is_adult_video(&v) { continue; }
             let pk = v["panProvider"].as_str().unwrap_or("other");
@@ -240,6 +521,7 @@ pub async fn ipc_list(args: &Value) -> Value {
             items.push(v);
         }
     }
+    enrich_covers(&mut items).await;
 
     let cookies = state::pan_cookies();
     let configured_cookies: Vec<String> = cookies
@@ -267,13 +549,17 @@ pub async fn ipc_search(args: &Value) -> Value {
     let cms_sites = config::current_sites();
     let mut pan_cms: Vec<config::Site> = cms_sites
         .iter()
-        .filter(|s| is_pan_site_name(&s.name, &s.key))
+        .filter(|s| is_pan_site_name(&s.name, &s.key) && !config::is_site_in_cooldown(&s.key))
         .cloned()
         .collect();
+    pan_cms.sort_by_key(|s| config::site_latency_score(&s.key));
     pan_cms.truncate(6);
 
     let cms_fut = join_all(pan_cms.into_iter().map(|site| async move {
-        match cms::search(&site, kw, 1, 4).await {
+        let t0 = Instant::now();
+        let res = cms::search(&site, kw, 1, 3).await;
+        config::record_site_health(&site.key, res.is_ok(), t0.elapsed().as_millis() as u64);
+        match res {
             Ok(list) => list
                 .into_iter()
                 .map(|mut v| {
@@ -299,10 +585,20 @@ pub async fn ipc_search(args: &Value) -> Value {
             Err(_) => vec![],
         }
     }));
-    let (ps_list, cms_batches) = tokio::join!(query_pansou(kw), cms_fut);
+    let (wogg_list, ps_list, cms_batches) = tokio::join!(
+        query_wogg_pan(Some(kw), &provider),
+        query_pansou(kw),
+        cms_fut
+    );
 
     let mut items: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
+    for v in wogg_list {
+        let u = v["panUrl"].as_str().unwrap_or("").to_string();
+        if !u.is_empty() && seen.insert(u) {
+            items.push(v);
+        }
+    }
     for v in ps_list {
         let pk = v["panProvider"].as_str().unwrap_or("other");
         if provider != "all" && pk != provider {
@@ -326,6 +622,7 @@ pub async fn ipc_search(args: &Value) -> Value {
             }
         }
     }
+    enrich_covers(&mut items).await;
     json!({ "ok": true, "items": items })
 }
 
@@ -361,10 +658,10 @@ pub async fn ipc_probe_with_cookie(args: &Value) -> Value {
 
 pub fn provider_login_info(provider: &str) -> Option<(&'static str, &'static str, &'static str, &'static [&'static str])> {
     match provider {
-        "quark" => Some(("夸克网盘", "https://pan.quark.cn/", "支持 夸克App扫码 / 手机号短信验证码 / 淘宝微信登录", &["__puus", "b-user-id"])),
-        "aliyun" => Some(("阿里云盘", "https://www.alipan.com/sign/in", "支持 阿里云盘App扫码 / 手机号短信验证码 / 支付宝微信登录", &["cna", "token", "refresh_token", "isg"])),
+        "quark" => Some(("夸克网盘", "https://pan.quark.cn/", "支持 夸克App扫码 / 手机号短信验证码 / 淘宝微信登录", &["__puus"])),
+        "aliyun" => Some(("阿里云盘", "https://www.alipan.com/sign/in", "支持 阿里云盘App扫码 / 手机号短信验证码 / 支付宝微信登录", &["token", "refresh_token", "auth_token"])),
         "uc" => Some(("UC 网盘", "https://drive.uc.cn/", "支持 UC App扫码 / 手机号短信验证码登录", &["__puus", "kps"])),
-        "baidu" => Some(("百度网盘", "https://pan.baidu.com/", "支持 百度App扫码 / 短信验证码 / 微信 / QQ 登录", &["BDUSS", "STOKEN"])),
+        "baidu" => Some(("百度网盘", "https://pan.baidu.com/", "支持 百度App扫码 / 短信验证码 / 微信 / QQ 登录", &["BDUSS"])),
         "pan115" => Some(("115 网盘", "https://115.com/?mode=login", "支持 115 App扫码 / 手机号短信验证码登录", &["UID", "CID", "SEID"])),
         "thunder" => Some(("迅雷云盘", "https://pan.xunlei.com/", "支持 迅雷App扫码 / 短信验证码 / 微信 / QQ 登录", &["sessionid", "userid"])),
         "tianyi" => Some(("天翼云盘", "https://cloud.189.cn/", "支持 天翼App扫码 / 手机号短信验证码 / 微信 / QQ 登录", &["COOKIE_LOGIN_USER", "SSON"])),
@@ -383,24 +680,23 @@ fn extract_window_cookies(win: &tauri::WebviewWindow, url_str: &str) -> (String,
         return (String::new(), false);
     };
     let mut pairs: Vec<String> = Vec::new();
-    let mut names: HashSet<String> = HashSet::new();
     for c in &cookies {
         let n = c.name().trim();
         let v = c.value().trim();
         if !n.is_empty() && !v.is_empty() {
-            names.insert(n.to_string());
             pairs.push(format!("{}={}", n, v));
         }
     }
     let joined = pairs.join("; ");
-    (!joined.is_empty(), true);
-    let _ = names;
     (joined, !cookies.is_empty())
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn has_auth_cookie(provider: &str, cookie_str: &str) -> bool {
     let Some((_, _, _, keys)) = provider_login_info(provider) else { return false; };
+    if provider == "pan115" {
+        return keys.iter().all(|k| cookie_str.contains(&format!("{}=", k)));
+    }
     keys.iter().any(|k| cookie_str.contains(&format!("{}=", k)))
 }
 
@@ -435,21 +731,33 @@ pub async fn ipc_open_login(app: &AppHandle, args: &Value) -> Value {
         &win_label,
         tauri::WebviewUrl::External(parsed),
     )
-    .title(format!("{} 登录（登录后自动获取 Cookie）", label_cn))
+    .title(format!("{} 登录（完成后将自动获取 Cookie）", label_cn))
     .inner_size(980.0, 720.0)
     .center();
     match builder.build() {
-        Ok(_win) => {
+        Ok(win) => {
+            let (initial_cookie, _) = extract_window_cookies(&win, login_url);
             let app_c = app.clone();
             let prov_c = provider.clone();
             let lbl_c = win_label.clone();
             let url_c = login_url.to_string();
             tauri::async_runtime::spawn(async move {
+                // 先等待页面初始脚本加载完成，再记录初始匿名 Cookie，避免未登录就误触发
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let base_cookie = app_c
+                    .get_webview_window(&lbl_c)
+                    .map(|w| extract_window_cookies(&w, &url_c).0)
+                    .unwrap_or(initial_cookie);
                 for _ in 0..150 {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     let Some(w) = app_c.get_webview_window(&lbl_c) else { break; };
-                    let (cookie_str, _) = extract_window_cookies(&w, &url_c);
-                    if !cookie_str.is_empty() && has_auth_cookie(&prov_c, &cookie_str) {
+                    let cur_url = w.url().map(|u| u.to_string()).unwrap_or_else(|_| url_c.clone());
+                    let (mut cookie_str, _) = extract_window_cookies(&w, &cur_url);
+                    if cookie_str.is_empty() && cur_url != url_c {
+                        cookie_str = extract_window_cookies(&w, &url_c).0;
+                    }
+                    // 必须真正发生了登录变化（新增了鉴权 Cookie），才自动填入并关闭窗口
+                    if !cookie_str.is_empty() && cookie_str != base_cookie && has_auth_cookie(&prov_c, &cookie_str) {
                         save_captured_cookie(&app_c, &prov_c, &cookie_str, true);
                         let _ = w.close();
                         break;
