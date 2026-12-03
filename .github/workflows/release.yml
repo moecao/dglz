@@ -108,7 +108,7 @@ jobs:
           echo "::notice::release $TAG ready, id=$id, platforms will upload installers as assets"
 
   windows:
-    needs: create-release
+    needs: [create-release, prepare]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -118,17 +118,21 @@ jobs:
           workspaces: .
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
-      - uses: tauri-apps/tauri-action@v0
+      - name: Build Windows NSIS
+        working-directory: ${{ env.APP_DIR }}
+        run: cargo tauri build --bundles nsis
+      - name: Upload Windows installer
+        uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          projectPath: ${{ env.APP_DIR }}
-          tauriScript: cargo tauri
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: --bundles nsis
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          draft: false
+          fail_on_unmatched_files: true
+          files: target/release/bundle/nsis/*-setup.exe
 
   macos:
-    needs: create-release
+    needs: [create-release, prepare]
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -148,17 +152,18 @@ jobs:
       - name: Generate macOS icons (.icns)
         working-directory: ${{ env.APP_DIR }}/src-tauri
         run: cargo tauri icon assets/icon.png --output icons-gen
-      - uses: tauri-apps/tauri-action@v0
+      - name: Build macOS DMG
+        working-directory: ${{ env.APP_DIR }}
+        run: cargo tauri build --target ${{ matrix.target }} --bundles dmg --config '{"bundle":{"icon":["icons-gen/icon.icns","icons-gen/icon.png"]}}'
+      - name: Upload macOS DMG
+        uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          projectPath: ${{ env.APP_DIR }}
-          tauriScript: cargo tauri
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: >-
-            --target ${{ matrix.target }}
-            --bundles dmg
-            --config '{"bundle":{"icon":["icons-gen/icon.icns","icons-gen/icon.png"]}}'
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          draft: false
+          fail_on_unmatched_files: true
+          files: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
 
   linux:
     needs: [create-release, prepare]
@@ -175,7 +180,7 @@ jobs:
           workspaces: .
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
-      - name: Pre-build Linux (surface errors)
+      - name: Build Linux AppImage & Deb
         working-directory: ${{ env.APP_DIR }}
         env:
           NO_STRIP: true
@@ -187,16 +192,7 @@ jobs:
             msg=$(grep -vE '^\s*(Compiling|Downloaded|Downloading|Fresh|Checking)' /tmp/linux-build.log | grep -vE '^\s*$' | tail -n 40 | cut -c1-300 | awk '{printf "%s%%0A", $0}')
             echo "::error title=linux-build-failed::${msg}"
           fi
-          exit 0
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NO_STRIP: true
-        with:
-          projectPath: ${{ env.APP_DIR }}
-          tauriScript: cargo tauri
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: --bundles appimage,deb
+          exit $rc
       - name: Build standalone & Arch Linux packages
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -246,7 +242,7 @@ jobs:
             "depend = gst-plugin-pipewire" \
             > "$pkgroot/.PKGINFO"
           tar --numeric-owner --owner=0 --group=0 -C "$pkgroot" -cf - .PKGINFO usr | zstd -q -T0 -19 -o "SiyecaoTV_${TAG}_x86_64.pkg.tar.zst"
-      - name: Upload Linux standalone & Arch packages
+      - name: Upload Linux packages
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -255,6 +251,8 @@ jobs:
           draft: false
           fail_on_unmatched_files: true
           files: |
+            target/release/bundle/appimage/*.AppImage
+            target/release/bundle/deb/*.deb
             SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_x86_64.tar.gz
             SiyecaoTV_${{ needs.prepare.outputs.tag }}_x86_64.pkg.tar.zst
 
