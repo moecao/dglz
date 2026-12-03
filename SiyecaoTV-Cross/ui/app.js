@@ -1801,6 +1801,7 @@ async function doMagnetSearch(keyword) {
     return;
   }
   const items = r.items || [];
+  P.magnets = items;
   $('#search-progress').textContent = '共 ' + items.length + ' 条磁力（点击 P2P 边下边播）';
   if (!items.length) { $('#search-empty').classList.remove('hidden'); return; }
   const frag = document.createDocumentFragment();
@@ -1882,6 +1883,7 @@ async function tryAutoMagnetPlay(title) {
   try {
     const r = await API.magnetSearch({ keyword: kw });
     const items = (r && r.ok && r.items) || [];
+    P.magnets = items;
     const best = items.find(x => Number(x.seeders || 0) > 0) || items[0];
     if (!best) return false;
     toast('已自动匹配磁力：' + (best.title || kw), 3000);
@@ -1897,6 +1899,7 @@ async function searchAndAttachMagnets(title) {
   if (!kw || !API.magnetSearch) return;
   const r = await API.magnetSearch({ keyword: kw });
   if (!S.detail || !r || !r.ok || !r.items || !r.items.length) return;
+  P.magnets = r.items;
   const box = $('#detail-episodes');
   const statusEl = $('#detail-ep-status');
   if (statusEl) statusEl.textContent = '已匹配 ' + r.items.length + ' 条磁力资源（P2P 边下边播）';
@@ -1913,6 +1916,47 @@ async function searchAndAttachMagnets(title) {
   box.appendChild(wrap);
 }
 
+function renderPlayerMagnetList(items) {
+  const box = $('#player-magnet-list');
+  if (!box) return;
+  box.innerHTML = '';
+  const list = Array.isArray(items) ? items : (P.magnets || []);
+  if (!list.length) {
+    box.innerHTML = '<div class="muted small" style="padding:12px">暂无磁力源，可在上方输入英文名或年份搜索</div>';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const it of list) {
+    const b = document.createElement('button');
+    b.className = 'line-item' + (P.currentRaw && it.magnet === P.currentRaw ? ' active' : '');
+    const title = escapeHtml(it.title || '未知资源');
+    const meta = `做种 ${Number(it.seeders || 0)} · ${escapeHtml(it.size || '未知大小')} · ${escapeHtml(it.source || 'P2P')}`;
+    b.innerHTML = `<span class="line-item-name">${title}</span><span class="muted small">${meta}</span>`;
+    b.addEventListener('click', () => {
+      const md = $('#magnet-drawer');
+      if (md) md.classList.add('hidden');
+      playMagnet(it, P.title || it.title);
+    });
+    frag.appendChild(b);
+  }
+  box.appendChild(frag);
+}
+
+async function searchPlayerMagnets(kw) {
+  const q = String(kw || '').trim();
+  const box = $('#player-magnet-list');
+  if (!q || !API.magnetSearch) return;
+  if (box) box.innerHTML = '<div class="muted small" style="padding:12px">正在并发搜索磁力源…</div>';
+  try {
+    const r = await API.magnetSearch({ keyword: q });
+    const items = (r && r.ok && r.items) || [];
+    P.magnets = items;
+    renderPlayerMagnetList(items);
+  } catch (_) {
+    if (box) box.innerHTML = '<div class="muted small" style="padding:12px">磁力搜索失败，请更换关键词重试</div>';
+  }
+}
+
 function updateCacheUI(st) {
   const btn = $('#player-cache-btn');
   const textEl = $('#cache-status-text');
@@ -1927,6 +1971,10 @@ function updateCacheUI(st) {
   const pct = Math.max(0, Math.min(100, Number(st.progress) || 0));
   if (fillEl) fillEl.style.width = pct + '%';
   const sizeStr = st.bytes ? ' · ' + formatCacheBytes(st.bytes) : '';
+  if (P.p2pStreamId && !P.playbackStarted && P.active) {
+    const spd = st.speedMbps ? Number(st.speedMbps).toFixed(2) + ' MB/s · ' : '';
+    setPlayerStatus(`P2P 缓冲中 · ${spd}已下 ${formatCacheBytes(st.bytes || 0)}`);
+  }
   if (st.status === 'ready') {
     btn.textContent = '已缓存·另存';
     if (textEl) textEl.textContent = '缓存完成 (100%' + sizeStr + ')，可另存到本地';
@@ -2781,11 +2829,40 @@ function bindPlayerControls() {
     $('#line-drawer').classList.toggle('hidden');
     $('#ep-drawer').classList.add('hidden');
     $('#cache-drawer').classList.add('hidden');
+    const md = $('#magnet-drawer');
+    if (md) md.classList.add('hidden');
+  });
+  const pmBtn = $('#player-magnet-btn');
+  if (pmBtn) pmBtn.addEventListener('click', () => {
+    const md = $('#magnet-drawer');
+    if (!md) return;
+    const willOpen = md.classList.contains('hidden');
+    md.classList.toggle('hidden');
+    $('#line-drawer').classList.add('hidden');
+    $('#ep-drawer').classList.add('hidden');
+    $('#cache-drawer').classList.add('hidden');
+    if (willOpen) {
+      const inp = $('#player-magnet-input');
+      if (inp && !inp.value.trim()) inp.value = P.title || '';
+      if (P.magnets && P.magnets.length) renderPlayerMagnetList(P.magnets);
+      else if (inp && inp.value.trim()) searchPlayerMagnets(inp.value.trim());
+    }
+  });
+  const pmSearchBtn = $('#player-magnet-search-btn');
+  if (pmSearchBtn) pmSearchBtn.addEventListener('click', () => {
+    const inp = $('#player-magnet-input');
+    if (inp && inp.value.trim()) searchPlayerMagnets(inp.value.trim());
+  });
+  const pmInput = $('#player-magnet-input');
+  if (pmInput) pmInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && pmInput.value.trim()) searchPlayerMagnets(pmInput.value.trim());
   });
   $('#player-eps-btn').addEventListener('click', () => {
     $('#ep-drawer').classList.toggle('hidden');
     $('#line-drawer').classList.add('hidden');
     $('#cache-drawer').classList.add('hidden');
+    const md = $('#magnet-drawer');
+    if (md) md.classList.add('hidden');
     renderEpisodeDrawer(P.lines[P.lineIndex]);
   });
   $('#player-cache-btn').addEventListener('click', () => {
@@ -3458,7 +3535,7 @@ function pushNavStep() {
 
 function goBack() {
   if (P.active) {
-    const openDrawer = ['#line-drawer', '#ep-drawer', '#cache-drawer'].find(sel => $(sel) && !$(sel).classList.contains('hidden'));
+    const openDrawer = ['#line-drawer', '#ep-drawer', '#cache-drawer', '#magnet-drawer'].find(sel => $(sel) && !$(sel).classList.contains('hidden'));
     if (openDrawer) { $(openDrawer).classList.add('hidden'); return true; }
     hidePlayer();
     updateNavBackBtn();

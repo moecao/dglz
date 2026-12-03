@@ -14,14 +14,19 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
-const TRACKERS: [&str; 7] = [
+const TRACKERS: [&str; 12] = [
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
     "udp://open.demonii.com:1337/announce",
     "udp://exodus.desync.com:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.tiny-vps.com:6969/announce",
+    "udp://tracker.moeking.me:6969/announce",
+    "udp://retracker.lanta.me:2710/announce",
     "http://tracker.openbittorrent.com:80/announce",
     "https://tracker.tamersunion.org:443/announce",
+    "https://tracker.lilithraws.org:443/announce",
 ];
 
 static SESSION: AsyncMutex<Option<Arc<Session>>> = AsyncMutex::const_new(None);
@@ -70,6 +75,7 @@ async fn get_session() -> Result<Arc<Session>, String> {
             ..Default::default()
         }),
         persistence: None,
+        concurrent_init_limit: Some(8),
         ..Default::default()
     };
     let sess = Session::new_with_opts(dir, opts)
@@ -218,27 +224,64 @@ async fn search_solidtorrents(kw: &str) -> Vec<Value> {
         .collect()
 }
 
+async fn search_torrents_csv(kw: &str) -> Vec<Value> {
+    let enc: String = url::form_urlencoded::byte_serialize(kw.as_bytes()).collect();
+    let url = format!("https://torrents-csv.com/service/search?q={}&size=25", enc);
+    let opts = http::Opts { timeout_secs: 6, ..Default::default() };
+    let Ok(v) = http::fetch_json(&url, &opts).await else { return vec![]; };
+    let Some(arr) = v["torrents"].as_array() else { return vec![]; };
+    arr.iter()
+        .filter_map(|it| {
+            let name = sv(&it["name"]);
+            let hash = sv(&it["infohash"]).to_lowercase();
+            if hash.len() != 40 || name.is_empty() {
+                return None;
+            }
+            let size_bytes = it["size_bytes"].as_u64().unwrap_or(0);
+            let seeders = it["seeders"].as_u64().unwrap_or(0);
+            let leechers = it["leechers"].as_u64().unwrap_or(0);
+            Some(json!({
+                "title": name,
+                "hash": hash,
+                "magnet": build_magnet(&hash, &name),
+                "sizeBytes": size_bytes,
+                "size": format_size(size_bytes),
+                "seeders": seeders,
+                "leechers": leechers,
+                "source": "T-CSV"
+            }))
+        })
+        .collect()
+}
+
 pub async fn search(args: &Value) -> Value {
     let kw = sv(&args["keyword"]).trim().to_string();
     if kw.is_empty() {
         return json!({ "ok": false, "error": "请输入搜索关键词" });
     }
-    let (a, b, c) = tokio::join!(
+    let (a, b, c, d) = tokio::join!(
         search_apibay(&kw),
         search_yts(&kw),
-        search_solidtorrents(&kw)
+        search_solidtorrents(&kw),
+        search_torrents_csv(&kw)
     );
     let mut combined = Vec::new();
     combined.extend(a);
     combined.extend(b);
     combined.extend(c);
+    combined.extend(d);
 
     let q_norm = names::normalize_name(&kw, false);
     let mut seen = HashSet::new();
     let mut items: Vec<Value> = Vec::new();
     for it in combined {
         let title = sv(&it["title"]);
-        if config::adult_text_hit(&title) || names::is_sensitive_category(&title) {
+        let low = title.to_lowercase();
+        if config::adult_text_hit(&title)
+            || names::is_sensitive_category(&title)
+            || low.contains(".iso")
+            || low.contains("bdmv")
+        {
             continue;
         }
         let hash = sv(&it["hash"]);
@@ -250,7 +293,12 @@ pub async fn search(args: &Value) -> Value {
     }
 
     items.sort_by_key(|it| {
-        let t_norm = names::normalize_name(&sv(&it["title"]), false);
+        let raw_title = sv(&it["title"]);
+        let low = raw_title.to_lowercase();
+        let t_norm = names::normalize_name(&raw_title, false);
+        let seeders = it["seeders"].as_u64().unwrap_or(0);
+        let size_bytes = it["sizeBytes"].as_u64().unwrap_or(0);
+        let no_seed: u8 = if seeders == 0 { 1 } else { 0 };
         let match_tier: u8 = if !q_norm.is_empty() && t_norm == q_norm {
             0
         } else if !q_norm.is_empty() && t_norm.contains(&q_norm) {
@@ -258,8 +306,15 @@ pub async fn search(args: &Value) -> Value {
         } else {
             2
         };
-        let seeders = it["seeders"].as_u64().unwrap_or(0);
-        (match_tier, std::cmp::Reverse(seeders))
+        let good_size = (150 * 1024 * 1024..=8 * 1024 * 1024 * 1024).contains(&size_bytes);
+        let format_tier: u8 = if (low.contains("mp4") || low.contains("x264") || low.contains("h264")) && good_size {
+            0
+        } else if good_size {
+            1
+        } else {
+            2
+        };
+        (no_seed, match_tier, format_tier, std::cmp::Reverse(seeders))
     });
     items.truncate(40);
 

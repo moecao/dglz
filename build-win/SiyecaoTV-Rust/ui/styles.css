@@ -679,3 +679,5 @@ main { flex: 1; overflow-y: auto; overflow-x: hidden; padding-top: 66px; }
 .magnet-card:hover { border-color: var(--accent); background: rgba(74,224,146,0.08); }
 .magnet-card strong { font-size: 13px; line-height: 1.35; word-break: break-all; }
 .magnet-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--text-dim); }
+.magnet-drawer-search { display: flex; gap: 8px; padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,.08); }
+.magnet-drawer-search input { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 8px; border: 1px solid rgba(255,255,255,.14); background: rgba(255,255,255,.06); color: var(--text); font-size: 13px; }
