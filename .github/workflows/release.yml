@@ -168,7 +168,7 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-pulseaudio gstreamer1.0-alsa
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf zstd gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-pulseaudio gstreamer1.0-alsa
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
@@ -212,6 +212,56 @@ jobs:
             gh release upload "$TAG" "SiyecaoTV_${TAG}_linux_x86_64.tar.gz" --clobber && break
             sleep 3
           done
+      - name: Build & upload Arch Linux package (.pkg.tar.zst)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          pkgroot="/tmp/arch-pkg"
+          rm -rf "$pkgroot"
+          mkdir -p "$pkgroot/usr/bin" "$pkgroot/usr/share/applications" "$pkgroot/usr/share/icons/hicolor/128x128/apps"
+          install -m755 siyecao-tv "$pkgroot/usr/bin/siyecao-tv"
+          [ -f "$APP_DIR/src-tauri/assets/128x128.png" ] && install -m644 "$APP_DIR/src-tauri/assets/128x128.png" "$pkgroot/usr/share/icons/hicolor/128x128/apps/siyecao-tv.png"
+          printf '%s\n' \
+            '[Desktop Entry]' \
+            'Name=四叶草TV' \
+            'Comment=四叶草TV 终极版本1.0 - 跨平台影视聚合播放器' \
+            'Exec=/usr/bin/siyecao-tv' \
+            'Icon=siyecao-tv' \
+            'Terminal=false' \
+            'Type=Application' \
+            'Categories=AudioVideo;Video;Player;' \
+            > "$pkgroot/usr/share/applications/siyecao-tv.desktop"
+          PKGVER="${TAG#v}"
+          PKGVER="${PKGVER//-/.}"
+          SIZE=$(du -sb "$pkgroot/usr" | awk '{print $1}')
+          BUILDDATE=$(date +%s)
+          printf '%s\n' \
+            "pkgname = siyecao-tv" \
+            "pkgver = ${PKGVER}-1" \
+            "pkgdesc = 四叶草TV 终极版本1.0 - 跨平台影视聚合播放器" \
+            "url = https://github.com/moecao/dglz" \
+            "builddate = ${BUILDDATE}" \
+            "packager = GitHub Actions <actions@github.com>" \
+            "size = ${SIZE}" \
+            "arch = x86_64" \
+            "license = custom" \
+            "depend = webkit2gtk-4.1" \
+            "depend = gtk3" \
+            "depend = libayatana-appindicator" \
+            "depend = gst-plugins-good" \
+            "depend = gst-plugins-bad" \
+            "depend = gst-plugins-ugly" \
+            "depend = gst-libav" \
+            "depend = gst-plugin-pipewire" \
+            > "$pkgroot/.PKGINFO"
+          ARCH_PKG="SiyecaoTV_${TAG}_x86_64.pkg.tar.zst"
+          tar --numeric-owner --owner=0 --group=0 -C "$pkgroot" -cf - .PKGINFO usr | zstd -q -T0 -19 -o "$ARCH_PKG"
+          for i in 1 2 3; do
+            gh release upload "$TAG" "$ARCH_PKG" --clobber && exit 0
+            sleep 3
+          done
+          exit 1
 
   android:
     needs: [create-release, prepare]
