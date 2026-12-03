@@ -201,21 +201,29 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
         run: |
           bin="target/release/siyecao-tv"
           [ -f "$bin" ] || bin=$(find . -maxdepth 4 -path '*/release/siyecao-tv' -type f | head -1)
           [ -f "$bin" ] || { echo "standalone binary not found"; exit 1; }
           cp -f "$bin" siyecao-tv
           chmod +x siyecao-tv
-          tar -czf "SiyecaoTV_${TAG}_linux_x86_64.tar.gz" siyecao-tv
+          TGZ="SiyecaoTV_${TAG}_linux_x86_64.tar.gz"
+          tar -czf "$TGZ" siyecao-tv
           for i in 1 2 3; do
-            gh release upload "$TAG" "SiyecaoTV_${TAG}_linux_x86_64.tar.gz" --clobber && break
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/gzip" \
+              --data-binary "@${TGZ}" \
+              "https://uploads.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?name=${TGZ}" && break
             sleep 3
           done
       - name: Build & upload Arch Linux package (.pkg.tar.zst)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
         run: |
           pkgroot="/tmp/arch-pkg"
           rm -rf "$pkgroot"
@@ -258,7 +266,12 @@ jobs:
           ARCH_PKG="SiyecaoTV_${TAG}_x86_64.pkg.tar.zst"
           tar --numeric-owner --owner=0 --group=0 -C "$pkgroot" -cf - .PKGINFO usr | zstd -q -T0 -19 -o "$ARCH_PKG"
           for i in 1 2 3; do
-            gh release upload "$TAG" "$ARCH_PKG" --clobber && exit 0
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/zstd" \
+              --data-binary "@${ARCH_PKG}" \
+              "https://uploads.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?name=${ARCH_PKG}" && exit 0
             sleep 3
           done
           exit 1
@@ -341,9 +354,16 @@ jobs:
       - name: Upload APK to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
         run: |
+          APK="SiyecaoTV_${TAG}_android.apk"
           for i in 1 2 3; do
-            gh release upload "$TAG" "SiyecaoTV_${TAG}_android.apk" --clobber && exit 0
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/vnd.android.package-archive" \
+              --data-binary "@${APK}" \
+              "https://uploads.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?name=${APK}" && exit 0
             sleep 3
           done
           exit 1
