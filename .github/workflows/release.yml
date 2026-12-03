@@ -65,16 +65,22 @@ jobs:
           NOTES="自动构建：Windows / macOS / Linux / Android（基于最新 Rust/Tauri 跨平台代码）"
           echo "TAG=[$TAG]  TARGET_SHA=[$TARGET_SHA]  API=[$API]"
 
-          # 1) 查找已有 release（含 draft）；若存在则复用并确保非 draft、指向最新 TARGET_SHA
-          id=$(gh api "$API/releases?per_page=30" --jq ".[] | select(.tag_name == \"$TAG\") | .id" 2>/dev/null | head -n1)
+          # 1) 先查公开 tag release，查不到再从列表（含草稿）里按 tag_name 找
+          id=$(gh api "$API/releases/tags/$TAG" --jq .id 2>/dev/null)
+          if [ -z "$id" ]; then
+            id=$(gh api "$API/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | .id" 2>/dev/null | head -n1)
+          fi
           if [ -n "$id" ]; then
             echo "release $TAG already exists (id=$id) -> reuse & publish"
-            gh api -X PATCH "$API/releases/$id" -f tag_name="$TAG" -f target_commitish="$TARGET_SHA" -f name="四叶草TV 终极版本1.0 $TAG" -f draft=false >/dev/null 2>&1
+            gh api -X PATCH "$API/releases/$id" -f tag_name="$TAG" -f target_commitish="$TARGET_SHA" -f name="四叶草TV 终极版本1.0 $TAG" -F draft=false >/dev/null 2>&1
           else
             echo "creating release $TAG ..."
             gh release create "$TAG" --title "四叶草TV 终极版本1.0 $TAG" --notes "$NOTES" --target "$TARGET_SHA"
             echo "gh release create exit=$?"
-            id=$(gh api "$API/releases?per_page=30" --jq ".[] | select(.tag_name == \"$TAG\") | .id" 2>/dev/null | head -n1)
+            id=$(gh api "$API/releases/tags/$TAG" --jq .id 2>/dev/null)
+            if [ -z "$id" ]; then
+              id=$(gh api "$API/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | .id" 2>/dev/null | head -n1)
+            fi
           fi
 
           # 2) 重跑时清掉同名旧资产，避免 already_exists
@@ -84,15 +90,14 @@ jobs:
             done
           fi
 
-          # 3) 兜底再确认 release id 与发布态
+          # 3) 兜底再确认 release id 与发布态（注意布尔字段必须用 -F）
           if [ -z "$id" ]; then
-            echo "not found via list, retry via REST POST"
-            gh api -X POST "$API/releases" -f tag_name="$TAG" -f name="四叶草TV 终极版本1.0 $TAG" -f target_commitish="$TARGET_SHA" -f body="$NOTES" -f draft=false -f prerelease=false
-            id=$(gh api "$API/releases?per_page=30" --jq ".[] | select(.tag_name == \"$TAG\") | .id" 2>/dev/null | head -n1)
+            echo "not found, retry via REST POST"
+            id=$(gh api -X POST "$API/releases" -f tag_name="$TAG" -f name="四叶草TV 终极版本1.0 $TAG" -f target_commitish="$TARGET_SHA" -f body="$NOTES" -F draft=false -F prerelease=false --jq .id 2>/dev/null)
           fi
 
           if [ -n "$id" ]; then
-            gh api -X PATCH "$API/releases/$id" -f draft=false >/dev/null 2>&1
+            gh api -X PATCH "$API/releases/$id" -F draft=false >/dev/null 2>&1
           fi
 
           if [ -z "$id" ]; then
