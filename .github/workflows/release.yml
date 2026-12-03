@@ -28,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.t.outputs.tag }}
+      semver: ${{ steps.t.outputs.semver }}
     steps:
       - uses: actions/checkout@v4
       - id: t
@@ -39,11 +40,13 @@ jobs:
           elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
             TAG="$GITHUB_REF_NAME"
           else
-            BASE=$(python3 -c "import json;print(json.load(open('SiyecaoTV-Cross/src-tauri/tauri.conf.json'))['package']['version'])" 2>/dev/null || echo 6.1.4)
+            BASE=$(python3 -c "import json;print(json.load(open('SiyecaoTV-Cross/src-tauri/tauri.conf.json'))['version'])" 2>/dev/null || echo 6.2.0)
             TAG="v${BASE}-$(TZ=Asia/Shanghai date +%Y%m%d)"
           fi
+          SEMVER=$(echo "${TAG#v}" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || echo "6.2.0")
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Release tag: $TAG"
+          echo "semver=$SEMVER" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $TAG (semver=$SEMVER)"
 
   create-release:
     needs: prepare
@@ -116,11 +119,26 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: .
+      - name: Sync version
+        shell: bash
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          sed -i -E "0,/^version = \"[^\"]+\"/s//version = \"${SEMVER}\"/" Cargo.toml
+          sed -i -E "s/\"version\": \"[^\"]+\"/\"version\": \"${SEMVER}\"/" SiyecaoTV-Cross/src-tauri/tauri.conf.json
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
       - name: Build Windows NSIS
         working-directory: ${{ env.APP_DIR }}
         run: cargo tauri build --bundles nsis
+      - name: Prepare Windows artifact
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          f=$(find target/release/bundle/nsis -maxdepth 1 -name '*-setup.exe' | head -1)
+          [ -n "$f" ] || { echo "nsis exe not found"; exit 1; }
+          cp -f "$f" "SiyecaoTV_${TAG}_windows_x64-setup.exe"
       - name: Upload Windows installer
         uses: softprops/action-gh-release@v2
         env:
@@ -129,7 +147,7 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           draft: false
           fail_on_unmatched_files: true
-          files: target/release/bundle/nsis/*-setup.exe
+          files: SiyecaoTV_${{ needs.prepare.outputs.tag }}_windows_x64-setup.exe
 
   macos:
     needs: [create-release, prepare]
@@ -147,6 +165,12 @@ jobs:
         with:
           workspaces: .
           key: ${{ matrix.target }}
+      - name: Sync version
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          python3 -c "import re, pathlib; p=pathlib.Path('Cargo.toml'); p.write_text(re.sub(r'^version = \"[^\"]+\"', f'version = \"${SEMVER}\"', p.read_text(), count=1, flags=re.M))"
+          python3 -c "import json, pathlib; p=pathlib.Path('SiyecaoTV-Cross/src-tauri/tauri.conf.json'); d=json.loads(p.read_text()); d['version']='${SEMVER}'; p.write_text(json.dumps(d, ensure_ascii=False, indent=2))"
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
       - name: Generate macOS icons (.icns)
@@ -155,6 +179,14 @@ jobs:
       - name: Build macOS DMG
         working-directory: ${{ env.APP_DIR }}
         run: cargo tauri build --target ${{ matrix.target }} --bundles dmg --config '{"bundle":{"icon":["icons-gen/icon.icns","icons-gen/icon.png"]}}'
+      - name: Prepare macOS artifact
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ARCH: ${{ matrix.target == 'aarch64-apple-darwin' && 'aarch64' || 'x64' }}
+        run: |
+          f=$(find "target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -1)
+          [ -n "$f" ] || { echo "dmg not found"; exit 1; }
+          cp -f "$f" "SiyecaoTV_${TAG}_macos_${ARCH}.dmg"
       - name: Upload macOS DMG
         uses: softprops/action-gh-release@v2
         env:
@@ -163,7 +195,7 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           draft: false
           fail_on_unmatched_files: true
-          files: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          files: SiyecaoTV_${{ needs.prepare.outputs.tag }}_macos_*.dmg
 
   linux:
     needs: [create-release, prepare]
@@ -178,6 +210,12 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: .
+      - name: Sync version
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          sed -i -E "0,/^version = \"[^\"]+\"/s//version = \"${SEMVER}\"/" Cargo.toml
+          sed -i -E "s/\"version\": \"[^\"]+\"/\"version\": \"${SEMVER}\"/" SiyecaoTV-Cross/src-tauri/tauri.conf.json
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
       - name: Build Linux AppImage & Deb
@@ -241,7 +279,15 @@ jobs:
             "depend = gst-libav" \
             "depend = gst-plugin-pipewire" \
             > "$pkgroot/.PKGINFO"
-          tar --numeric-owner --owner=0 --group=0 -C "$pkgroot" -cf - .PKGINFO usr | zstd -q -T0 -19 -o "SiyecaoTV_${TAG}_x86_64.pkg.tar.zst"
+          tar --numeric-owner --owner=0 --group=0 -C "$pkgroot" -cf - .PKGINFO usr | zstd -q -T0 -19 -o "SiyecaoTV_${TAG}_arch_x86_64.pkg.tar.zst"
+      - name: Rename Linux AppImage & Deb
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          app=$(find target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -1)
+          deb=$(find target/release/bundle/deb -maxdepth 1 -name '*.deb' | head -1)
+          [ -n "$app" ] && cp -f "$app" "SiyecaoTV_${TAG}_linux_amd64.AppImage"
+          [ -n "$deb" ] && cp -f "$deb" "SiyecaoTV_${TAG}_linux_amd64.deb"
       - name: Upload Linux packages
         uses: softprops/action-gh-release@v2
         env:
@@ -251,10 +297,10 @@ jobs:
           draft: false
           fail_on_unmatched_files: true
           files: |
-            target/release/bundle/appimage/*.AppImage
-            target/release/bundle/deb/*.deb
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_amd64.AppImage
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_amd64.deb
             SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_x86_64.tar.gz
-            SiyecaoTV_${{ needs.prepare.outputs.tag }}_x86_64.pkg.tar.zst
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_arch_x86_64.pkg.tar.zst
 
   android:
     needs: [create-release, prepare]
@@ -280,6 +326,12 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: .
+      - name: Sync version
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          sed -i -E "0,/^version = \"[^\"]+\"/s//version = \"${SEMVER}\"/" Cargo.toml
+          sed -i -E "s/\"version\": \"[^\"]+\"/\"version\": \"${SEMVER}\"/" SiyecaoTV-Cross/src-tauri/tauri.conf.json
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
       - name: Init Android project

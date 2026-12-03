@@ -2083,18 +2083,16 @@ function loadMedia(url, startAt, line) {
   const v = $('#video');
   // 切线/切集恢复：load 会把倍速重置，先记下来，就绪后还原
   const resumeRate = startAt > 0 && v.playbackRate ? v.playbackRate : 0;
-  const proxied = proxyUrl(url, P.referer || originOf(url));
-  const isM3U8 = /\.m3u8(?:$|\?)/i.test(url) || url.toLowerCase().includes('m3u8');
+  const isP2p = !!(line && line.isP2P) || url.includes('/p2p/');
+  const proxied = isP2p ? url : proxyUrl(url, P.referer || originOf(url));
+  const isM3U8 = !isP2p && (/\.m3u8(?:$|\?)/i.test(url) || url.toLowerCase().includes('m3u8'));
 
   if (P.startFuse) { clearTimeout(P.startFuse); P.startFuse = null; }
-  // 启动熔断：多线路时，播放列表/元数据 2.5s 内没就绪就直接换线，不再干等 15~45s；
-  // 单线路时也起 8s 熔断——否则缺 GStreamer 插件等「管线起不来」的场景既不触发 error
-  // 也不触发 loadedmetadata，用户只能对着「正在缓冲…」无限转圈（autoSwitchLine 单线
-  // 分支会给出明确报错并尝试磁力兜底）
+  // 启动熔断：多线路时 5.5s；单线路 10s；P2P 磁力边下边播需要冷启动寻种与首片缓冲，放宽到 45s
   {
     const fuseLine = P.lineIndex;
     const multi = P.lines && P.lines.length > 1;
-    const fuseMs = multi ? 5500 : 10000;
+    const fuseMs = isP2p ? 45000 : (multi ? 5500 : 10000);
     P.startFuse = setTimeout(() => {
       P.startFuse = null;
       if (P.active && !P.switching && P.lineIndex === fuseLine && !P.playbackStarted) autoSwitchLine('线路无响应');

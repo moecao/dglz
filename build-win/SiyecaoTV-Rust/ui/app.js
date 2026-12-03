@@ -2078,8 +2078,9 @@ function loadMedia(url, startAt, line) {
   const v = $('#video');
   // 切线/切集恢复：load 会把倍速重置，先记下来，就绪后还原
   const resumeRate = startAt > 0 && v.playbackRate ? v.playbackRate : 0;
-  const proxied = proxyUrl(url, P.referer || originOf(url));
-  const isM3U8 = /\.m3u8(?:$|\?)/i.test(url) || url.toLowerCase().includes('m3u8');
+  const isP2p = !!(line && line.isP2P) || url.includes('/p2p/');
+  const proxied = isP2p ? url : proxyUrl(url, P.referer || originOf(url));
+  const isM3U8 = !isP2p && (/\.m3u8(?:$|\?)/i.test(url) || url.toLowerCase().includes('m3u8'));
 
   if (P.startFuse) { clearTimeout(P.startFuse); P.startFuse = null; }
   // 启动熔断：多线路时，播放列表/元数据 2.5s 内没就绪就直接换线，不再干等 15~45s

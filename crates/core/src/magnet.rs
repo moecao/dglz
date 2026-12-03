@@ -14,10 +14,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
-const TRACKERS: [&str; 4] = [
+const TRACKERS: [&str; 7] = [
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "http://tracker.openbittorrent.com:80/announce",
     "https://tracker.tamersunion.org:443/announce",
 ];
 
@@ -275,6 +278,7 @@ pub async fn play(args: &Value) -> Value {
 
     let opts = AddTorrentOptions {
         overwrite: true,
+        trackers: Some(TRACKERS.iter().map(|s| s.to_string()).collect()),
         ..Default::default()
     };
     let added = match sess.add_torrent(AddTorrent::from_url(&magnet), Some(opts)).await {
@@ -286,7 +290,7 @@ pub async fn play(args: &Value) -> Value {
         None => return json!({ "ok": false, "error": "无法获取磁力任务句柄" }),
     };
 
-    match tokio::time::timeout(Duration::from_secs(25), handle.wait_until_initialized()).await {
+    match tokio::time::timeout(Duration::from_secs(45), handle.wait_until_initialized()).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return json!({ "ok": false, "error": format!("解析磁力元数据失败: {}", e) }),
         Err(_) => return json!({ "ok": false, "error": "解析磁力元数据超时（可能无做种节点）" }),
@@ -310,6 +314,7 @@ pub async fn play(args: &Value) -> Value {
     let Ok(Some((file_id, file_name, file_len))) = picked else {
         return json!({ "ok": false, "error": "磁力中未包含可播放的视频文件" });
     };
+    let _ = sess.update_only_files(&handle, &HashSet::from([file_id])).await;
 
     let base = proxy::base();
     if base.is_empty() {
