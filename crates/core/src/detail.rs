@@ -1,6 +1,6 @@
 //! 详情页线路聚合。对应 main.js 的 mergeLine / aggregate / detail:aggregate。
 
-use crate::{cms, config, matching, names, search};
+use crate::{cms, config, douban, http, matching, names, search};
 use futures_util::future::join_all;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -321,6 +321,75 @@ pub fn ipc_prefetch(app: &AppHandle, args: &Value) -> Value {
     }
     spawn_refresh(app, video, &args["sources"], key);
     json!({ "ok": true })
+}
+
+/// 获取影片主演列表（含豆瓣头像封面与角色名，支持 CMS actor 字段兜底）
+pub async fn ipc_actors(args: &Value) -> Value {
+    let title = sv(&args["title"]).trim().to_string();
+    let fallback_actor = sv(&args["actor"]).trim().to_string();
+    let mut actors: Vec<Value> = Vec::new();
+    let mut seen = HashSet::new();
+
+    if !title.is_empty() {
+        let enc: String = url::form_urlencoded::byte_serialize(title.as_bytes()).collect();
+        let s_url = format!("https://m.douban.com/rexxar/api/v2/search?q={}&type=movie", enc);
+        let opts = http::Opts {
+            headers: vec![
+                ("Referer".into(), "https://m.douban.com/".into()),
+                ("User-Agent".into(), "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into()),
+            ],
+            timeout_secs: 4,
+            ..Default::default()
+        };
+        if let Ok(v) = http::fetch_json(&s_url, &opts).await {
+            let items = v["subjects"]["items"].as_array().or_else(|| v["contents"]["items"].as_array());
+            let qn = names::normalize_name(&title, false);
+            let sid = items.and_then(|arr| {
+                arr.iter()
+                    .find(|it| names::normalize_name(&sv(&it["target"]["title"]), false) == qn)
+                    .or_else(|| arr.first())
+                    .map(|it| sv(&it["target"]["id"]))
+            }).unwrap_or_default();
+            if !sid.is_empty() {
+                let d_url = format!("https://m.douban.com/rexxar/api/v2/subject/{}", sid);
+                if let Ok(dv) = http::fetch_json(&d_url, &opts).await {
+                    if let Some(arr) = dv["actors"].as_array() {
+                        for a in arr.iter().take(12) {
+                            let name = sv(&a["name"]).trim().to_string();
+                            if name.is_empty() || !seen.insert(name.clone()) { continue; }
+                            let av = sv(&a["avatar"]["large"]);
+                            let av = if av.is_empty() { sv(&a["avatar"]["normal"]) } else { av };
+                            let avatar = if av.is_empty() { String::new() } else { douban::poster(&av) };
+                            let role = a["roles"].as_array().and_then(|r| r.first()).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            actors.push(json!({ "name": name, "avatar": avatar, "role": role }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if actors.is_empty() && !fallback_actor.is_empty() {
+        for part in fallback_actor.split(|c| c == ',' || c == '，' || c == '/' || c == '、') {
+            let name = part.trim().to_string();
+            if !name.is_empty() && seen.insert(name.clone()) {
+                actors.push(json!({ "name": name, "avatar": "", "role": "主演" }));
+                if actors.len() >= 12 { break; }
+            }
+        }
+    }
+
+    json!({ "ok": true, "actors": actors })
+}
+
+/// 查询某位演员的全部相关作品（全站并发搜索）
+pub async fn ipc_actor_works(args: &Value) -> Value {
+    let actor = sv(&args["actor"]).trim().to_string();
+    if actor.is_empty() {
+        return json!({ "ok": false, "error": "缺少演员名称" });
+    }
+    let items = search::search_quiet(&actor).await;
+    json!({ "ok": true, "actor": actor, "items": items })
 }
 
 #[cfg(test)]

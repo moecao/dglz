@@ -260,6 +260,7 @@
             </div>
             <div class="btn-row" style="margin-top:10px">
               <button id="save-pan-cookies" class="btn primary small-btn" type="button">保存网盘 Cookies</button>
+              <button id="open-pan-auth-from-settings" class="btn ghost small-btn" type="button">打开网盘扫码 / 短信 / 微信 / QQ 登录专页 →</button>
             </div>
           </div>
 
@@ -389,6 +390,7 @@
               <input id="pan-search-input" class="text-input" style="width:220px" type="search" placeholder="搜索网盘影视资源…" />
               <button id="pan-search-btn" class="btn primary small-btn" type="button">搜索网盘</button>
               <button id="pan-refresh-btn" class="btn ghost small-btn" type="button">刷新</button>
+              <button id="open-pan-auth-btn" class="btn ghost small-btn" type="button">扫码 / 登录获取 Cookie</button>
             </div>
           </div>
           <div id="pan-provider-chips" class="chips" style="margin-bottom:10px">
@@ -409,6 +411,21 @@
             <div class="empty-icon">空</div>
             <p>暂无匹配的网盘资源，可在设置中开启更多 TVBox 源或搜索片名</p>
           </div>
+        </div>
+      </section>
+
+      <section id="page-pan-auth" class="page">
+        <div class="page-pad">
+          <div class="section-head page-head">
+            <div>
+              <h1>网盘扫码与一键登录配置</h1>
+              <span class="muted">支持官方页面 App 扫码、手机号短信验证码、微信 / QQ 登录，登录完成后自动读取并填入 Cookie</span>
+            </div>
+            <div class="btn-row">
+              <button id="pan-auth-back-btn" class="btn ghost small-btn" type="button">← 返回网盘聚合</button>
+            </div>
+          </div>
+          <div id="pan-auth-grid" class="pan-auth-grid"></div>
         </div>
       </section>
 
@@ -451,9 +468,11 @@
           <div class="detail-actions">
             <button id="detail-play" class="btn primary">立即播放</button>
             <button id="detail-fav" class="btn ghost">收藏</button>
+            <button id="detail-pan-btn" class="btn ghost" title="搜索各大网盘资源并切换网盘线路">网盘</button>
             <button id="detail-magnet-btn" class="btn ghost" title="搜索磁力链接并通过 P2P 边下边播">磁力/P2P</button>
           </div>
           <p id="detail-content" class="detail-content"></p>
+          <div id="detail-actors" class="detail-actors hidden"></div>
         </div>
       </div>
       <div class="detail-body">
@@ -467,6 +486,35 @@
           <span id="detail-ep-status" class="muted"></span>
         </div>
         <div id="detail-episodes" class="episodes"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 磁力预览与预加载弹窗 -->
+  <div id="magnet-preview-modal" class="overlay hidden">
+    <div class="detail-card magnet-preview-card">
+      <button id="mag-prev-close" class="close-btn" title="关闭">×</button>
+      <div class="detail-head">
+        <div id="mag-prev-poster" class="detail-poster"></div>
+        <div class="detail-info">
+          <h2 id="mag-prev-title" style="margin:0 0 6px;font-size:17px;word-break:break-all"></h2>
+          <p id="mag-prev-meta" class="muted small"></p>
+          <p id="mag-prev-summary" class="detail-content" style="margin:6px 0"></p>
+          <div class="download-progress-bar" style="margin:8px 0 4px"><i id="mag-prev-bar" style="width:0%"></i></div>
+          <p id="mag-prev-status" class="muted small">正在后台预加载磁力片源…</p>
+          <div class="detail-actions" style="margin-top:10px">
+            <button id="mag-prev-play" class="btn primary" type="button">立即毫秒开播</button>
+            <button id="mag-prev-dl" class="btn ghost" type="button">+ 离线缓存</button>
+            <button id="mag-prev-copy" class="btn ghost" type="button">复制磁力</button>
+          </div>
+        </div>
+      </div>
+      <div class="mag-prev-frames-wrap">
+        <div class="section-head small-head" style="margin-bottom:6px">
+          <h2>影片多帧实况预览</h2>
+          <span id="mag-prev-frames-tip" class="muted small">预加载就绪后自动截取多张画面（点击可直达对应时间播放）</span>
+        </div>
+        <div id="mag-prev-frames" class="mag-prev-frames"></div>
       </div>
     </div>
   </div>
@@ -553,6 +601,16 @@
       </div>
       <div id="player-magnet-hot" class="magnet-hot-bar hidden" style="padding:8px 14px"></div>
       <div id="player-magnet-list" class="line-list"></div>
+    </div>
+    <div id="pan-login-drawer" class="drawer hidden">
+      <div class="drawer-head"><h3 id="pan-drawer-title">网盘兜底登录</h3><button class="close-btn small" data-close="pan-login-drawer">×</button></div>
+      <div style="padding:14px;display:flex;flex-direction:column;gap:10px">
+        <p id="pan-drawer-hint" class="muted small">在线与磁力源均不可播，已为您匹配到网盘片源。登录对应网盘后将自动播放并关闭此侧边栏：</p>
+        <div id="pan-drawer-item" class="settings-cache-row"></div>
+        <button id="pan-drawer-oauth-btn" class="btn primary" type="button">扫码 / 短信 / 微信 / QQ 一键登录</button>
+        <input id="pan-drawer-cookie-input" class="text-input" type="text" placeholder="或手动粘贴该网盘 Cookie…" />
+        <button id="pan-drawer-save-play" class="btn ghost" type="button">保存 Cookie 并立即播放</button>
+      </div>
     </div>
   </div>
 

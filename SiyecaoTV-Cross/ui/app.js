@@ -1492,12 +1492,13 @@ async function beginStreamingPlay(video, sources, opts = {}) {
   if (!q || q.token !== token) return true;
   if (!r || !r.ok || !r.lines || !r.lines.length) {
     if (q.started) return true; // 已经在播当前源，聚合失败不影响观看
-    const okP2p = await tryAutoMagnetPlay(P.title);
-    if (!okP2p) {
-      setPlayerStatus('没有找到可播放线路，可尝试磁力搜索', false);
-      toast('没有找到可播放线路');
+    let okFallback = await tryAutoMagnetPlay(P.title);
+    if (!okFallback) okFallback = await tryAutoPanFallback(P.title);
+    if (!okFallback) {
+      setPlayerStatus('没有找到可播放的在线、磁力或网盘片源', false);
+      toast('没有找到可播放片源');
     }
-    return okP2p;
+    return okFallback;
   }
   if (q.started) {
     applyAggregateLines(r.lines);
@@ -1556,6 +1557,7 @@ async function openDetail(video, sources) {
   $('#detail-ep-status').textContent = '';
   $('#detail-play').disabled = true;
   syncFavoriteButton();
+  loadDetailActors(video, token);
 
   let r;
   try {
@@ -1656,6 +1658,12 @@ function renderDetailEpisodes() {
     b.addEventListener('click', () => {
       d.epIndex = i;
       renderDetailEpisodes();
+      if (ep.panUrl) {
+        const copyStr = ep.panPwd ? `${ep.panUrl} 提取码: ${ep.panPwd}` : ep.panUrl;
+        copyText(copyStr, `已复制网盘链接${ep.panPwd ? '与提取码 ' + ep.panPwd : ''}，正在打开…`);
+        if (API.openExternal) API.openExternal(ep.panUrl);
+        return;
+      }
       playEpisode(line, i, 0);
     });
     box.appendChild(b);
@@ -1791,6 +1799,12 @@ async function clearAllVideoCache() {
   }
 }
 
+function makeThumbFallbackHtml(title, tag, cls = 'magnet-thumb-gen') {
+  const ch = escapeHtml((String(title || '影').trim().slice(0, 1)) || '影');
+  const t = escapeHtml(String(tag || 'BT').slice(0, 6));
+  return `<div class="${cls}"><b>${ch}</b><span>${t}</span></div>`;
+}
+
 function renderMagnetHero(info) {
   const hero = $('#magnet-hero');
   if (!hero) return;
@@ -1800,8 +1814,9 @@ function renderMagnetHero(info) {
     return;
   }
   S.magnetMediaInfo = info;
-  const posterHtml = info.cover
-    ? `<div class="magnet-hero-poster"><img src="${escapeHtml(info.cover)}" alt="${escapeHtml(info.title || '')}" referrerpolicy="no-referrer" /></div>`
+  const proxiedCover = info.cover ? coverUrl(info.cover, '', info.title || '') : '';
+  const posterHtml = proxiedCover
+    ? `<div class="magnet-hero-poster"><img src="${escapeHtml(proxiedCover)}" alt="${escapeHtml(info.title || '')}" referrerpolicy="no-referrer" onerror="this.parentElement.style.display='none'" /></div>`
     : '';
   const metaParts = [];
   if (info.enTitle) metaParts.push(escapeHtml(info.enTitle));
@@ -1845,12 +1860,15 @@ function renderMagnetSearchCards(items, mediaInfo) {
   for (const it of items) {
     const el = document.createElement('div');
     el.className = 'magnet-list-item';
-    const cover = it.cover || info?.cover || '';
+    const rawCover = it.cover || info?.cover || '';
+    const cover = rawCover ? coverUrl(rawCover, '', it.title || info?.title || '') : '';
     const summary = it.summary || info?.summary || '';
-    const qTag = it.qualityTag ? `<span class="status-pill downloading">${escapeHtml(it.qualityTag)}</span>` : '';
+    const qLabel = it.quality || it.qualityTag || '';
+    const qTag = qLabel ? `<span class="status-pill downloading">${escapeHtml(qLabel)}</span>` : '';
+    const fallbackBox = makeThumbFallbackHtml(info?.title || itemTitleOf(it), qLabel || it.source || 'BT');
     const thumbHtml = cover
-      ? `<img class="magnet-list-thumb" src="${escapeHtml(cover)}" alt="" referrerpolicy="no-referrer" />`
-      : '';
+      ? `<img class="magnet-list-thumb" src="${escapeHtml(cover)}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML=this.dataset.fb" data-fb="${escapeHtml(fallbackBox)}" />`
+      : fallbackBox;
     el.innerHTML = `${thumbHtml}
       <div class="magnet-list-body">
         <div class="magnet-list-title">${qTag} ${escapeHtml(it.title || '')}</div>
@@ -1869,7 +1887,7 @@ function renderMagnetSearchCards(items, mediaInfo) {
     el.querySelector('.mag-play-btn').addEventListener('click', e => { e.stopPropagation(); playMagnet(it, it.title); });
     el.querySelector('.mag-dl-btn').addEventListener('click', e => { e.stopPropagation(); addMagnetOffline(it, it.title); });
     el.querySelector('.mag-copy-btn').addEventListener('click', e => { e.stopPropagation(); copyText(it.magnet, '已复制磁力链接'); });
-    el.addEventListener('click', () => playMagnet(it, it.title));
+    el.addEventListener('click', () => openMagnetPreview(it));
     frag.appendChild(el);
   }
   list.appendChild(frag);
@@ -2080,6 +2098,175 @@ async function tryAutoMagnetPlay(title) {
   } catch (_) {
     return false;
   }
+}
+
+let pendingPanAutoPlay = null;
+
+function executePanPlay(item, title) {
+  if (!item) return;
+  const dl = $('#pan-login-drawer');
+  if (dl) dl.classList.add('hidden');
+  pendingPanAutoPlay = null;
+  if (item.panUrl) {
+    const copyStr = item.panPwd ? `${item.panUrl} 提取码: ${item.panPwd}` : item.panUrl;
+    copyText(copyStr, `已匹配「${item.panLabel || '网盘'}」片源，已复制链接并打开播放`);
+    setPlayerStatus(`已切换到 ${item.panLabel || '网盘'} 片源：${item.name || title}`, false);
+    if (API.openExternal) API.openExternal(item.panUrl);
+  }
+}
+
+async function tryAutoPanFallback(title) {
+  const kw = String(title || '').trim();
+  if (!kw || !API.panSearch) return false;
+  setPlayerStatus('在线与磁力均不可播，正在自动匹配网盘兜底资源…');
+  try {
+    const [r, ckRes] = await Promise.all([
+      API.panSearch({ keyword: kw, provider: 'all' }),
+      API.panCookiesGet ? API.panCookiesGet() : Promise.resolve({ ok: true, cookies: {} })
+    ]);
+    const items = (r && r.ok && Array.isArray(r.items)) ? r.items : [];
+    if (!items.length) return false;
+    const cookies = (ckRes && ckRes.ok && ckRes.cookies) || {};
+    // 已经登录过（Cookie 已配置）的网盘直接播放，不弹出配置侧边栏
+    const loggedItem = items.find(it => it.panProvider && (cookies[it.panProvider] || '').trim());
+    if (loggedItem) {
+      executePanPlay(loggedItem, kw);
+      return true;
+    }
+    const best = items[0];
+    pendingPanAutoPlay = { item: best, title: kw };
+    const drawer = $('#pan-login-drawer');
+    if (drawer) {
+      $('#pan-drawer-title').textContent = `${best.panLabel || '网盘'} 登录配置`;
+      $('#pan-drawer-hint').textContent = `在线与磁力源均不可播，已为您匹配到「${best.panLabel || '网盘'}」资源。完成登录后将自动播放并关闭此页面：`;
+      $('#pan-drawer-item').innerHTML = `<div class="settings-cache-info"><b>${escapeHtml(best.name || kw)}</b><span class="muted small">${escapeHtml(best.panLabel || '')} ${best.panPwd ? '· 提取码 ' + escapeHtml(best.panPwd) : ''}</span></div>`;
+      const inp = $('#pan-drawer-cookie-input');
+      if (inp) inp.value = '';
+      $('#pan-drawer-oauth-btn').onclick = async () => {
+        if (API.panOpenLogin && best.panProvider) {
+          const res = await API.panOpenLogin(best.panProvider);
+          if (res && res.ok) toast(`已打开「${best.panLabel}」官方登录页，登录成功后将自动播放并关闭配置页`, 3500);
+        }
+      };
+      $('#pan-drawer-save-play').onclick = async () => {
+        const val = (inp && inp.value.trim()) || '';
+        if (!val) { toast('请先扫码登录或粘贴 Cookie'); return; }
+        const next = { ...cookies, [best.panProvider]: val };
+        if (API.panCookiesSet) await API.panCookiesSet(next);
+        executePanPlay(best, kw);
+      };
+      drawer.classList.remove('hidden');
+      setPlayerStatus(`请在右侧登录「${best.panLabel || '网盘'}」，完成后将自动播放`, false);
+      return true;
+    }
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function loadDetailActors(video, token) {
+  const box = $('#detail-actors');
+  if (!box || !API.detailActors) return;
+  box.innerHTML = '';
+  box.classList.add('hidden');
+  try {
+    const r = await API.detailActors({ title: video.name || '', actor: video.actor || '' });
+    if (!S.detail || S.detail.token !== token || !r || !r.ok || !Array.isArray(r.actors) || !r.actors.length) return;
+    box.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    for (const a of r.actors) {
+      const card = document.createElement('div');
+      card.className = 'actor-card';
+      card.title = `${a.name}${a.role ? ' · ' + a.role : ''}（点击查看全部作品）`;
+      const initial = escapeHtml((a.name || '?').slice(0, 1));
+      const avHtml = a.avatar
+        ? `<div class="actor-avatar"><img src="${escapeHtml(coverUrl(a.avatar, '', a.name))}" alt="${escapeHtml(a.name)}" referrerpolicy="no-referrer" onerror="this.parentElement.textContent='${initial}'" /></div>`
+        : `<div class="actor-avatar">${initial}</div>`;
+      card.innerHTML = `${avHtml}<div class="actor-card-name">${escapeHtml(a.name)}</div>`;
+      card.addEventListener('click', () => openActorWorks(a.name));
+      frag.appendChild(card);
+    }
+    box.appendChild(frag);
+    box.classList.remove('hidden');
+  } catch (_) {}
+}
+
+async function openActorWorks(actorName) {
+  const actor = String(actorName || '').trim();
+  if (!actor) return;
+  closeDetail();
+  const inp = $('#search-input');
+  if (inp) inp.value = actor;
+  $('#search-clear').classList.remove('hidden');
+  S.searchToken++;
+  const tok = S.searchToken;
+  S.searchKeyword = actor;
+  S.page = 'home';
+  switchPage('home');
+  $('#continue-section').classList.add('hidden');
+  $('#latest-section').classList.add('hidden');
+  $('#category-section').classList.add('hidden');
+  $('#aggregate-section').classList.add('hidden');
+  $('#douban-section').classList.add('hidden');
+  $('#search-section').classList.remove('hidden');
+  if ($('#vod-search-wrap')) $('#vod-search-wrap').classList.remove('hidden');
+  if ($('#magnet-search-wrap')) $('#magnet-search-wrap').classList.add('hidden');
+  $('#search-title').textContent = `演员「${actor}」全部作品`;
+  $('#search-progress').textContent = '正在全站聚合该演员作品…';
+  $('#search-grid').innerHTML = '<div class="loading-block" style="grid-column:1/-1"><div class="spinner"></div><p>正在搜索演员作品…</p></div>';
+  $('#search-empty').classList.add('hidden');
+  try {
+    const r = await API.detailActorWorks(actor);
+    if (tok !== S.searchToken) return;
+    const items = (r && r.ok && Array.isArray(r.items)) ? r.items : [];
+    S.searchItems = items;
+    renderSearchGrid($('#search-grid'), items);
+    $('#search-progress').textContent = `共找到 ${items.length} 部「${actor}」相关作品`;
+    if (!items.length) $('#search-empty').classList.remove('hidden');
+  } catch (_) {
+    if (tok !== S.searchToken) return;
+    $('#search-grid').innerHTML = '';
+    $('#search-empty').classList.remove('hidden');
+  }
+}
+
+async function searchAndAttachPanLines(title) {
+  const kw = String(title || '').trim();
+  if (!kw || !API.panSearch) return;
+  toast('正在并发检索各大网盘资源…');
+  const r = await API.panSearch({ keyword: kw, provider: 'all' });
+  if (!S.detail || !r || !r.ok || !Array.isArray(r.items) || !r.items.length) {
+    toast('暂未找到相关网盘资源');
+    return;
+  }
+  const byProvider = new Map();
+  for (const it of r.items) {
+    const label = it.panLabel || '网盘资源';
+    if (!byProvider.has(label)) byProvider.set(label, []);
+    byProvider.get(label).push({
+      name: (it.name || '网盘资源').slice(0, 26) + (it.panPwd ? ` [码:${it.panPwd}]` : ''),
+      panUrl: it.panUrl || '',
+      panPwd: it.panPwd || '',
+      url: it.panUrl || ''
+    });
+  }
+  // 移除旧的网盘线路后追加新线路，支持在线与网盘线路自由切换
+  S.detail.lines = S.detail.lines.filter(l => !l.isPanLine);
+  const firstPanIdx = S.detail.lines.length;
+  for (const [label, eps] of byProvider.entries()) {
+    S.detail.lines.push({
+      sourceName: '网盘·' + label,
+      flag: label,
+      isPanLine: true,
+      episodes: eps
+    });
+  }
+  S.detail.lineIndex = firstPanIdx;
+  S.detail.epIndex = 0;
+  renderDetailLines();
+  renderDetailEpisodes();
+  toast(`已挂载 ${byProvider.size} 条网盘线路（共 ${r.items.length} 条资源），可点击上方线路自由切换`, 3200);
 }
 
 async function searchAndAttachMagnets(title) {
@@ -2548,7 +2735,8 @@ function matchEpisodeIndex(nextLine) {
 async function autoSwitchLine(reason) {
   if (!P.active || P.switching) return;
   if (!P.lines || P.lines.length <= 1) {
-    tryAutoMagnetPlay(P.title).then(ok => {
+    tryAutoMagnetPlay(P.title).then(async ok => {
+      if (!ok) ok = await tryAutoPanFallback(P.title);
       if (!ok) {
         setPlayerStatus('无法播放：' + reason + gstStallHint(), false);
         toast('无法播放：' + reason + gstStallHint(), 6000);
@@ -2560,7 +2748,8 @@ async function autoSwitchLine(reason) {
   let candidates = P.lines.map((l, i) => ({ l, i })).filter(x => !P.failed.has(x.i));
   if (!candidates.length) {
     P.failed.clear();
-    tryAutoMagnetPlay(P.title).then(ok => {
+    tryAutoMagnetPlay(P.title).then(async ok => {
+      if (!ok) ok = await tryAutoPanFallback(P.title);
       if (!ok) {
         setPlayerStatus('所有线路都无法播放' + gstStallHint(), false);
         toast('所有线路都无法播放' + gstStallHint(), 6000);
@@ -2601,7 +2790,8 @@ async function autoSwitchLine(reason) {
           if (!candidates.length) {
             P.switching = false;
             P.failed.clear();
-            const ok = await tryAutoMagnetPlay(P.title);
+            let ok = await tryAutoMagnetPlay(P.title);
+            if (!ok) ok = await tryAutoPanFallback(P.title);
             if (!ok) {
               setPlayerStatus('所有线路检测均不可播' + gstStallHint(), false);
               toast('所有线路检测均不可播' + gstStallHint(), 6000);
@@ -4054,8 +4244,24 @@ async function loadPanPage(keyword) {
       title: item.name,
       pic: item.pic,
       sub: [item.panLabel, item.siteName, item.remarks].filter(Boolean).join(' · '),
-      onClick: it => openDetail(it, [it]),
-      onPlay: it => quickPlay(it, [it])
+      onClick: it => {
+        if (it.isPanLink && it.panUrl) {
+          const msg = it.panPwd ? `${it.panUrl} 提取码: ${it.panPwd}` : it.panUrl;
+          copyText(msg, `已复制${it.panLabel || '网盘'}链接${it.panPwd ? '与提取码 ' + it.panPwd : ''}，正在打开…`);
+          if (API.openExternal) API.openExternal(it.panUrl);
+          return;
+        }
+        openDetail(it, [it]);
+      },
+      onPlay: it => {
+        if (it.isPanLink && it.panUrl) {
+          const msg = it.panPwd ? `${it.panUrl} 提取码: ${it.panPwd}` : it.panUrl;
+          copyText(msg, `已复制${it.panLabel || '网盘'}链接${it.panPwd ? '与提取码 ' + it.panPwd : ''}，正在打开…`);
+          if (API.openExternal) API.openExternal(it.panUrl);
+          return;
+        }
+        quickPlay(it, [it]);
+      }
     }));
   } catch (_) {
     if (grid) grid.innerHTML = '';
@@ -4080,6 +4286,269 @@ function bindPanPage() {
   if (sInp) sInp.addEventListener('keydown', e => {
     if (e.key === 'Enter') loadPanPage();
   });
+  const openAuthBtn = $('#open-pan-auth-btn');
+  if (openAuthBtn) openAuthBtn.addEventListener('click', () => switchPage('pan-auth'));
+  const openAuthFromSettings = $('#open-pan-auth-from-settings');
+  if (openAuthFromSettings) openAuthFromSettings.addEventListener('click', () => switchPage('pan-auth'));
+  const authBackBtn = $('#pan-auth-back-btn');
+  if (authBackBtn) authBackBtn.addEventListener('click', () => switchPage('pan'));
+  const prevClose = $('#mag-prev-close');
+  if (prevClose) prevClose.addEventListener('click', closeMagnetPreview);
+  const prevModal = $('#magnet-preview-modal');
+  if (prevModal) prevModal.addEventListener('click', e => { if (e.target.id === 'magnet-preview-modal') closeMagnetPreview(); });
+  if (API.onPanCookieCaptured) {
+    API.onPanCookieCaptured(ev => {
+      if (!ev || !ev.provider) return;
+      const inp = document.querySelector(`.pan-cookie-input[data-pan="${ev.provider}"]`);
+      if (inp) inp.value = ev.cookie || '';
+      if (S.page === 'pan-auth') renderPanAuthPage();
+      toast(`已自动获取并保存「${PAN_PROVIDERS.find(p => p.id === ev.provider)?.name || ev.provider}」Cookie`, 3200);
+      if (pendingPanAutoPlay && pendingPanAutoPlay.item && pendingPanAutoPlay.item.panProvider === ev.provider) {
+        executePanPlay(pendingPanAutoPlay.item, pendingPanAutoPlay.title);
+      }
+    });
+  }
+}
+
+const PAN_PROVIDERS = [
+  { id: 'quark', name: '夸克网盘', hint: '支持 夸克App扫码 / 手机号短信验证码 / 淘宝·微信登录' },
+  { id: 'aliyun', name: '阿里云盘', hint: '支持 阿里云盘App扫码 / 手机号短信验证码 / 支付宝·微信登录' },
+  { id: 'uc', name: 'UC 网盘', hint: '支持 UC App扫码 / 手机号短信验证码登录' },
+  { id: 'baidu', name: '百度网盘', hint: '支持 百度App扫码 / 短信验证码 / 微信 / QQ 登录' },
+  { id: 'pan115', name: '115 网盘', hint: '支持 115 App扫码 / 手机号短信验证码登录' },
+  { id: 'thunder', name: '迅雷云盘', hint: '支持 迅雷App扫码 / 短信验证码 / 微信 / QQ 登录' },
+  { id: 'tianyi', name: '天翼云盘', hint: '支持 天翼App扫码 / 手机号短信验证码 / 微信 / QQ 登录' },
+  { id: 'pikpak', name: 'PikPak', hint: '支持 邮箱 / 手机号 / Google / Telegram 登录' },
+  { id: 'pan139', name: '移动云盘', hint: '支持 移动云盘扫码 / 手机号短信验证码登录' },
+];
+
+async function renderPanAuthPage() {
+  const grid = $('#pan-auth-grid');
+  if (!grid || !API.panCookiesGet) return;
+  let cookies = {};
+  try {
+    const r = await API.panCookiesGet();
+    if (r && r.ok && r.cookies) cookies = r.cookies;
+  } catch (_) {}
+  grid.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  for (const p of PAN_PROVIDERS) {
+    const val = (cookies[p.id] || '').trim();
+    const card = document.createElement('div');
+    card.className = 'pan-auth-card';
+    card.innerHTML = `
+      <div class="pan-auth-head">
+        <strong>${escapeHtml(p.name)}</strong>
+        <span class="status-pill ${val ? 'completed' : ''}">${val ? '已自动获取 Cookie' : '未配置'}</span>
+      </div>
+      <div class="pan-auth-hint">${escapeHtml(p.hint)}</div>
+      <input type="text" class="text-input pan-auth-input" data-pan="${escapeHtml(p.id)}" value="${escapeHtml(val)}" placeholder="登录后自动填入，也可手动粘贴保存" />
+      <div class="pan-auth-actions">
+        <button type="button" class="btn primary small-btn pan-login-btn">扫码 / 短信 / 微信QQ登录</button>
+        <button type="button" class="btn ghost small-btn pan-cap-btn">读取已登录Cookie</button>
+        <button type="button" class="btn ghost small-btn pan-save-one-btn">保存</button>
+        ${val ? '<button type="button" class="btn ghost small-btn pan-clear-one-btn">清空</button>' : ''}
+      </div>`;
+    card.querySelector('.pan-login-btn').addEventListener('click', async () => {
+      if (!API.panOpenLogin) return;
+      const res = await API.panOpenLogin(p.id);
+      if (res && res.ok) {
+        toast(`已打开「${p.name}」官方登录窗口，登录成功后将自动抓取 Cookie 并关闭窗口`, 3500);
+      } else {
+        toast((res && res.error) || '打开登录窗口失败');
+      }
+    });
+    card.querySelector('.pan-cap-btn').addEventListener('click', async () => {
+      if (!API.panCaptureCookies) return;
+      const res = await API.panCaptureCookies(p.id);
+      if (res && res.ok) {
+        card.querySelector('.pan-auth-input').value = res.cookie || '';
+        renderPanAuthPage();
+        toast(`已成功读取「${p.name}」Cookie`);
+      } else {
+        toast((res && res.error) || '读取失败');
+      }
+    });
+    card.querySelector('.pan-save-one-btn').addEventListener('click', async () => {
+      const nv = card.querySelector('.pan-auth-input').value.trim();
+      const next = { ...cookies, [p.id]: nv };
+      await API.panCookiesSet(next);
+      cookies = next;
+      const sInp = document.querySelector(`.pan-cookie-input[data-pan="${p.id}"]`);
+      if (sInp) sInp.value = nv;
+      renderPanAuthPage();
+      toast(`已保存「${p.name}」Cookie`);
+    });
+    const clrBtn = card.querySelector('.pan-clear-one-btn');
+    if (clrBtn) {
+      clrBtn.addEventListener('click', async () => {
+        const next = { ...cookies, [p.id]: '' };
+        await API.panCookiesSet(next);
+        cookies = next;
+        const sInp = document.querySelector(`.pan-cookie-input[data-pan="${p.id}"]`);
+        if (sInp) sInp.value = '';
+        renderPanAuthPage();
+        toast(`已清空「${p.name}」Cookie`);
+      });
+    }
+    frag.appendChild(card);
+  }
+  grid.appendChild(frag);
+}
+
+function itemTitleOf(it) {
+  return (it && it.title) || 'BT';
+}
+
+let magPreviewState = { token: 0, item: null, preloaded: null, timer: null, probeVideo: null };
+
+function closeMagnetPreview() {
+  magPreviewState.token++;
+  if (magPreviewState.timer) { clearInterval(magPreviewState.timer); magPreviewState.timer = null; }
+  if (magPreviewState.probeVideo) {
+    try { magPreviewState.probeVideo.pause(); magPreviewState.probeVideo.src = ''; } catch (_) {}
+    magPreviewState.probeVideo = null;
+  }
+  const m = $('#magnet-preview-modal');
+  if (m) m.classList.add('hidden');
+}
+
+function playPreloadedMagnet(item, pre, startAt = 0) {
+  const info = S.magnetMediaInfo || {};
+  closeMagnetPreview();
+  if (pre && pre.ok && pre.streamUrl) {
+    showPlayer();
+    P.live = false;
+    P.p2pTried = true;
+    P.title = item.title || info.title || 'P2P 秒播';
+    P.currentRaw = item.magnet;
+    P.p2pStreamId = pre.streamId || '';
+    $('#player-title-text').textContent = P.title;
+    $('#player-sub').textContent = `P2P 预加载毫秒播 · ${item.size || ''}`;
+    $('#player-line-name').textContent = 'P2P磁力';
+    loadMedia(pre.streamUrl, startAt, { sourceName: 'P2P磁力', flag: 'P2P', isP2P: true, fileName: pre.fileName || '', subtitles: pre.subtitles || [] });
+  } else {
+    playMagnet(item, item.title);
+  }
+}
+
+function captureBtPreviewFrames(streamUrl, tok, item, pre) {
+  const box = $('#mag-prev-frames');
+  if (!box) return;
+  const v = document.createElement('video');
+  v.muted = true;
+  v.preload = 'metadata';
+  v.crossOrigin = 'anonymous';
+  v.src = streamUrl;
+  magPreviewState.probeVideo = v;
+
+  const ratios = [0.05, 0.25, 0.52, 0.78];
+  const slots = Array.from(box.querySelectorAll('.mag-prev-frame'));
+
+  v.addEventListener('loadedmetadata', async () => {
+    if (tok !== magPreviewState.token) return;
+    const dur = Number.isFinite(v.duration) && v.duration > 5 ? v.duration : 120;
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 180;
+    const ctx = canvas.getContext('2d');
+    for (let idx = 0; idx < ratios.length; idx++) {
+      if (tok !== magPreviewState.token) return;
+      const targetSec = Math.max(1, Math.floor(dur * ratios[idx]));
+      await new Promise(resolve => {
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolve(); } };
+        const tmo = setTimeout(finish, 2600);
+        v.onseeked = () => {
+          clearTimeout(tmo);
+          try {
+            if (ctx) {
+              ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+              const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+              const slot = slots[idx];
+              if (slot && dataUrl && dataUrl.length > 500) {
+                const mm = String(Math.floor(targetSec / 60)).padStart(2, '0');
+                const ss = String(targetSec % 60).padStart(2, '0');
+                slot.innerHTML = `<img src="${dataUrl}" alt="帧${idx + 1}" /><span class="ts">${mm}:${ss}</span>`;
+                slot.onclick = () => playPreloadedMagnet(item, pre, targetSec);
+              }
+            }
+          } catch (_) {}
+          finish();
+        };
+        try { v.currentTime = targetSec; } catch (_) { clearTimeout(tmo); finish(); }
+      });
+    }
+    const tip = $('#mag-prev-frames-tip');
+    if (tip && tok === magPreviewState.token) tip.textContent = '已生成 4 张实况预览截图（点击画面直接从该时间起播）';
+  }, { once: true });
+}
+
+async function openMagnetPreview(item) {
+  if (!item || !item.magnet) return;
+  const tok = ++magPreviewState.token;
+  if (magPreviewState.timer) { clearInterval(magPreviewState.timer); magPreviewState.timer = null; }
+  magPreviewState = { token: tok, item, preloaded: null, timer: null, probeVideo: null };
+  const modal = $('#magnet-preview-modal');
+  if (!modal) { playMagnet(item, item.title); return; }
+  const info = S.magnetMediaInfo || {};
+  const rawCover = item.cover || info.cover || '';
+  const cover = rawCover ? coverUrl(rawCover, '', item.title || info.title || '') : '';
+  const posterBox = $('#mag-prev-poster');
+  if (posterBox) {
+    const fb = makeThumbFallbackHtml(info.title || item.title, item.quality || 'PREVIEW', 'magnet-thumb-gen');
+    posterBox.innerHTML = cover
+      ? `<img src="${escapeHtml(cover)}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML=this.dataset.fb" data-fb="${escapeHtml(fb)}" /><div class="poster-fallback hidden"></div>`
+      : fb;
+  }
+  $('#mag-prev-title').textContent = item.title || '';
+  $('#mag-prev-meta').textContent = [item.quality, item.size, `做种 ${Number(item.seeders || 0)}`, item.source].filter(Boolean).join(' · ');
+  $('#mag-prev-summary').textContent = item.summary || info.summary || '正在为您预加载片源元数据与首段缓冲，准备就绪后即可毫秒级播放…';
+  $('#mag-prev-bar').style.width = '12%';
+  $('#mag-prev-status').textContent = '正在连接 P2P 节点并开启后台预加载…';
+  const framesBox = $('#mag-prev-frames');
+  if (framesBox) {
+    framesBox.innerHTML = ['5%', '25%', '52%', '78%'].map((p, i) =>
+      `<div class="mag-prev-frame">截帧 ${i + 1} (${p})</div>`
+    ).join('');
+  }
+  const tip = $('#mag-prev-frames-tip');
+  if (tip) tip.textContent = '预加载就绪后自动截取多张画面（点击可直达对应时间播放）';
+  modal.classList.remove('hidden');
+
+  $('#mag-prev-play').onclick = () => playPreloadedMagnet(item, magPreviewState.preloaded, 0);
+  $('#mag-prev-dl').onclick = () => addMagnetOffline(item, item.title);
+  $('#mag-prev-copy').onclick = () => copyText(item.magnet, '已复制磁力链接');
+
+  if (!API.magnetPlay) return;
+  try {
+    const pr = await API.magnetPlay({ magnet: item.magnet, title: item.title || info.title || '' });
+    if (tok !== magPreviewState.token) return;
+    if (pr && pr.ok && pr.streamUrl) {
+      magPreviewState.preloaded = pr;
+      $('#mag-prev-bar').style.width = '65%';
+      $('#mag-prev-status').textContent = `已就绪（${pr.fileName || '主视频'}）· 正在后台持续缓冲，点击「立即毫秒开播」秒起播`;
+      captureBtPreviewFrames(pr.streamUrl, tok, item, pr);
+      if (API.magnetStatus) {
+        magPreviewState.timer = setInterval(async () => {
+          if (tok !== magPreviewState.token) { clearInterval(magPreviewState.timer); return; }
+          try {
+            const st = await API.magnetStatus({ id: pr.streamId });
+            if (st && st.ok) {
+              const pct = Math.max(15, Math.min(100, Number(st.progress) || 0));
+              $('#mag-prev-bar').style.width = pct + '%';
+              const spd = st.speedMbps ? `${Number(st.speedMbps).toFixed(2)} MB/s` : '预热中';
+              $('#mag-prev-status').textContent = `预加载中 ${pct}% · ${spd} · 节点 ${st.peers || 0}（随时可毫秒开播）`;
+            }
+          } catch (_) {}
+        }, 900);
+      }
+    } else {
+      $('#mag-prev-status').textContent = '预加载等待节点响应：' + ((pr && pr.error) || '可点击立即播放重试');
+    }
+  } catch (e) {
+    if (tok === magPreviewState.token) $('#mag-prev-status').textContent = '预加载异常，可直接点击「立即毫秒开播」';
+  }
 }
 
 // ---------------------------------------------------------------- 页面切换
@@ -4103,7 +4572,7 @@ function pushNavStep() {
 
 function goBack() {
   if (P.active) {
-    const openDrawer = ['#line-drawer', '#ep-drawer', '#cache-drawer', '#magnet-drawer'].find(sel => $(sel) && !$(sel).classList.contains('hidden'));
+    const openDrawer = ['#line-drawer', '#ep-drawer', '#cache-drawer', '#magnet-drawer', '#pan-login-drawer'].find(sel => $(sel) && !$(sel).classList.contains('hidden'));
     if (openDrawer) { $(openDrawer).classList.add('hidden'); return true; }
     hidePlayer();
     updateNavBackBtn();
@@ -4241,6 +4710,7 @@ function switchPage(page) {
   document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + page));
   if (page === 'live' && !S.live.groups.length) loadLive(false);
   if (page === 'pan') loadPanPage();
+  if (page === 'pan-auth') renderPanAuthPage();
   if (page === 'library' && libStale()) renderLibrary();
   if (page === 'settings') { refreshSettingsCache(); refreshTvboxSourcesUI(); refreshPanCookiesUI(); }
   if (page === 'downloads') { refreshDownloadsPage(); startDownloadsPoll(); }
@@ -4396,6 +4866,11 @@ function bindNav() {
   if (detailMagBtn) detailMagBtn.addEventListener('click', () => {
     const title = S.detail?.video?.name || $('#detail-title')?.textContent || '';
     if (title) searchAndAttachMagnets(title);
+  });
+  const detailPanBtn = $('#detail-pan-btn');
+  if (detailPanBtn) detailPanBtn.addEventListener('click', () => {
+    const title = S.detail?.video?.name || $('#detail-title')?.textContent || '';
+    if (title) searchAndAttachPanLines(title);
   });
   const cacheClearBtn = $('#cache-clear-btn');
   if (cacheClearBtn) cacheClearBtn.addEventListener('click', clearAllVideoCache);

@@ -27,6 +27,8 @@
     panList: payload => call('pan:list', payload || {}),
     panSearch: payload => call('pan:search', payload || {}),
     panProbe: url => call('pan:probe', { url }),
+    panOpenLogin: provider => call('pan:open-login', { provider }),
+    panCaptureCookies: provider => call('pan:capture-cookies', { provider }),
     home: payload => call('cms:home', payload),
     list: payload => call('cms:list', payload),
     aggregateHome: () => call('aggregate:home'),
@@ -39,6 +41,8 @@
     searchCancel: () => call('search:cancel'),
     aggregate: payload => call('detail:aggregate', payload),
     prefetchDetail: payload => call('detail:prefetch', payload),
+    detailActors: payload => call('detail:actors', payload),
+    detailActorWorks: actor => call('detail:actor-works', { actor }),
     resolveParse: url => call('resolve:parse', { url }),
     loadLive: force => call('live:load', { force }),
     fetchDanmaku: payload => call('danmaku:fetch', payload),
@@ -83,6 +87,7 @@
     onDetailPartial: cb => on('detail:partial', cb),
     onRemoteCommand: cb => on('remote:command', cb),
     onSyncUpdated: cb => on('sync:updated', cb),
+    onPanCookieCaptured: cb => on('pan:cookie-captured', cb),
     onGstMissing: cb => on('gst:missing', cb)
   };
 })();
