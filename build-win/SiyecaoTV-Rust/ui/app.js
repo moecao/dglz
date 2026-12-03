@@ -1782,36 +1782,10 @@ async function clearAllVideoCache() {
   }
 }
 
-async function doMagnetSearch(keyword) {
-  const kw = String(keyword || '').trim();
-  if (!kw) { toast('请输入片名关键词再搜索磁力'); return; }
-  S.searchToken++;
-  S.searchKeyword = kw;
-  S.page = 'home';
-  switchPage('home');
-  $('#continue-section').classList.add('hidden');
-  $('#latest-section').classList.add('hidden');
-  $('#category-section').classList.add('hidden');
-  $('#aggregate-section').classList.add('hidden');
-  $('#douban-section').classList.add('hidden');
-  $('#search-section').classList.remove('hidden');
-  $('#home-loading').classList.add('hidden');
-  $('#search-title').textContent = '磁力搜索「' + kw + '」';
-  $('#search-progress').textContent = '正在搜索磁力资源…';
-  $('#search-grid').innerHTML = '<div class="loading-block" style="grid-column:1/-1"><div class="spinner"></div><p>正在并发搜索磁力源…</p></div>';
-  $('#search-empty').classList.add('hidden');
-  const r = await API.magnetSearch({ keyword: kw });
-  $('#search-grid').innerHTML = '';
-  if (!r || !r.ok) {
-    $('#search-progress').textContent = '磁力搜索失败';
-    toast((r && r.error) || '磁力搜索失败');
-    return;
-  }
-  const items = r.items || [];
-  P.magnets = items;
-  const resolvedHint = r.resolvedTitle ? `（已自动关联原名「${r.resolvedTitle}」）` : '';
-  $('#search-progress').textContent = '共 ' + items.length + ' 条磁力' + resolvedHint;
-  if (!items.length) { $('#search-empty').classList.remove('hidden'); return; }
+function renderMagnetSearchCards(items) {
+  const grid = $('#search-grid');
+  if (!grid) return;
+  grid.innerHTML = '';
   const frag = document.createDocumentFragment();
   for (const it of items) {
     const el = document.createElement('div');
@@ -1827,7 +1801,79 @@ async function doMagnetSearch(keyword) {
     el.addEventListener('click', () => playMagnet(it, it.title));
     frag.appendChild(el);
   }
-  $('#search-grid').appendChild(frag);
+  grid.appendChild(frag);
+}
+
+async function renderHotMagnetKeywords(containerSel, onPick) {
+  const box = $(containerSel);
+  if (!box || !API.magnetHotKeywords) return;
+  try {
+    const r = await API.magnetHotKeywords();
+    if (!r || !r.ok || !Array.isArray(r.items) || !r.items.length) return;
+    box.innerHTML = `<span class="magnet-hot-label">${escapeHtml(r.label || '本月热门磁力热搜')}：</span>`;
+    for (const it of r.items) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'hot-chip';
+      b.title = it.tag || '';
+      b.textContent = it.keyword + (it.tag ? ` · ${it.tag}` : '');
+      b.addEventListener('click', () => onPick(it.keyword));
+      box.appendChild(b);
+    }
+    box.classList.remove('hidden');
+  } catch (_) {}
+}
+
+let activeMagnetSearchToken = 0;
+
+async function doMagnetSearch(keyword) {
+  const kw = String(keyword || '').trim();
+  const tok = ++activeMagnetSearchToken;
+  S.searchToken++;
+  S.searchKeyword = kw || '热门磁力';
+  S.page = 'home';
+  switchPage('home');
+  $('#continue-section').classList.add('hidden');
+  $('#latest-section').classList.add('hidden');
+  $('#category-section').classList.add('hidden');
+  $('#aggregate-section').classList.add('hidden');
+  $('#douban-section').classList.add('hidden');
+  $('#search-section').classList.remove('hidden');
+  $('#home-loading').classList.add('hidden');
+  renderHotMagnetKeywords('#magnet-hot-bar', k => {
+    const inp = $('#search-input');
+    if (inp) inp.value = k;
+    doMagnetSearch(k);
+  });
+  if (!kw) {
+    $('#search-title').textContent = '磁力搜索 · 本月热门推荐';
+    $('#search-progress').textContent = '点击上方本月热门搜索词，或输入片名点击「磁力」';
+    $('#search-grid').innerHTML = '';
+    $('#search-empty').classList.add('hidden');
+    updateNavBackBtn();
+    return;
+  }
+  $('#search-title').textContent = '磁力搜索「' + kw + '」';
+  $('#search-progress').textContent = '正在毫秒并发检索全网磁力源…';
+  $('#search-grid').innerHTML = '<div class="loading-block" style="grid-column:1/-1"><div class="spinner"></div><p>正在并发搜索磁力源（先到先出）…</p></div>';
+  $('#search-empty').classList.add('hidden');
+  const r = await API.magnetSearch({ keyword: kw });
+  if (tok !== activeMagnetSearchToken) return;
+  if (!r || !r.ok) {
+    $('#search-grid').innerHTML = '';
+    $('#search-progress').textContent = '磁力搜索失败';
+    toast((r && r.error) || '磁力搜索失败');
+    return;
+  }
+  const items = r.items || [];
+  P.magnets = items;
+  const hints = [];
+  if (r.correctedTitle) hints.push(`已纠错「${r.correctedTitle}」`);
+  if (r.resolvedTitle) hints.push(`原名「${r.resolvedTitle}」`);
+  const hintStr = hints.length ? `（${hints.join(' · ')}）` : '';
+  $('#search-progress').textContent = '共 ' + items.length + ' 条高匹配磁力' + hintStr;
+  if (!items.length) { $('#search-grid').innerHTML = ''; $('#search-empty').classList.remove('hidden'); return; }
+  renderMagnetSearchCards(items);
   updateNavBackBtn();
 }
 
@@ -4032,6 +4078,21 @@ function bindNav() {
   if (dlOpenDirBtn) dlOpenDirBtn.addEventListener('click', () => {
     if (API.cacheOpenDir) API.cacheOpenDir('p2p');
   });
+  if (API.onMagnetSearchProgress) {
+    API.onMagnetSearchProgress(ev => {
+      if (!ev || !Array.isArray(ev.items) || !ev.items.length) return;
+      if (S.page !== 'home' || $('#search-section').classList.contains('hidden')) return;
+      if (ev.keyword !== S.searchKeyword) return;
+      P.magnets = ev.items;
+      const hints = [];
+      if (ev.correctedTitle) hints.push(`已纠错「${ev.correctedTitle}」`);
+      if (ev.resolvedTitle) hints.push(`原名「${ev.resolvedTitle}」`);
+      const hintStr = hints.length ? `（${hints.join(' · ')}）` : '';
+      $('#search-progress').textContent = `已返回 ${ev.items.length} 条（源 ${ev.done}/${ev.total}）${hintStr}`;
+      $('#search-empty').classList.add('hidden');
+      renderMagnetSearchCards(ev.items);
+    });
+  }
   document.querySelectorAll('[data-open-cache]').forEach(b => {
     b.addEventListener('click', () => {
       if (API.cacheOpenDir) API.cacheOpenDir(b.dataset.openCache).then(r => { if (r && !r.ok && r.path) toast('缓存目录：' + r.path, 3500); });

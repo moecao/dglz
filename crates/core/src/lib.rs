@@ -73,7 +73,8 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
         "cache:pick-dir" => Ok(cache::pick_dir(&app).await),
         "line:probe" => Ok(proxy::probe_lines(&args).await),
         "subtitle:search" => Ok(subtitle::ipc_search(&args).await),
-        "magnet:search" => Ok(magnet::search(&args).await),
+        "magnet:search" => Ok(magnet::search(&app, &args).await),
+        "magnet:hot-keywords" => Ok(magnet::hot_keywords().await),
         "magnet:play" => Ok(magnet::play(&args).await),
         "magnet:status" => Ok(magnet::status(&args)),
         "magnet:add-download" => Ok(magnet::add_download(&args).await),
@@ -117,6 +118,7 @@ pub fn init_all(app: tauri::AppHandle, dir: PathBuf) {
     cover::init(state::cache_root_dir());
     proxy::start();
     sync::start(&app);
+    magnet::warm_up();
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     gst_preflight(app);
 }
