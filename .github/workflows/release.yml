@@ -65,37 +65,34 @@ jobs:
           NOTES="自动构建：Windows / macOS / Linux / Android（基于最新 Rust/Tauri 跨平台代码）"
           echo "TAG=[$TAG]  TARGET_SHA=[$TARGET_SHA]  API=[$API]"
 
-          # 1) 不存在就创建（明确非 draft）；已存在则复用
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG already exists -> reuse"
+          # 1) 查找已有 release（含 draft）；若存在则复用并确保非 draft、指向最新 TARGET_SHA
+          id=$(gh api "$API/releases?per_page=30" --jq ".[] | select(.tag_name == \"$TAG\") | .id" 2>/dev/null | head -n1)
+          if [ -n "$id" ]; then
+            echo "release $TAG already exists (id=$id) -> reuse & publish"
+            gh api -X PATCH "$API/releases/$id" -f tag_name="$TAG" -f target_commitish="$TARGET_SHA" -f name="四叶草TV 终极版本1.0 $TAG" -f draft=false >/dev/null 2>&1
           else
             echo "creating release $TAG ..."
             gh release create "$TAG" --title "四叶草TV 终极版本1.0 $TAG" --notes "$NOTES" --target "$TARGET_SHA"
             echo "gh release create exit=$?"
+            id=$(gh api "$API/releases?per_page=30" --jq ".[] | select(.tag_name == \"$TAG\") | .id" 2>/dev/null | head -n1)
           fi
 
           # 2) 重跑时清掉同名旧资产，避免 already_exists
-          for aid in $(gh api "$API/releases/tags/$TAG" --jq '.assets[].id' 2>/dev/null); do
-            gh api -X DELETE "$API/releases/assets/$aid" >/dev/null 2>&1
-          done
-
-          # 3) 取 release id（gh 视图 + REST 双通道）
-          id=$(gh api "$API/releases/tags/$TAG" --jq .id 2>/dev/null)
-          echo "release id via tags=[$id]"
-          if [ -z "$id" ]; then
-            echo "not found via tags, retry via REST POST"
-            gh api -X POST "$API/releases" -f tag_name="$TAG" -f name="四叶草TV $TAG" -f target_commitish="$TARGET_SHA" -f body="$NOTES" -f draft=false -f prerelease=false
-            echo "REST POST exit=$?"
-            id=$(gh api "$API/releases/tags/$TAG" --jq .id 2>/dev/null)
-            echo "release id via REST=[$id]"
+          if [ -n "$id" ]; then
+            for aid in $(gh api "$API/releases/$id/assets" --jq '.[].id' 2>/dev/null); do
+              gh api -X DELETE "$API/releases/assets/$aid" >/dev/null 2>&1
+            done
           fi
 
-          # 4) 明确发布态校验：确认 release 存在且不是 draft
-          draft=$(gh api "$API/releases/tags/$TAG" --jq .draft 2>/dev/null)
-          echo "release draft=[$draft]"
-          if [ "$draft" = "true" ]; then
+          # 3) 兜底再确认 release id 与发布态
+          if [ -z "$id" ]; then
+            echo "not found via list, retry via REST POST"
+            gh api -X POST "$API/releases" -f tag_name="$TAG" -f name="四叶草TV 终极版本1.0 $TAG" -f target_commitish="$TARGET_SHA" -f body="$NOTES" -f draft=false -f prerelease=false
+            id=$(gh api "$API/releases?per_page=30" --jq ".[] | select(.tag_name == \"$TAG\") | .id" 2>/dev/null | head -n1)
+          fi
+
+          if [ -n "$id" ]; then
             gh api -X PATCH "$API/releases/$id" -f draft=false >/dev/null 2>&1
-            echo "patched draft->false"
           fi
 
           if [ -z "$id" ]; then
