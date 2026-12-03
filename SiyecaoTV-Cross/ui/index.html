@@ -34,7 +34,9 @@
         </svg>
         <input id="search-input" type="search" placeholder="搜索全网影视，回车开始" autocomplete="off" />
         <button id="search-clear" class="icon-btn hidden" title="清空搜索">×</button>
-        <button id="magnet-search-btn" class="btn ghost small-btn" type="button" title="磁力搜索（P2P 边下边播）">磁力</button>
+        <label class="search-opt" title="搜索在线点播源"><input id="opt-search-vod" type="checkbox" checked /><span>在线</span></label>
+        <label class="search-opt" title="搜索磁力种子源"><input id="opt-search-mag" type="checkbox" checked /><span>磁力</span></label>
+        <button id="magnet-search-btn" class="btn ghost small-btn" type="button" title="磁力搜索与本月热词">磁力热搜</button>
       </div>
       <button id="nav-pin" class="btn ghost small-btn" title="固定导航栏（关闭后自动隐藏，鼠标移到顶边呼出）">📌</button>
       <button id="top-ontop" class="btn ghost small-btn ontop-btn" title="窗口始终显示在最前">置顶</button>
@@ -53,16 +55,30 @@
           </section>
 
           <section id="search-section" class="block hidden">
-            <div class="section-head">
-              <button id="search-back-btn" class="btn ghost small-btn" title="返回上一步">← 返回</button>
-              <h2 id="search-title">搜索结果</h2>
-              <span id="search-progress" class="muted"></span>
+            <div id="vod-search-wrap">
+              <div class="section-head">
+                <button id="search-back-btn" class="btn ghost small-btn" title="返回上一步">← 返回</button>
+                <h2 id="search-title">在线点播结果</h2>
+                <span id="search-progress" class="muted"></span>
+              </div>
+              <div id="search-grid" class="grid"></div>
+              <div id="search-empty" class="empty hidden">
+                <div class="empty-icon">空</div>
+                <p>没有找到相关在线点播影视</p>
+              </div>
             </div>
-            <div id="magnet-hot-bar" class="magnet-hot-bar hidden"></div>
-            <div id="search-grid" class="grid"></div>
-            <div id="search-empty" class="empty hidden">
-              <div class="empty-icon">空</div>
-              <p>没有找到相关影视</p>
+            <div id="magnet-search-wrap" class="hidden" style="margin-top:18px">
+              <div class="section-head">
+                <h2 id="magnet-search-title">磁力种子详情</h2>
+                <span id="magnet-search-progress" class="muted"></span>
+              </div>
+              <div id="magnet-hot-bar" class="magnet-hot-bar hidden"></div>
+              <div id="magnet-hero" class="magnet-hero hidden"></div>
+              <div id="magnet-list" class="magnet-list"></div>
+              <div id="magnet-empty" class="empty hidden">
+                <div class="empty-icon">空</div>
+                <p>没有找到相关磁力种子</p>
+              </div>
             </div>
           </section>
 

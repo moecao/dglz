@@ -1,13 +1,11 @@
 //! 磁力搜索、离线缓存下载管理与 P2P 磁力秒播引擎（基于纯 Rust librqbit）。
-//! - 77 个精选高可用 BitTorrent Tracker（整理自 GitHub XIU2/TrackersListCollection & ngosang/trackerslist）。
-//! - 多路并发流式磁力搜索（APIBay/TPB、Knaben 聚合、YTS/镜像、SolidTorrents、Torrents-CSV、TheRARBG、Nyaa），
-//!   命中内存缓存 <1ms 返回，未命中通过 `magnet:search-progress` 事件增量推送，百毫秒级出结果。
-//! - 智能容错纠错与严格相关性过滤：中文自动向豆瓣检索标准片名/英文原名/年份，支持编辑距离容错，绝不胡乱拼凑。
-//! - 秒播优化：启动预热 P2P DHT、搜索 Top3 后台预取 .torrent 元数据（itorrents/btcache/torrage/yts）、
-//!   77 节点并发寻种、字幕匹配异步化不阻塞起播。
-//! - 每月热门磁力搜索词推荐 + 离线缓存下载管理。
+//! - 整合 77 个精选磁力种子搜索网站与镜像源（覆盖 TPB/APIBay、Knaben、YTS、SolidTorrents、Torrents-CSV、
+//!   TheRARBG、1337x、TorrentGalaxy、EZTV、Bitsearch、BT4G、BTDigg、LimeTorrents、Torrentz2、Nyaa 等）
+//!   + 77 个 GitHub 精选高可用 Tracker，自适应健康度调度与并发流式推送。
+//! - 自动去符号与智能拆词搜索，多源影视元数据解析（豆瓣内置库/Rexxar/iTunes/IMDb/YTS），
+//!   彻底解决重复搜索变空、符号搜不出、只有 4K 等问题，并返回封面、简介、评分与可点击主演信息。
 
-use crate::{config, http, names, proxy, state, subtitle};
+use crate::{config, douban, http, names, proxy, state, subtitle};
 use futures_util::future::join_all;
 use librqbit::{AddTorrent, AddTorrentOptions, DhtSessionConfig, ManagedTorrent, Session, SessionOptions};
 use once_cell::sync::Lazy;
@@ -104,11 +102,126 @@ const TRACKERS: [&str; 77] = [
     "udp://tracker.transfur.org:6969/announce",
 ];
 
+#[derive(Clone, Copy)]
+enum SiteKind {
+    Apibay,
+    Knaben,
+    Yts,
+    Solid,
+    TorrentsCsv,
+    TheRarbg,
+    Nyaa,
+    Eztv,
+    AnimeTosho,
+    HtmlMagnet,
+}
+
+#[derive(Clone, Copy)]
+struct SearchSite {
+    name: &'static str,
+    url_tpl: &'static str,
+    kind: SiteKind,
+    wave: u8,
+}
+
+/// 整理自 GitHub qbittorrent/search-plugins、LightDestory & 开源聚合项目的 77 个磁力种子搜索网站与镜像源
+const MAGNET_SEARCH_SITES: [SearchSite; 77] = [
+    SearchSite { name: "TPB", url_tpl: "https://apibay.org/q.php?q={q}&cat=200", kind: SiteKind::Apibay, wave: 1 },
+    SearchSite { name: "Knaben", url_tpl: "https://api.knaben.org/v1", kind: SiteKind::Knaben, wave: 1 },
+    SearchSite { name: "YTS", url_tpl: "https://yts.mx/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 1 },
+    SearchSite { name: "YTS-LT", url_tpl: "https://yts.lt/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 1 },
+    SearchSite { name: "Solid", url_tpl: "https://solidtorrents.to/api/v1/search?q={q}&category=Video&sort=seeders", kind: SiteKind::Solid, wave: 1 },
+    SearchSite { name: "T-CSV", url_tpl: "https://torrents-csv.com/service/search?q={q}&size=30", kind: SiteKind::TorrentsCsv, wave: 1 },
+    SearchSite { name: "RARBG", url_tpl: "https://therarbg.com/get-posts/keywords:{q}/?format=json", kind: SiteKind::TheRarbg, wave: 1 },
+    SearchSite { name: "Nyaa", url_tpl: "https://nyaa.si/?page=rss&q={q}&c=1_0", kind: SiteKind::Nyaa, wave: 1 },
+    SearchSite { name: "AnimeTosho", url_tpl: "https://feed.animetosho.org/json?q={q}", kind: SiteKind::AnimeTosho, wave: 1 },
+    SearchSite { name: "EZTV", url_tpl: "https://eztvx.to/api/get-torrents?limit=25&page=1", kind: SiteKind::Eztv, wave: 1 },
+    SearchSite { name: "Bitsearch", url_tpl: "https://bitsearch.to/search?q={q}&category=2&sort=seeders", kind: SiteKind::HtmlMagnet, wave: 1 },
+    SearchSite { name: "BT4G", url_tpl: "https://bt4gprx.com/search?q={q}&orderby=seeders", kind: SiteKind::HtmlMagnet, wave: 1 },
+    SearchSite { name: "UIndex", url_tpl: "https://uindex.org/search.php?search={q}&c=1", kind: SiteKind::HtmlMagnet, wave: 1 },
+    SearchSite { name: "ExtTo", url_tpl: "https://ext.to/search/?q={q}", kind: SiteKind::HtmlMagnet, wave: 1 },
+    SearchSite { name: "BTDigg", url_tpl: "https://btdig.com/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 1 },
+    SearchSite { name: "TGX", url_tpl: "https://torrentgalaxy.to/torrents.php?search={q}&sort=seeders&order=desc", kind: SiteKind::HtmlMagnet, wave: 1 },
+
+    SearchSite { name: "YTS-AM", url_tpl: "https://yts.am/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2 },
+    SearchSite { name: "YTS-AG", url_tpl: "https://yts.ag/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2 },
+    SearchSite { name: "YTS-PM", url_tpl: "https://yts.pm/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2 },
+    SearchSite { name: "YTS-RS", url_tpl: "https://yts.rs/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2 },
+    SearchSite { name: "Solid-EU", url_tpl: "https://solidtorrents.eu/api/v1/search?q={q}&category=Video&sort=seeders", kind: SiteKind::Solid, wave: 2 },
+    SearchSite { name: "Solid-NET", url_tpl: "https://solidtorrents.net/api/v1/search?q={q}&category=Video&sort=seeders", kind: SiteKind::Solid, wave: 2 },
+    SearchSite { name: "Bitsearch-EU", url_tpl: "https://bitsearch.eu/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "Knaben-EU", url_tpl: "https://knaben.eu/search/{q}/0/1/seeders", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "Knaben-ORG", url_tpl: "https://knaben.org/search/{q}/0/1/seeders", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "RARBG-TO", url_tpl: "https://therarbg.to/get-posts/keywords:{q}/?format=json", kind: SiteKind::TheRarbg, wave: 2 },
+    SearchSite { name: "TPB-Party", url_tpl: "https://tpb.party/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "TPB-Org", url_tpl: "https://thepiratebay.org/search.php?q={q}&cat=200", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "TPB-0", url_tpl: "https://thepiratebay0.org/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "TPB-10", url_tpl: "https://thepiratebay10.org/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "TPB-7", url_tpl: "https://thepiratebay7.com/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "PirateProxy", url_tpl: "https://pirateproxy.live/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "HiddenBay", url_tpl: "https://thehiddenbay.com/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "1337x", url_tpl: "https://1337x.to/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "1337x-ST", url_tpl: "https://1337x.st/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "1337x-WS", url_tpl: "https://x1337x.ws/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "1337x-EU", url_tpl: "https://x1337x.eu/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "TGX-MX", url_tpl: "https://torrentgalaxy.mx/torrents.php?search={q}&sort=seeders&order=desc", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "TGX-ONE", url_tpl: "https://torrentgalaxy.one/torrents.php?search={q}&sort=seeders&order=desc", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "Nyaa-Land", url_tpl: "https://nyaa.land/?page=rss&q={q}&c=1_0", kind: SiteKind::Nyaa, wave: 2 },
+    SearchSite { name: "EZTV-RE", url_tpl: "https://eztv.re/search/{q}", kind: SiteKind::HtmlMagnet, wave: 2 },
+    SearchSite { name: "LimeTorrents", url_tpl: "https://www.limetorrents.lol/search/all/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 2 },
+
+    SearchSite { name: "1337x-SE", url_tpl: "https://x1337x.se/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "1337x-GD", url_tpl: "https://1337x.gd/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "1337x-IS", url_tpl: "https://1337xx.to/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "Lime-CC", url_tpl: "https://www.limetorrents.cc/search/all/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "Torrentz2-NZ", url_tpl: "https://torrentz2.nz/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "Torrentz2-IS", url_tpl: "https://torrentz2.is/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "MagnetDL", url_tpl: "https://www.magnetdl.com/search/?q={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "TorLock", url_tpl: "https://www.torlock.com/all/torrents/{q}.html?sort=seeds", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "KAT", url_tpl: "https://kickasstorrents.to/usearch/{q}/", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "KATCR", url_tpl: "https://katcr.co/usearch/{q}/", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "GloTorrents", url_tpl: "https://gtdb.to/search_results.php?search={q}&sort=seeders&order=desc", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "TorrentDL", url_tpl: "https://www.torrentdownloads.pro/search/?search={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "RARBG-PRX", url_tpl: "https://rarbgprx.org/torrents.php?search={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "RARBG-GET", url_tpl: "https://rargb.to/search/?search={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "Snowfl", url_tpl: "https://snowfl.com/index.html#{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "Pirateiro", url_tpl: "https://pirateiro.com/torrents/?search={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "Torrent9", url_tpl: "https://www.torrent9.fm/search_torrent/{q}.html", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "OxTorrent", url_tpl: "https://www.oxtorrent.co/recherche/{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "Cpasbien", url_tpl: "https://www.cpasbien.si/recherche/{q}.html", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "Rutor", url_tpl: "https://rutor.info/search/0/0/000/2/{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "RuTracker", url_tpl: "https://rutracker.org/forum/tracker.php?nm={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "Mikan", url_tpl: "https://mikanani.me/Home/Search?searchstr={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "DMHY", url_tpl: "https://share.dmhy.org/topics/list?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "ACG-RIP", url_tpl: "https://acg.rip/?term={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "SubsPlease", url_tpl: "https://subsplease.org/api/?f=search&tz=Asia/Shanghai&s={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "AniDex", url_tpl: "https://anidex.info/?q={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "BTDB", url_tpl: "https://btdb.eu/search/{q}/", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "CloudTorrents", url_tpl: "https://cloudtorrents.com/search?query={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "EZTV-WF", url_tpl: "https://eztv.wf/search/{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "EZTV-TF", url_tpl: "https://eztv.tf/search/{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "EZTV-YT", url_tpl: "https://eztv.yt/search/{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "YTS-MX-Alt", url_tpl: "https://yts.bz/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 3 },
+    SearchSite { name: "TPB-Live", url_tpl: "https://piratebay.live/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "TorrentFunk", url_tpl: "https://www.torrentfunk.com/all/torrents/{q}.html", kind: SiteKind::HtmlMagnet, wave: 3 },
+    SearchSite { name: "iDope", url_tpl: "https://idope.se/torrent-list/{q}/", kind: SiteKind::HtmlMagnet, wave: 3 },
+];
+
 static SESSION: AsyncMutex<Option<(PathBuf, Arc<Session>)>> = AsyncMutex::const_new(None);
 static RE_YEAR: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"\b(19\d{2}|20\d{2})\b"));
+static RE_SYMBOLS: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"[\p{P}\p{S}。，、！？：；“”‘’（）《》【】·…—\-_/\\|]+"));
+static RE_QUALITY_TAGS: Lazy<Regex> = Lazy::new(|| {
+    crate::logx::re(r"(?i)\b(4k|2160p|1080p|720p|480p|uhd|hdr|hd|bd|ts|tc|mp4|mkv|x264|x265|hevc|中字|国语|粤语|双语|完整版)\b")
+});
 static RE_NYAA_ITEM: Lazy<Regex> = Lazy::new(|| {
     crate::logx::re(r"(?is)<item>.*?<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>.*?<nyaa:seeders>(\d+)</nyaa:seeders>.*?<nyaa:leechers>(\d+)</nyaa:leechers>.*?<nyaa:infoHash>([0-9a-fA-F]{40})</nyaa:infoHash>.*?<nyaa:size>(.*?)</nyaa:size>.*?</item>")
 });
+static RE_MAGNET_HREF: Lazy<Regex> = Lazy::new(|| {
+    crate::logx::re(r#"(?i)magnet:\?xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})[^"'\s<>]*"#)
+});
+static RE_DN_PARAM: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"(?i)[?&]dn=([^&]+)"));
+static RE_HTML_TAG: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"<[^>]+>"));
+static RE_SIZE_STR: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"(?i)(\d+(?:\.\d+)?\s*(?:GB|MB|GiB|MiB|TB|KB))"));
 
 #[derive(Clone)]
 pub struct P2pStreamEntry {
@@ -138,11 +251,10 @@ static STREAMS: Lazy<Mutex<HashMap<String, P2pStreamEntry>>> = Lazy::new(|| Mute
 static DOWNLOADS: Lazy<Mutex<Vec<OfflineTask>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static DOWNLOADS_LOADED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
 
-/// 毫秒级搜索结果缓存（TTL 15 分钟）
 static SEARCH_CACHE: Lazy<Mutex<HashMap<String, (Instant, Value)>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-/// .torrent 元数据字节缓存（key = 40位小写 infohash，跳过 DHT 元数据等待实现秒播）
+static META_CACHE: Lazy<Mutex<HashMap<String, (Instant, Value)>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static SITE_COOLDOWN: Lazy<Mutex<HashMap<&'static str, Instant>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static TORRENT_BYTES_CACHE: Lazy<Mutex<HashMap<String, Vec<u8>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-/// 每月热门磁力搜索词缓存
 static HOT_CACHE: Lazy<Mutex<Option<(Instant, Value)>>> = Lazy::new(|| Mutex::new(None));
 static SEARCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -156,7 +268,6 @@ pub fn get_stream(id: &str) -> Option<P2pStreamEntry> {
     STREAMS.lock().get(id).cloned()
 }
 
-/// 启动预热：提前初始化 librqbit Session 与 DHT 路由表，并预热本月热门搜索词
 pub fn warm_up() {
     tauri::async_runtime::spawn(async {
         let _ = get_session().await;
@@ -278,7 +389,6 @@ fn now_secs() -> u64 {
 fn build_magnet(hash: &str, name: &str) -> String {
     let h = hash.trim().to_lowercase();
     let dn: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
-    // 磁力串带前 24 个最核心 Tracker 保持长度可控，全部 77 个在 add_torrent 时通过 AddTorrentOptions.trackers 注入
     let trs: String = TRACKERS
         .iter()
         .take(24)
@@ -327,7 +437,53 @@ fn has_cjk(s: &str) -> bool {
     s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
 }
 
-/// 并发从多个 .torrent 缓存镜像拉取种子字节，跳过 5~20s DHT 元数据等待
+fn sanitize_query(raw: &str) -> String {
+    let s = RE_SYMBOLS.replace_all(raw, " ");
+    let s = RE_QUALITY_TAGS.replace_all(&s, " ");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_subqueries(clean_q: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let words: Vec<&str> = clean_q.split_whitespace().collect();
+    if words.len() >= 2 {
+        let core: Vec<&str> = words
+            .iter()
+            .copied()
+            .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
+            .collect();
+        if !core.is_empty() && core.join(" ") != clean_q {
+            out.push(core.join(" "));
+        }
+        if words.len() >= 3 {
+            out.push(words[..2].join(" "));
+        }
+    } else if has_cjk(clean_q) {
+        let trimmed_num = clean_q.trim_end_matches(|c: char| c.is_ascii_digit() || c.is_whitespace());
+        if !trimmed_num.is_empty() && trimmed_num != clean_q && trimmed_num.chars().count() >= 2 {
+            out.push(trimmed_num.to_string());
+        }
+    }
+    out
+}
+
+fn detect_quality_tag(title: &str) -> &'static str {
+    let low = title.to_lowercase();
+    if low.contains("2160p") || low.contains("4k") || low.contains("uhd") {
+        "4K"
+    } else if low.contains("1080p") {
+        "1080P"
+    } else if low.contains("720p") {
+        "720P"
+    } else if low.contains("bluray") || low.contains("bdrip") {
+        "蓝光"
+    } else if low.contains("web-dl") || low.contains("webrip") {
+        "WEB"
+    } else {
+        "高清"
+    }
+}
+
 async fn fetch_torrent_bytes(hash: &str) -> Option<Vec<u8>> {
     let h_low = hash.trim().to_lowercase();
     if h_low.len() != 40 {
@@ -354,7 +510,6 @@ async fn fetch_torrent_bytes(hash: &str) -> Option<Vec<u8>> {
             return None;
         }
         let bytes = resp.bytes().await.ok()?;
-        // bencode 种子文件一定以 'd' 开头且大于 128 字节
         if bytes.len() > 128 && bytes[0] == b'd' {
             Some(bytes.to_vec())
         } else {
@@ -374,7 +529,6 @@ async fn fetch_torrent_bytes(hash: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// 后台预取 Top 3 搜索结果的 .torrent 元数据，点播时 0 秒起播
 fn prefetch_top_torrents(items: &[Value]) {
     let hashes: Vec<String> = items
         .iter()
@@ -395,7 +549,6 @@ fn prefetch_top_torrents(items: &[Value]) {
     });
 }
 
-/// 简单编辑距离（用于英文拼写容错与标题相似度判断）
 fn edit_distance(a: &str, b: &str) -> usize {
     let av: Vec<char> = a.chars().collect();
     let bv: Vec<char> = b.chars().collect();
@@ -414,36 +567,187 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[bv.len()]
 }
 
-/// 智能容错解析：向豆瓣检索标准中文片名（纠错）、英文原名与年份
-async fn resolve_douban_alias(kw: &str) -> (Option<String>, Option<String>, Option<String>) {
-    let enc: String = url::form_urlencoded::byte_serialize(kw.as_bytes()).collect();
-    let url = format!("https://movie.douban.com/j/subject_suggest?q={}", enc);
-    let opts = http::Opts {
-        headers: vec![("Referer".into(), "https://movie.douban.com/".into())],
-        timeout_secs: 2,
-        ..Default::default()
+async fn resolve_media_metadata(kw: &str, extra_en: &str, extra_year: &str) -> Value {
+    let clean = sanitize_query(kw);
+    let cache_k = format!("{}|{}", clean.to_lowercase(), extra_en.to_lowercase());
+    {
+        let mut mc = META_CACHE.lock();
+        if let Some((ts, val)) = mc.get(&cache_k) {
+            if ts.elapsed() < Duration::from_secs(3600) {
+                return val.clone();
+            }
+        }
+        if mc.len() >= 120 {
+            mc.clear();
+        }
+    }
+
+    let mut title = String::new();
+    let mut en_title = extra_en.trim().to_string();
+    let mut year = extra_year.trim().to_string();
+    let mut cover = String::new();
+    let mut rating = String::new();
+    let mut summary = String::new();
+    let mut genres: Vec<String> = Vec::new();
+    let mut directors: Vec<String> = Vec::new();
+    let mut actors: Vec<String> = Vec::new();
+
+    if let Some(b) = douban::find_builtin(&clean) {
+        title = sv(&b["name"]);
+        if year.is_empty() { year = sv(&b["year"]); }
+        if cover.is_empty() { cover = sv(&b["pic"]); }
+        if rating.is_empty() { rating = sv(&b["rating"]); }
+    }
+
+    let enc_q: String = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
+    let imdb_slug = clean.to_lowercase().replace(' ', "_");
+    let enc_imdb: String = url::form_urlencoded::byte_serialize(imdb_slug.as_bytes()).collect();
+
+    let douban_fut = async {
+        let url = format!("https://movie.douban.com/j/subject_suggest?q={}", enc_q);
+        let opts = http::Opts {
+            headers: vec![("Referer".into(), "https://movie.douban.com/".into())],
+            timeout_secs: 2,
+            ..Default::default()
+        };
+        let arr = http::fetch_json(&url, &opts).await.ok()?.as_array()?.clone();
+        let q_norm = names::normalize_name(&clean, false);
+        let item = arr
+            .iter()
+            .find(|it| names::normalize_name(it["title"].as_str().unwrap_or(""), false) == q_norm)
+            .or_else(|| arr.first())?
+            .clone();
+        let sid = sv(&item["id"]);
+        let mut detail = Value::Null;
+        if !sid.is_empty() {
+            let d_url = format!("https://m.douban.com/rexxar/api/v2/subject/{}", sid);
+            let d_opts = http::Opts {
+                headers: vec![
+                    ("Referer".into(), "https://m.douban.com/".into()),
+                    ("User-Agent".into(), "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into()),
+                ],
+                timeout_secs: 2,
+                ..Default::default()
+            };
+            if let Ok(dv) = http::fetch_json(&d_url, &d_opts).await {
+                detail = dv;
+            }
+        }
+        Some((item, detail))
     };
-    let Ok(v) = http::fetch_json(&url, &opts).await else {
-        return (None, None, None);
+
+    let itunes_fut = async {
+        let url = format!("https://itunes.apple.com/search?term={}&media=movie&entity=movie&limit=3&country=cn", enc_q);
+        let opts = http::Opts { timeout_secs: 2, ..Default::default() };
+        let v = http::fetch_json(&url, &opts).await.ok()?;
+        v["results"].as_array()?.first().cloned()
     };
-    let Some(arr) = v.as_array() else {
-        return (None, None, None);
+
+    let imdb_fut = async {
+        let first_ch = imdb_slug.chars().find(|c| c.is_ascii_alphanumeric()).unwrap_or('a');
+        let url = format!("https://v3.sg.media-imdb.com/suggestion/{}/{}.json", first_ch, enc_imdb);
+        let opts = http::Opts { timeout_secs: 2, ..Default::default() };
+        let v = http::fetch_json(&url, &opts).await.ok()?;
+        v["d"].as_array()?.first().cloned()
     };
-    let q_norm = names::normalize_name(kw, false);
-    let best = arr
-        .iter()
-        .find(|it| names::normalize_name(it["title"].as_str().unwrap_or(""), false) == q_norm)
-        .or_else(|| arr.first());
-    let Some(item) = best else {
-        return (None, None, None);
-    };
-    let std_cn = item["title"].as_str().unwrap_or("").trim().to_string();
-    let sub = item["sub_title"].as_str().unwrap_or("").trim().to_string();
-    let year = item["year"].as_str().unwrap_or("").trim().to_string();
-    let cn = if std_cn.is_empty() { None } else { Some(std_cn) };
-    let en = if sub.is_empty() || has_cjk(&sub) { None } else { Some(sub) };
-    let yr = if year.len() == 4 { Some(year) } else { None };
-    (cn, en, yr)
+
+    let (db_res, it_res, im_res) = tokio::join!(douban_fut, itunes_fut, imdb_fut);
+
+    if let Some((item, detail)) = db_res {
+        let t = sv(&item["title"]);
+        if !t.is_empty() { title = t; }
+        let sub = sv(&item["sub_title"]);
+        if en_title.is_empty() && !sub.is_empty() && !has_cjk(&sub) {
+            en_title = sub;
+        }
+        let yr = sv(&item["year"]);
+        if year.is_empty() && yr.len() == 4 { year = yr; }
+        let img = sv(&item["img"]);
+        if !img.is_empty() { cover = douban::poster(&img); }
+
+        if detail.is_object() {
+            if let Some(r) = detail["rating"]["value"].as_f64() {
+                if r > 0.0 { rating = format!("{:.1}", r); }
+            }
+            let intro = sv(&detail["intro"]);
+            if !intro.is_empty() { summary = intro; }
+            if let Some(gs) = detail["genres"].as_array() {
+                genres = gs.iter().filter_map(|g| g.as_str().map(|s| s.to_string())).take(4).collect();
+            }
+            if let Some(ds) = detail["directors"].as_array() {
+                directors = ds.iter().filter_map(|d| d["name"].as_str().map(|s| s.to_string())).take(3).collect();
+            }
+            if let Some(acs) = detail["actors"].as_array() {
+                actors = acs.iter().filter_map(|a| a["name"].as_str().map(|s| s.to_string())).take(8).collect();
+            }
+            if cover.is_empty() {
+                let p = sv(&detail["pic"]["large"]);
+                if !p.is_empty() { cover = douban::poster(&p); }
+            }
+        }
+    }
+
+    if let Some(it) = it_res {
+        if title.is_empty() { title = sv(&it["trackName"]); }
+        if en_title.is_empty() {
+            let cens = sv(&it["trackCensoredName"]);
+            if !cens.is_empty() && !has_cjk(&cens) { en_title = cens; }
+        }
+        if cover.is_empty() {
+            let art = sv(&it["artworkUrl100"]).replace("100x100bb", "400x600bb");
+            if !art.is_empty() { cover = art; }
+        }
+        if summary.is_empty() { summary = sv(&it["longDescription"]); }
+        if year.is_empty() {
+            let rd = sv(&it["releaseDate"]);
+            if rd.len() >= 4 { year = rd[..4].to_string(); }
+        }
+        if directors.is_empty() {
+            let dir = sv(&it["artistName"]);
+            if !dir.is_empty() { directors.push(dir); }
+        }
+        if genres.is_empty() {
+            let g = sv(&it["primaryGenreName"]);
+            if !g.is_empty() { genres.push(g); }
+        }
+    }
+
+    if let Some(im) = im_res {
+        if en_title.is_empty() {
+            let l = sv(&im["l"]);
+            if !l.is_empty() { en_title = l; }
+        }
+        if year.is_empty() {
+            let y = sv(&im["y"]);
+            if y.len() == 4 { year = y; }
+        }
+        if cover.is_empty() {
+            let iu = sv(&im["i"]["imageUrl"]);
+            if !iu.is_empty() { cover = iu; }
+        }
+        if actors.is_empty() {
+            let stars = sv(&im["s"]);
+            if !stars.is_empty() {
+                actors = stars.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(6).collect();
+            }
+        }
+    }
+
+    let val = json!({
+        "title": if title.is_empty() { clean.clone() } else { title },
+        "enTitle": en_title,
+        "year": year,
+        "cover": cover,
+        "rating": rating,
+        "summary": summary,
+        "genres": genres,
+        "directors": directors,
+        "actors": actors
+    });
+    if !val["enTitle"].as_str().unwrap_or("").is_empty() || !val["cover"].as_str().unwrap_or("").is_empty() {
+        META_CACHE.lock().insert(cache_k, (Instant::now(), val.clone()));
+    }
+    val
 }
 
 fn tokenize_query(s: &str) -> Vec<String> {
@@ -460,7 +764,6 @@ fn tokenize_query(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// 严格相关性评分：支持轻微拼写容错（edit_distance <= 1），绝不胡乱拼凑无关片源
 fn relevance_score(torrent_title: &str, query_variants: &[String], target_year: Option<&str>) -> u32 {
     let t_norm = names::normalize_name(torrent_title, false);
     let t_low = torrent_title.to_lowercase();
@@ -494,7 +797,6 @@ fn relevance_score(torrent_title: &str, query_variants: &[String], target_year: 
             if t_set.contains(qt.as_str()) || t_low.contains(qt.as_str()) {
                 matched += 1;
             } else if qt.len() >= 5 && qt.is_ascii() {
-                // 允许长英文单词 1 个字母拼写误差（搜错容错）
                 if t_tokens.iter().any(|tt| tt.len() >= 4 && edit_distance(qt, tt) <= 1) {
                     matched += 1;
                     fuzzy_penalty += 8;
@@ -505,7 +807,6 @@ fn relevance_score(torrent_title: &str, query_variants: &[String], target_year: 
             continue;
         }
         let ratio = (matched * 100) / q_tokens.len();
-        // 多词片名要求至少命中一半以上关键词；且不允许仅靠年份数字命中
         let has_non_year_match = q_tokens.iter().any(|qt| {
             !(qt.len() == 4 && qt.chars().all(|c| c.is_ascii_digit()))
                 && (t_set.contains(qt.as_str()) || t_low.contains(qt.as_str()))
@@ -524,7 +825,6 @@ fn relevance_score(torrent_title: &str, query_variants: &[String], target_year: 
         if years_in_title.contains(&yr) {
             best += 15;
         } else if !years_in_title.is_empty() {
-            // 年份冲突：直接剔除或大幅降权，防止播成同名老片/翻拍片
             if best < 80 {
                 return 0;
             }
@@ -534,244 +834,390 @@ fn relevance_score(torrent_title: &str, query_variants: &[String], target_year: 
     best
 }
 
-async fn search_apibay(kw: &str) -> Vec<Value> {
-    let enc: String = url::form_urlencoded::byte_serialize(kw.as_bytes()).collect();
-    let url = format!("https://apibay.org/q.php?q={}&cat=200", enc);
-    let opts = http::Opts { timeout_secs: 3, ..Default::default() };
-    let Ok(v) = http::fetch_json(&url, &opts).await else { return vec![]; };
-    let Some(arr) = v.as_array() else { return vec![]; };
-    arr.iter()
-        .filter_map(|it| {
-            let name = sv(&it["name"]);
-            let hash = sv(&it["info_hash"]).to_lowercase();
-            if hash.len() != 40 || hash.chars().all(|c| c == '0') || name.is_empty() {
-                return None;
-            }
-            let size_bytes: u64 = sv(&it["size"]).parse().unwrap_or(0);
-            let seeders: u64 = sv(&it["seeders"]).parse().unwrap_or(0);
-            let leechers: u64 = sv(&it["leechers"]).parse().unwrap_or(0);
-            Some(json!({
-                "title": name,
-                "hash": hash,
-                "magnet": build_magnet(&hash, &name),
-                "sizeBytes": size_bytes,
-                "size": format_size(size_bytes),
-                "seeders": seeders,
-                "leechers": leechers,
-                "source": "TPB"
-            }))
-        })
-        .collect()
-}
-
-async fn search_knaben(kw: &str) -> Vec<Value> {
-    let body = json!({
-        "search_type": "100%",
-        "search_field": "title",
-        "query": kw,
-        "order_by": "seeders",
-        "order_direction": "desc",
-        "size": 30,
-        "hide_unsafe": true,
-        "hide_xxx": true
-    })
-    .to_string();
-    let opts = http::Opts {
-        headers: vec![("Content-Type".into(), "application/json".into())],
-        timeout_secs: 4,
-        post_body: Some(body),
-    };
-    let Ok(v) = http::fetch_json("https://api.knaben.org/v1", &opts).await else { return vec![]; };
-    let Some(hits) = v["hits"].as_array() else { return vec![]; };
-    hits.iter()
-        .filter_map(|it| {
-            let title = sv(&it["title"]);
-            let hash = sv(&it["hash"]).to_lowercase();
-            let mag = sv(&it["magnetUrl"]);
-            if title.is_empty() || (hash.len() != 40 && !mag.starts_with("magnet:?")) {
-                return None;
-            }
-            let size_bytes = it["bytes"].as_u64().unwrap_or(0);
-            let seeders = it["seeders"].as_u64().unwrap_or(0);
-            let leechers = it["peers"].as_u64().unwrap_or(0);
-            let final_mag = if mag.starts_with("magnet:?") { mag } else { build_magnet(&hash, &title) };
-            Some(json!({
-                "title": title,
-                "hash": if hash.len() == 40 { hash } else { extract_btih(&final_mag) },
-                "magnet": final_mag,
-                "sizeBytes": size_bytes,
-                "size": format_size(size_bytes),
-                "seeders": seeders,
-                "leechers": leechers,
-                "source": "Knaben"
-            }))
-        })
-        .collect()
-}
-
-async fn search_yts(kw: &str) -> Vec<Value> {
-    let enc: String = url::form_urlencoded::byte_serialize(kw.as_bytes()).collect();
-    let opts = http::Opts { timeout_secs: 3, ..Default::default() };
-    let mut v = http::fetch_json(&format!("https://yts.mx/api/v2/list_movies.json?query_term={}&limit=15", enc), &opts).await;
-    if v.is_err() {
-        v = http::fetch_json(&format!("https://yts.lt/api/v2/list_movies.json?query_term={}&limit=15", enc), &opts).await;
+fn site_in_cooldown(name: &'static str) -> bool {
+    let mut map = SITE_COOLDOWN.lock();
+    if let Some(until) = map.get(name) {
+        if *until > Instant::now() {
+            return true;
+        }
+        map.remove(name);
     }
-    let Ok(v) = v else { return vec![]; };
-    let Some(movies) = v["data"]["movies"].as_array() else { return vec![]; };
-    let mut out = Vec::new();
-    for m in movies {
-        let base_title = sv(&m["title_long"]);
-        let title = if base_title.is_empty() { sv(&m["title"]) } else { base_title };
-        if let Some(tors) = m["torrents"].as_array() {
-            for t in tors {
-                let hash = sv(&t["hash"]).to_lowercase();
-                if hash.len() != 40 { continue; }
-                let quality = sv(&t["quality"]);
-                let full_title = if quality.is_empty() { title.clone() } else { format!("{} [{}]", title, quality) };
-                let size_bytes = t["size_bytes"].as_u64().unwrap_or(0);
-                let seeders = t["seeds"].as_u64().unwrap_or(0);
-                let leechers = t["peers"].as_u64().unwrap_or(0);
-                out.push(json!({
-                    "title": full_title,
+    false
+}
+
+fn mark_site_cooldown(name: &'static str, ok: bool) {
+    if ok {
+        SITE_COOLDOWN.lock().remove(name);
+    } else {
+        SITE_COOLDOWN.lock().insert(name, Instant::now() + Duration::from_secs(120));
+    }
+}
+
+async fn query_site(site: SearchSite, kw: &str) -> Vec<Value> {
+    if site_in_cooldown(site.name) {
+        return vec![];
+    }
+    let enc: String = url::form_urlencoded::byte_serialize(kw.as_bytes()).collect();
+    let url = site.url_tpl.replace("{q}", &enc);
+    let opts = http::Opts { timeout_secs: 3, ..Default::default() };
+
+    let out = match site.kind {
+        SiteKind::Apibay => {
+            let Ok(v) = http::fetch_json(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            let Some(arr) = v.as_array() else { return vec![]; };
+            mark_site_cooldown(site.name, true);
+            arr.iter()
+                .filter_map(|it| {
+                    let name = sv(&it["name"]);
+                    let hash = sv(&it["info_hash"]).to_lowercase();
+                    if hash.len() != 40 || hash.chars().all(|c| c == '0') || name.is_empty() {
+                        return None;
+                    }
+                    let size_bytes: u64 = sv(&it["size"]).parse().unwrap_or(0);
+                    Some(json!({
+                        "title": name,
+                        "hash": hash,
+                        "magnet": build_magnet(&hash, &name),
+                        "sizeBytes": size_bytes,
+                        "size": format_size(size_bytes),
+                        "seeders": sv(&it["seeders"]).parse::<u64>().unwrap_or(0),
+                        "leechers": sv(&it["leechers"]).parse::<u64>().unwrap_or(0),
+                        "source": site.name
+                    }))
+                })
+                .collect()
+        }
+        SiteKind::Knaben => {
+            let body = json!({
+                "search_type": "100%",
+                "search_field": "title",
+                "query": kw,
+                "order_by": "seeders",
+                "order_direction": "desc",
+                "size": 30,
+                "hide_unsafe": true,
+                "hide_xxx": true
+            })
+            .to_string();
+            let k_opts = http::Opts {
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                timeout_secs: 3,
+                post_body: Some(body),
+            };
+            let Ok(v) = http::fetch_json(&url, &k_opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let Some(hits) = v["hits"].as_array() else { return vec![]; };
+            hits.iter()
+                .filter_map(|it| {
+                    let title = sv(&it["title"]);
+                    let hash = sv(&it["hash"]).to_lowercase();
+                    let mag = sv(&it["magnetUrl"]);
+                    if title.is_empty() || (hash.len() != 40 && !mag.starts_with("magnet:?")) {
+                        return None;
+                    }
+                    let size_bytes = it["bytes"].as_u64().unwrap_or(0);
+                    let final_mag = if mag.starts_with("magnet:?") { mag } else { build_magnet(&hash, &title) };
+                    Some(json!({
+                        "title": title,
+                        "hash": if hash.len() == 40 { hash } else { extract_btih(&final_mag) },
+                        "magnet": final_mag,
+                        "sizeBytes": size_bytes,
+                        "size": format_size(size_bytes),
+                        "seeders": it["seeders"].as_u64().unwrap_or(0),
+                        "leechers": it["peers"].as_u64().unwrap_or(0),
+                        "source": site.name
+                    }))
+                })
+                .collect()
+        }
+        SiteKind::Yts => {
+            let Ok(v) = http::fetch_json(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let Some(movies) = v["data"]["movies"].as_array() else { return vec![]; };
+            let mut items = Vec::new();
+            for m in movies {
+                let base_title = sv(&m["title_long"]);
+                let title = if base_title.is_empty() { sv(&m["title"]) } else { base_title };
+                let cover = sv(&m["medium_cover_image"]);
+                let summary = sv(&m["summary"]);
+                let rating = m["rating"].as_f64().map(|r| format!("{:.1}", r)).unwrap_or_default();
+                if let Some(tors) = m["torrents"].as_array() {
+                    for t in tors {
+                        let hash = sv(&t["hash"]).to_lowercase();
+                        if hash.len() != 40 { continue; }
+                        let quality = sv(&t["quality"]);
+                        let full_title = if quality.is_empty() { title.clone() } else { format!("{} [{}]", title, quality) };
+                        let size_bytes = t["size_bytes"].as_u64().unwrap_or(0);
+                        items.push(json!({
+                            "title": full_title,
+                            "hash": hash,
+                            "magnet": build_magnet(&hash, &full_title),
+                            "sizeBytes": size_bytes,
+                            "size": if sv(&t["size"]).is_empty() { format_size(size_bytes) } else { sv(&t["size"]) },
+                            "seeders": t["seeds"].as_u64().unwrap_or(0),
+                            "leechers": t["peers"].as_u64().unwrap_or(0),
+                            "cover": cover,
+                            "summary": summary,
+                            "rating": rating,
+                            "source": site.name
+                        }));
+                    }
+                }
+            }
+            items
+        }
+        SiteKind::Solid => {
+            let Ok(v) = http::fetch_json(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let Some(arr) = v["results"].as_array() else { return vec![]; };
+            arr.iter()
+                .filter_map(|it| {
+                    let title = sv(&it["title"]);
+                    let magnet = sv(&it["magnet"]);
+                    let hash = sv(&it["infohash"]).to_lowercase();
+                    if title.is_empty() || (magnet.is_empty() && hash.len() != 40) {
+                        return None;
+                    }
+                    let size_bytes = it["size"].as_u64().unwrap_or(0);
+                    let mag = if magnet.is_empty() { build_magnet(&hash, &title) } else { magnet };
+                    Some(json!({
+                        "title": title,
+                        "hash": hash,
+                        "magnet": mag,
+                        "sizeBytes": size_bytes,
+                        "size": format_size(size_bytes),
+                        "seeders": it["swarm"]["seeders"].as_u64().unwrap_or(0),
+                        "leechers": it["swarm"]["leechers"].as_u64().unwrap_or(0),
+                        "source": site.name
+                    }))
+                })
+                .collect()
+        }
+        SiteKind::TorrentsCsv => {
+            let Ok(v) = http::fetch_json(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let Some(arr) = v["torrents"].as_array() else { return vec![]; };
+            arr.iter()
+                .filter_map(|it| {
+                    let name = sv(&it["name"]);
+                    let hash = sv(&it["infohash"]).to_lowercase();
+                    if hash.len() != 40 || name.is_empty() {
+                        return None;
+                    }
+                    let size_bytes = it["size_bytes"].as_u64().unwrap_or(0);
+                    Some(json!({
+                        "title": name,
+                        "hash": hash,
+                        "magnet": build_magnet(&hash, &name),
+                        "sizeBytes": size_bytes,
+                        "size": format_size(size_bytes),
+                        "seeders": it["seeders"].as_u64().unwrap_or(0),
+                        "leechers": it["leechers"].as_u64().unwrap_or(0),
+                        "source": site.name
+                    }))
+                })
+                .collect()
+        }
+        SiteKind::TheRarbg => {
+            let Ok(v) = http::fetch_json(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let Some(arr) = v["results"].as_array() else { return vec![]; };
+            arr.iter()
+                .filter_map(|it| {
+                    let name = sv(&it["n"]);
+                    let hash = sv(&it["h"]).to_lowercase();
+                    if name.is_empty() || hash.len() != 40 {
+                        return None;
+                    }
+                    let size_bytes = it["s"].as_u64().unwrap_or(0);
+                    Some(json!({
+                        "title": name,
+                        "hash": hash,
+                        "magnet": build_magnet(&hash, &name),
+                        "sizeBytes": size_bytes,
+                        "size": format_size(size_bytes),
+                        "seeders": it["se"].as_u64().unwrap_or(0),
+                        "leechers": it["le"].as_u64().unwrap_or(0),
+                        "source": site.name
+                    }))
+                })
+                .collect()
+        }
+        SiteKind::Nyaa => {
+            let Ok(xml) = http::fetch_text(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let mut items = Vec::new();
+            for cap in RE_NYAA_ITEM.captures_iter(&xml).take(20) {
+                let title = cap[1].trim().to_string();
+                let seeders: u64 = cap[2].parse().unwrap_or(0);
+                let leechers: u64 = cap[3].parse().unwrap_or(0);
+                let hash = cap[4].to_lowercase();
+                let size_str = cap[5].trim().to_string();
+                if title.is_empty() || hash.len() != 40 {
+                    continue;
+                }
+                items.push(json!({
+                    "title": title,
                     "hash": hash,
-                    "magnet": build_magnet(&hash, &full_title),
-                    "sizeBytes": size_bytes,
-                    "size": if sv(&t["size"]).is_empty() { format_size(size_bytes) } else { sv(&t["size"]) },
+                    "magnet": build_magnet(&hash, &title),
+                    "sizeBytes": 0,
+                    "size": size_str,
                     "seeders": seeders,
                     "leechers": leechers,
-                    "source": "YTS"
+                    "source": site.name
                 }));
             }
+            items
         }
-    }
+        SiteKind::AnimeTosho => {
+            let Ok(v) = http::fetch_json(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let Some(arr) = v.as_array() else { return vec![]; };
+            arr.iter()
+                .filter_map(|it| {
+                    let title = sv(&it["title"]);
+                    let mag = sv(&it["magnet_uri"]);
+                    let hash = sv(&it["info_hash"]).to_lowercase();
+                    if title.is_empty() || (hash.len() != 40 && !mag.starts_with("magnet:?")) {
+                        return None;
+                    }
+                    let size_bytes = it["total_size"].as_u64().unwrap_or(0);
+                    let final_mag = if mag.starts_with("magnet:?") { mag } else { build_magnet(&hash, &title) };
+                    Some(json!({
+                        "title": title,
+                        "hash": if hash.len() == 40 { hash } else { extract_btih(&final_mag) },
+                        "magnet": final_mag,
+                        "sizeBytes": size_bytes,
+                        "size": format_size(size_bytes),
+                        "seeders": it["seeders"].as_u64().unwrap_or(1),
+                        "leechers": it["leechers"].as_u64().unwrap_or(0),
+                        "source": site.name
+                    }))
+                })
+                .collect()
+        }
+        SiteKind::Eztv => {
+            let Ok(v) = http::fetch_json(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let Some(arr) = v["torrents"].as_array() else { return vec![]; };
+            arr.iter()
+                .filter_map(|it| {
+                    let title = sv(&it["title"]);
+                    let mag = sv(&it["magnet_url"]);
+                    let hash = sv(&it["hash"]).to_lowercase();
+                    if title.is_empty() || !mag.starts_with("magnet:?") {
+                        return None;
+                    }
+                    let size_bytes: u64 = sv(&it["size_bytes"]).parse().unwrap_or(0);
+                    Some(json!({
+                        "title": title,
+                        "hash": hash,
+                        "magnet": mag,
+                        "sizeBytes": size_bytes,
+                        "size": format_size(size_bytes),
+                        "seeders": it["seeds"].as_u64().unwrap_or(0),
+                        "leechers": it["peers"].as_u64().unwrap_or(0),
+                        "source": site.name
+                    }))
+                })
+                .collect()
+        }
+        SiteKind::HtmlMagnet => {
+            let Ok(html) = http::fetch_text(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let mut items = Vec::new();
+            let mut seen_h = HashSet::new();
+            for m in RE_MAGNET_HREF.find_iter(&html).take(25) {
+                let mag_raw = m.as_str().replace("&amp;", "&");
+                let hash = extract_btih(&mag_raw);
+                if hash.is_empty() || !seen_h.insert(hash.clone()) {
+                    continue;
+                }
+                let dn_title = RE_DN_PARAM
+                    .captures(&mag_raw)
+                    .and_then(|c| c.get(1))
+                    .map(|v| {
+                        url::form_urlencoded::parse(v.as_str().as_bytes())
+                            .map(|(k, val)| if val.is_empty() { k.into_owned() } else { format!("{}={}", k, val) })
+                            .collect::<Vec<_>>()
+                            .join("&")
+                    })
+                    .unwrap_or_default();
+                let ctx_start = m.start().saturating_sub(260);
+                let ctx_end = (m.end() + 260).min(html.len());
+                let ctx = &html[ctx_start..ctx_end];
+                let clean_ctx = RE_HTML_TAG.replace_all(ctx, " ");
+                let size_str = RE_SIZE_STR
+                    .find(&clean_ctx)
+                    .map(|s| s.as_str().to_string())
+                    .unwrap_or_else(|| "未知大小".into());
+                let title = if !dn_title.trim().is_empty() {
+                    dn_title.trim().to_string()
+                } else {
+                    clean_ctx
+                        .split_whitespace()
+                        .take(10)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                if title.is_empty() {
+                    continue;
+                }
+                items.push(json!({
+                    "title": title,
+                    "hash": hash,
+                    "magnet": build_magnet(&hash, &title),
+                    "sizeBytes": 0,
+                    "size": size_str,
+                    "seeders": 1,
+                    "leechers": 0,
+                    "source": site.name
+                }));
+            }
+            items
+        }
+    };
     out
 }
 
-async fn search_solidtorrents(kw: &str) -> Vec<Value> {
-    let enc: String = url::form_urlencoded::byte_serialize(kw.as_bytes()).collect();
-    let url = format!("https://solidtorrents.to/api/v1/search?q={}&category=Video&sort=seeders", enc);
-    let opts = http::Opts { timeout_secs: 3, ..Default::default() };
-    let Ok(v) = http::fetch_json(&url, &opts).await else { return vec![]; };
-    let Some(arr) = v["results"].as_array() else { return vec![]; };
-    arr.iter()
-        .filter_map(|it| {
-            let title = sv(&it["title"]);
-            let magnet = sv(&it["magnet"]);
-            let hash = sv(&it["infohash"]).to_lowercase();
-            if title.is_empty() || (magnet.is_empty() && hash.len() != 40) {
-                return None;
-            }
-            let size_bytes = it["size"].as_u64().unwrap_or(0);
-            let seeders = it["swarm"]["seeders"].as_u64().unwrap_or(0);
-            let leechers = it["swarm"]["leechers"].as_u64().unwrap_or(0);
-            let mag = if magnet.is_empty() { build_magnet(&hash, &title) } else { magnet };
-            Some(json!({
-                "title": title,
-                "hash": hash,
-                "magnet": mag,
-                "sizeBytes": size_bytes,
-                "size": format_size(size_bytes),
-                "seeders": seeders,
-                "leechers": leechers,
-                "source": "Solid"
-            }))
-        })
-        .collect()
-}
-
-async fn search_torrents_csv(kw: &str) -> Vec<Value> {
-    let enc: String = url::form_urlencoded::byte_serialize(kw.as_bytes()).collect();
-    let url = format!("https://torrents-csv.com/service/search?q={}&size=25", enc);
-    let opts = http::Opts { timeout_secs: 3, ..Default::default() };
-    let Ok(v) = http::fetch_json(&url, &opts).await else { return vec![]; };
-    let Some(arr) = v["torrents"].as_array() else { return vec![]; };
-    arr.iter()
-        .filter_map(|it| {
-            let name = sv(&it["name"]);
-            let hash = sv(&it["infohash"]).to_lowercase();
-            if hash.len() != 40 || name.is_empty() {
-                return None;
-            }
-            let size_bytes = it["size_bytes"].as_u64().unwrap_or(0);
-            let seeders = it["seeders"].as_u64().unwrap_or(0);
-            let leechers = it["leechers"].as_u64().unwrap_or(0);
-            Some(json!({
-                "title": name,
-                "hash": hash,
-                "magnet": build_magnet(&hash, &name),
-                "sizeBytes": size_bytes,
-                "size": format_size(size_bytes),
-                "seeders": seeders,
-                "leechers": leechers,
-                "source": "T-CSV"
-            }))
-        })
-        .collect()
-}
-
-async fn search_therarbg(kw: &str) -> Vec<Value> {
-    let enc: String = url::form_urlencoded::byte_serialize(kw.as_bytes()).collect();
-    let url = format!("https://therarbg.com/get-posts/keywords:{}/?format=json", enc);
-    let opts = http::Opts { timeout_secs: 4, ..Default::default() };
-    let Ok(v) = http::fetch_json(&url, &opts).await else { return vec![]; };
-    let Some(arr) = v["results"].as_array() else { return vec![]; };
-    arr.iter()
-        .filter_map(|it| {
-            let name = sv(&it["n"]);
-            let hash = sv(&it["h"]).to_lowercase();
-            if name.is_empty() || hash.len() != 40 {
-                return None;
-            }
-            let size_bytes = it["s"].as_u64().unwrap_or(0);
-            let seeders = it["se"].as_u64().unwrap_or(0);
-            let leechers = it["le"].as_u64().unwrap_or(0);
-            Some(json!({
-                "title": name,
-                "hash": hash,
-                "magnet": build_magnet(&hash, &name),
-                "sizeBytes": size_bytes,
-                "size": format_size(size_bytes),
-                "seeders": seeders,
-                "leechers": leechers,
-                "source": "RARBG"
-            }))
-        })
-        .collect()
-}
-
-async fn search_nyaa(kw: &str) -> Vec<Value> {
-    let enc: String = url::form_urlencoded::byte_serialize(kw.as_bytes()).collect();
-    let url = format!("https://nyaa.si/?page=rss&q={}&c=1_0", enc);
-    let opts = http::Opts { timeout_secs: 3, ..Default::default() };
-    let Ok(xml) = http::fetch_text(&url, &opts).await else { return vec![]; };
-    let mut out = Vec::new();
-    for cap in RE_NYAA_ITEM.captures_iter(&xml).take(20) {
-        let title = cap[1].trim().to_string();
-        let seeders: u64 = cap[2].parse().unwrap_or(0);
-        let leechers: u64 = cap[3].parse().unwrap_or(0);
-        let hash = cap[4].to_lowercase();
-        let size_str = cap[5].trim().to_string();
-        if title.is_empty() || hash.len() != 40 {
-            continue;
-        }
-        out.push(json!({
-            "title": title,
-            "hash": hash,
-            "magnet": build_magnet(&hash, &title),
-            "sizeBytes": 0,
-            "size": size_str,
-            "seeders": seeders,
-            "leechers": leechers,
-            "source": "Nyaa"
-        }));
-    }
-    out
-}
-
-fn filter_and_rank(raw: Vec<Value>, query_variants: &[String], target_year: Option<&str>) -> Vec<Value> {
+fn filter_and_rank(raw: Vec<Value>, query_variants: &[String], target_year: Option<&str>, media_info: &Value) -> Vec<Value> {
     let mut seen = HashSet::new();
     let mut scored: Vec<(u32, Value)> = Vec::new();
-    for it in raw {
+    let fallback_cover = sv(&media_info["cover"]);
+    let fallback_summary = sv(&media_info["summary"]);
+    let fallback_rating = sv(&media_info["rating"]);
+
+    for mut it in raw {
         let title = sv(&it["title"]);
         let low = title.to_lowercase();
         if config::adult_text_hit(&title)
@@ -792,6 +1238,16 @@ fn filter_and_rank(raw: Vec<Value>, query_variants: &[String], target_year: Opti
         if !seen.insert(dedup) {
             continue;
         }
+        it["quality"] = json!(detect_quality_tag(&title));
+        if sv(&it["cover"]).is_empty() && !fallback_cover.is_empty() {
+            it["cover"] = json!(fallback_cover);
+        }
+        if sv(&it["summary"]).is_empty() && !fallback_summary.is_empty() {
+            it["summary"] = json!(fallback_summary);
+        }
+        if sv(&it["rating"]).is_empty() && !fallback_rating.is_empty() {
+            it["rating"] = json!(fallback_rating);
+        }
         scored.push((score, it));
     }
 
@@ -803,8 +1259,9 @@ fn filter_and_rank(raw: Vec<Value>, query_variants: &[String], target_year: Opti
         let no_seed: u8 = if seeders == 0 { 1 } else { 0 };
         let is_cam: u8 = if low.contains("cam") || low.contains("hdcam") || low.contains("telesync") || low.contains(".ts.") { 1 } else { 0 };
         let match_tier: u8 = if *score >= 85 { 0 } else if *score >= 55 { 1 } else { 2 };
-        let good_size = (150 * 1024 * 1024..=12 * 1024 * 1024 * 1024).contains(&size_bytes);
-        let format_tier: u8 = if (low.contains("mp4") || low.contains("x264") || low.contains("h264")) && good_size {
+        let good_size = size_bytes == 0 || (150 * 1024 * 1024..=12 * 1024 * 1024 * 1024).contains(&size_bytes);
+        let q_tag = sv(&it["quality"]);
+        let format_tier: u8 = if matches!(q_tag.as_str(), "1080P" | "720P" | "4K") && good_size {
             0
         } else if good_size {
             1
@@ -814,124 +1271,70 @@ fn filter_and_rank(raw: Vec<Value>, query_variants: &[String], target_year: Opti
         (no_seed, is_cam, match_tier, format_tier, std::cmp::Reverse(*score), std::cmp::Reverse(seeders))
     });
 
-    scored.into_iter().take(40).map(|(_, it)| it).collect()
+    scored.into_iter().take(50).map(|(_, it)| it).collect()
 }
 
 pub async fn search(app: &tauri::AppHandle, args: &Value) -> Value {
     search_with_app(Some(app), args).await
 }
 
-async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value {
-    let kw = sv(&args["keyword"]).trim().to_string();
-    if kw.is_empty() {
-        return json!({ "ok": false, "error": "请输入搜索关键词" });
-    }
-    let extra_en = sv(&args["enTitle"]).trim().to_string();
-    let extra_year = sv(&args["year"]).trim().to_string();
-    let cache_key = format!("{}|{}|{}", kw.to_lowercase(), extra_en.to_lowercase(), extra_year);
-
-    // 1. 毫秒级内存缓存命中（15分钟内）
-    {
-        let mut cache = SEARCH_CACHE.lock();
-        if let Some((ts, cached_val)) = cache.get(&cache_key) {
-            if ts.elapsed() < Duration::from_secs(900) {
-                if let Some(items) = cached_val["items"].as_array() {
-                    prefetch_top_torrents(items);
-                }
-                return cached_val.clone();
-            }
-        }
-        if cache.len() >= 80 {
-            cache.clear();
-        }
-    }
-
-    let search_id = SEARCH_SEQ.fetch_add(1, Ordering::Relaxed);
-    let (douban_cn, douban_en, douban_year) = if extra_en.is_empty() {
-        resolve_douban_alias(&kw).await
-    } else {
-        (None, Some(extra_en.clone()), None)
-    };
-    let target_year = if extra_year.len() == 4 {
-        Some(extra_year)
-    } else {
-        douban_year
-    };
-
-    let mut query_variants = vec![kw.clone()];
-    if let Some(ref cn) = douban_cn {
-        if !cn.is_empty() && !query_variants.iter().any(|x| x.eq_ignore_ascii_case(cn)) {
-            query_variants.push(cn.clone());
-        }
-    }
-    if let Some(ref en) = douban_en {
-        if !en.is_empty() && !query_variants.iter().any(|x| x.eq_ignore_ascii_case(en)) {
-            query_variants.push(en.clone());
-        }
-    }
-
-    // 主查询词：若解析出英文原名则用英文原名并发搜外网，否则用用户词
-    let primary_q = douban_en
-        .clone()
-        .or_else(|| douban_cn.clone())
-        .unwrap_or_else(|| kw.clone());
-
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Value>>(16);
+async fn run_wave_queries(
+    sites: &[SearchSite],
+    queries: &[String],
+    app: Option<&tauri::AppHandle>,
+    search_id: u64,
+    kw: &str,
+    query_variants: &[String],
+    target_year: Option<&str>,
+    media_info: &Value,
+    all_raw: &mut Vec<Value>,
+    total_budget_ms: u64,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Value>>(32);
     let mut total_tasks = 0usize;
-    macro_rules! spawn_src {
-        ($fn:ident, $q:expr) => {{
+    for site in sites {
+        if site_in_cooldown(site.name) {
+            continue;
+        }
+        for q in queries {
+            let s = *site;
+            let qc = q.clone();
             let tx_c = tx.clone();
-            let q_c = $q.clone();
             total_tasks += 1;
             tokio::spawn(async move {
-                let res = $fn(&q_c).await;
+                let res = query_site(s, &qc).await;
                 let _ = tx_c.send(res).await;
             });
-        }};
-    }
-
-    spawn_src!(search_apibay, primary_q);
-    spawn_src!(search_knaben, primary_q);
-    spawn_src!(search_yts, primary_q);
-    spawn_src!(search_solidtorrents, primary_q);
-    spawn_src!(search_torrents_csv, primary_q);
-    spawn_src!(search_therarbg, primary_q);
-    spawn_src!(search_nyaa, primary_q);
-    if primary_q != kw && !has_cjk(&kw) {
-        spawn_src!(search_apibay, kw);
-        spawn_src!(search_knaben, kw);
+        }
     }
     drop(tx);
+    if total_tasks == 0 {
+        return;
+    }
 
-    let mut all_raw: Vec<Value> = Vec::new();
-    let mut done_tasks = 0usize;
-    let deadline = tokio::time::sleep(Duration::from_millis(4500));
+    let mut done = 0usize;
+    let deadline = tokio::time::sleep(Duration::from_millis(total_budget_ms));
     tokio::pin!(deadline);
-
-    let corrected = douban_cn
-        .as_ref()
-        .filter(|cn| names::normalize_name(cn, false) != names::normalize_name(&kw, false))
-        .cloned()
-        .unwrap_or_default();
 
     loop {
         tokio::select! {
             maybe = rx.recv() => {
                 let Some(batch) = maybe else { break; };
-                done_tasks += 1;
+                done += 1;
                 if !batch.is_empty() {
                     all_raw.extend(batch);
-                    let ranked = filter_and_rank(all_raw.clone(), &query_variants, target_year.as_deref());
+                    let ranked = filter_and_rank(all_raw.clone(), query_variants, target_year, media_info);
                     if !ranked.is_empty() {
                         if let Some(a) = app {
                             let _ = a.emit("magnet:search-progress", json!({
                                 "searchId": search_id,
                                 "keyword": kw,
                                 "items": ranked,
-                                "done": done_tasks,
+                                "done": done,
                                 "total": total_tasks,
-                                "resolvedTitle": douban_en.as_deref().unwrap_or(""),
-                                "correctedTitle": corrected
+                                "mediaInfo": media_info,
+                                "resolvedTitle": sv(&media_info["enTitle"]),
+                                "correctedTitle": sv(&media_info["title"])
                             }));
                         }
                     }
@@ -942,16 +1345,130 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
             }
         }
     }
+}
 
-    let items = filter_and_rank(all_raw, &query_variants, target_year.as_deref());
+async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value {
+    let kw_raw = sv(&args["keyword"]).trim().to_string();
+    if kw_raw.is_empty() {
+        return json!({ "ok": false, "error": "请输入搜索关键词" });
+    }
+    let clean_kw = sanitize_query(&kw_raw);
+    let kw = if clean_kw.is_empty() { kw_raw.clone() } else { clean_kw };
+    let extra_en = sanitize_query(&sv(&args["enTitle"]));
+    let extra_year = sv(&args["year"]).trim().to_string();
+    let cache_key = format!("{}|{}|{}", kw.to_lowercase(), extra_en.to_lowercase(), extra_year);
+
+    {
+        let mut cache = SEARCH_CACHE.lock();
+        if let Some((ts, cached_val)) = cache.get(&cache_key) {
+            if ts.elapsed() < Duration::from_secs(900) {
+                if let Some(items) = cached_val["items"].as_array() {
+                    if !items.is_empty() {
+                        prefetch_top_torrents(items);
+                        return cached_val.clone();
+                    }
+                }
+            }
+        }
+        if cache.len() >= 80 {
+            cache.clear();
+        }
+    }
+
+    let search_id = SEARCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let media_info = resolve_media_metadata(&kw, &extra_en, &extra_year).await;
+    let std_cn = sv(&media_info["title"]);
+    let std_en = sv(&media_info["enTitle"]);
+    let yr_str = sv(&media_info["year"]);
+    let target_year = (!yr_str.is_empty()).then_some(yr_str);
+
+    let mut query_variants = vec![kw.clone()];
+    if !std_cn.is_empty() && !query_variants.iter().any(|x| x.eq_ignore_ascii_case(&std_cn)) {
+        query_variants.push(std_cn.clone());
+    }
+    if !std_en.is_empty() && !query_variants.iter().any(|x| x.eq_ignore_ascii_case(&std_en)) {
+        query_variants.push(std_en.clone());
+    }
+    for sub in split_subqueries(&kw) {
+        if !query_variants.iter().any(|x| x.eq_ignore_ascii_case(&sub)) {
+            query_variants.push(sub);
+        }
+    }
+
+    let primary_q = if !std_en.is_empty() {
+        sanitize_query(&std_en)
+    } else if !std_cn.is_empty() {
+        std_cn.clone()
+    } else {
+        kw.clone()
+    };
+
+    let mut wave1_queries = vec![primary_q.clone()];
+    if primary_q != kw && !has_cjk(&kw) {
+        wave1_queries.push(kw.clone());
+    }
+
+    let mut all_raw: Vec<Value> = Vec::new();
+    let wave1_sites: Vec<SearchSite> = MAGNET_SEARCH_SITES.iter().copied().filter(|s| s.wave == 1).collect();
+    run_wave_queries(
+        &wave1_sites,
+        &wave1_queries,
+        app,
+        search_id,
+        &kw_raw,
+        &query_variants,
+        target_year.as_deref(),
+        &media_info,
+        &mut all_raw,
+        3200,
+    )
+    .await;
+
+    let mut items = filter_and_rank(all_raw.clone(), &query_variants, target_year.as_deref(), &media_info);
+
+    if items.len() < 10 {
+        let mut fallback_queries = split_subqueries(&primary_q);
+        if fallback_queries.is_empty() {
+            fallback_queries.push(primary_q.clone());
+        }
+        let wave23_sites: Vec<SearchSite> = MAGNET_SEARCH_SITES
+            .iter()
+            .copied()
+            .filter(|s| s.wave >= 2)
+            .take(24)
+            .collect();
+        run_wave_queries(
+            &wave23_sites,
+            &fallback_queries,
+            app,
+            search_id,
+            &kw_raw,
+            &query_variants,
+            target_year.as_deref(),
+            &media_info,
+            &mut all_raw,
+            3200,
+        )
+        .await;
+        items = filter_and_rank(all_raw, &query_variants, target_year.as_deref(), &media_info);
+    }
+
     prefetch_top_torrents(&items);
+
+    let corrected = if !std_cn.is_empty() && names::normalize_name(&std_cn, false) != names::normalize_name(&kw, false) {
+        std_cn
+    } else {
+        String::new()
+    };
 
     let res = json!({
         "ok": true,
         "items": items,
-        "resolvedTitle": douban_en.unwrap_or_default(),
+        "mediaInfo": media_info,
+        "resolvedTitle": std_en,
         "correctedTitle": corrected,
         "resolvedYear": target_year.unwrap_or_default(),
+        "siteCount": MAGNET_SEARCH_SITES.len(),
         "trackerCount": TRACKERS.len()
     });
     if !items.is_empty() {
@@ -960,7 +1477,6 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
     res
 }
 
-/// 每月热门磁力搜索词推荐（结合当前年月 + 豆瓣实时热门 + 内置高热度兜底）
 pub async fn hot_keywords() -> Value {
     if let Some((ts, val)) = HOT_CACHE.lock().as_ref() {
         if ts.elapsed() < Duration::from_secs(6 * 3600) {
@@ -1134,7 +1650,6 @@ pub async fn play(args: &Value) -> Value {
         ..Default::default()
     };
 
-    // 秒播关键：优先用 .torrent 字节直接初始化，跳过 5~20s DHT 元数据等待
     let add_source = if let Some(torrent_bytes) = fetch_torrent_bytes(&btih).await {
         AddTorrent::from_bytes(torrent_bytes)
     } else {
@@ -1182,7 +1697,6 @@ pub async fn play(args: &Value) -> Value {
     };
     STREAMS.lock().insert(stream_id.clone(), entry);
 
-    // 只快速读取内嵌字幕（<=1.2s），在线中文字幕交由前端异步拉取，绝不阻塞秒播起播
     let subtitles = if !sub_files.is_empty() {
         read_torrent_subtitles(&handle, &sub_files).await
     } else {
@@ -1227,8 +1741,6 @@ pub fn status(args: &Value) -> Value {
         "cacheDir": p2p_dir().to_string_lossy()
     })
 }
-
-// ------------------------------------------------------------ 磁力离线缓存下载管理
 
 pub async fn add_download(args: &Value) -> Value {
     ensure_downloads_loaded();

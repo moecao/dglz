@@ -71,6 +71,23 @@ pub fn classes() -> Value {
     Value::Array(TYPES.iter().map(|t| json!({ "typeId": t.0, "typeName": t.1, "tags": t.1, "sort": "U", "baseType": t.2 })).collect())
 }
 
+pub fn find_builtin(kw: &str) -> Option<Value> {
+    let q = names::normalize_name(kw, false);
+    if q.is_empty() {
+        return None;
+    }
+    BUILTIN
+        .iter()
+        .find(|it| names::normalize_name(&flex(&it["name"]), false) == q)
+        .or_else(|| {
+            BUILTIN.iter().find(|it| {
+                let n = names::normalize_name(&flex(&it["name"]), false);
+                !n.is_empty() && (n.contains(&q) || q.contains(&n))
+            })
+        })
+        .cloned()
+}
+
 pub fn poster(url: &str) -> String {
     let pic = url.split("@Referer=").next().unwrap_or("");
     let l = pic.to_lowercase();

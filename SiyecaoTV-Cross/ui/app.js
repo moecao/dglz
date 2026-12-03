@@ -1393,7 +1393,7 @@ function searchCardOptions() {
   };
 }
 
-async function doSearch(keyword) {
+async function doSearch(keyword, opts = {}) {
   const kw = String(keyword || '').trim();
   if (!kw) return;
   S.searchToken++;
@@ -1413,8 +1413,10 @@ async function doSearch(keyword) {
   S.aggregateCatalogToken++;
   S.aggregateLoading = false;
   $('#search-section').classList.remove('hidden');
+  if ($('#vod-search-wrap')) $('#vod-search-wrap').classList.remove('hidden');
+  if (!opts.keepMagnet && $('#magnet-search-wrap')) $('#magnet-search-wrap').classList.add('hidden');
   $('#home-loading').classList.add('hidden');
-  $('#search-title').textContent = '搜索「' + kw + '」';
+  $('#search-title').textContent = '在线点播「' + kw + '」';
   $('#search-progress').textContent = '正在搜索…';
   $('#search-grid').innerHTML = '<div class="loading-block" style="grid-column:1/-1"><div class="spinner"></div><p>正在并发搜索全部站点…</p></div>';
   $('#search-empty').classList.add('hidden');
@@ -1436,14 +1438,21 @@ async function doSearch(keyword) {
 
 function clearSearch() {
   S.searchToken++;
+  activeMagnetSearchToken++;
   // 通知主进程作废在跑的搜索，后续批次直接停止，不再推送结果
   if (API.searchCancel) API.searchCancel();
   S.searchKeyword = '';
   S.searchItems = [];
+  S.magnetMediaInfo = null;
   $('#search-input').value = '';
   $('#search-clear').classList.add('hidden');
   $('#search-section').classList.add('hidden');
   $('#search-empty').classList.add('hidden');
+  if ($('#vod-search-wrap')) $('#vod-search-wrap').classList.remove('hidden');
+  if ($('#magnet-search-wrap')) $('#magnet-search-wrap').classList.add('hidden');
+  if ($('#magnet-hero')) { $('#magnet-hero').classList.add('hidden'); $('#magnet-hero').innerHTML = ''; }
+  if ($('#magnet-list')) $('#magnet-list').innerHTML = '';
+  if ($('#magnet-empty')) $('#magnet-empty').classList.add('hidden');
   // 恢复首页区块
   if (homeMode() === 'aggregate') {
     loadAggregateHome();
@@ -1782,26 +1791,88 @@ async function clearAllVideoCache() {
   }
 }
 
-function renderMagnetSearchCards(items) {
-  const grid = $('#search-grid');
-  if (!grid) return;
-  grid.innerHTML = '';
+function renderMagnetHero(info) {
+  const hero = $('#magnet-hero');
+  if (!hero) return;
+  if (!info || (!info.cover && !info.summary && !(info.actors && info.actors.length))) {
+    hero.classList.add('hidden');
+    hero.innerHTML = '';
+    return;
+  }
+  S.magnetMediaInfo = info;
+  const posterHtml = info.cover
+    ? `<div class="magnet-hero-poster"><img src="${escapeHtml(info.cover)}" alt="${escapeHtml(info.title || '')}" referrerpolicy="no-referrer" /></div>`
+    : '';
+  const metaParts = [];
+  if (info.enTitle) metaParts.push(escapeHtml(info.enTitle));
+  if (info.year) metaParts.push(escapeHtml(info.year));
+  if (info.genres && info.genres.length) metaParts.push(escapeHtml(info.genres.slice(0, 3).join(' / ')));
+  if (info.directors && info.directors.length) metaParts.push('导演：' + escapeHtml(info.directors.slice(0, 2).join('、')));
+  const ratingHtml = info.rating ? `<span class="status-pill completed">评分 ${escapeHtml(String(info.rating))}</span>` : '';
+  const actors = Array.isArray(info.actors) ? info.actors.filter(Boolean).slice(0, 8) : [];
+  const actorsHtml = actors.length
+    ? `<div class="magnet-actors"><span class="muted" style="font-size:12px">主演：</span>${actors.map(a => `<button type="button" class="actor-chip" data-actor="${escapeHtml(a)}">${escapeHtml(a)}</button>`).join('')}</div>`
+    : '';
+  hero.innerHTML = `${posterHtml}
+    <div class="magnet-hero-info">
+      <div class="magnet-hero-head">
+        <h3>${escapeHtml(info.title || S.searchKeyword || '影视详情')}</h3>
+        ${ratingHtml}
+      </div>
+      ${metaParts.length ? `<div class="magnet-hero-sub">${metaParts.join(' · ')}</div>` : ''}
+      ${info.summary ? `<p class="magnet-hero-summary">${escapeHtml(info.summary)}</p>` : ''}
+      ${actorsHtml}
+    </div>`;
+  hero.querySelectorAll('.actor-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const actor = btn.dataset.actor || '';
+      if (!actor) return;
+      const inp = $('#search-input');
+      if (inp) inp.value = actor;
+      $('#search-clear').classList.remove('hidden');
+      runUnifiedSearch(actor);
+    });
+  });
+  hero.classList.remove('hidden');
+}
+
+function renderMagnetSearchCards(items, mediaInfo) {
+  const list = $('#magnet-list');
+  if (!list) return;
+  const info = mediaInfo || S.magnetMediaInfo || null;
+  list.innerHTML = '';
   const frag = document.createDocumentFragment();
   for (const it of items) {
     const el = document.createElement('div');
-    el.className = 'magnet-card';
-    el.innerHTML = `<strong>${escapeHtml(it.title || '')}</strong>
-      <div class="magnet-meta"><span>${escapeHtml(it.size || '')}</span><span>做种 ${Number(it.seeders || 0)}</span><span>${escapeHtml(it.source || 'P2P')}</span></div>
-      <div class="magnet-actions">
+    el.className = 'magnet-list-item';
+    const cover = it.cover || info?.cover || '';
+    const summary = it.summary || info?.summary || '';
+    const qTag = it.qualityTag ? `<span class="status-pill downloading">${escapeHtml(it.qualityTag)}</span>` : '';
+    const thumbHtml = cover
+      ? `<img class="magnet-list-thumb" src="${escapeHtml(cover)}" alt="" referrerpolicy="no-referrer" />`
+      : '';
+    el.innerHTML = `${thumbHtml}
+      <div class="magnet-list-body">
+        <div class="magnet-list-title">${qTag} ${escapeHtml(it.title || '')}</div>
+        <div class="magnet-meta">
+          ${it.size ? `<span>大小 ${escapeHtml(it.size)}</span>` : ''}
+          <span>做种 ${Number(it.seeders || 0)}</span>
+          <span>来源 ${escapeHtml(it.source || 'P2P')}</span>
+        </div>
+        ${summary ? `<div class="magnet-list-desc">${escapeHtml(summary)}</div>` : ''}
+      </div>
+      <div class="magnet-list-actions">
         <button class="btn primary small-btn mag-play-btn" type="button">边下边播</button>
-        <button class="btn ghost small-btn mag-dl-btn" type="button">+ 离线缓存</button>
+        <button class="btn ghost small-btn mag-dl-btn" type="button">+ 离线</button>
+        <button class="btn ghost small-btn mag-copy-btn" type="button">复制</button>
       </div>`;
     el.querySelector('.mag-play-btn').addEventListener('click', e => { e.stopPropagation(); playMagnet(it, it.title); });
     el.querySelector('.mag-dl-btn').addEventListener('click', e => { e.stopPropagation(); addMagnetOffline(it, it.title); });
+    el.querySelector('.mag-copy-btn').addEventListener('click', e => { e.stopPropagation(); copyText(it.magnet, '已复制磁力链接'); });
     el.addEventListener('click', () => playMagnet(it, it.title));
     frag.appendChild(el);
   }
-  grid.appendChild(frag);
+  list.appendChild(frag);
 }
 
 async function renderHotMagnetKeywords(containerSel, onPick) {
@@ -1826,11 +1897,12 @@ async function renderHotMagnetKeywords(containerSel, onPick) {
 
 let activeMagnetSearchToken = 0;
 
-async function doMagnetSearch(keyword) {
+async function doMagnetSearch(keyword, opts = {}) {
   const kw = String(keyword || '').trim();
   const tok = ++activeMagnetSearchToken;
-  S.searchToken++;
+  if (!opts.keepVod) S.searchToken++;
   S.searchKeyword = kw || '热门磁力';
+  S.magnetMediaInfo = null;
   S.page = 'home';
   switchPage('home');
   $('#continue-section').classList.add('hidden');
@@ -1839,42 +1911,72 @@ async function doMagnetSearch(keyword) {
   $('#aggregate-section').classList.add('hidden');
   $('#douban-section').classList.add('hidden');
   $('#search-section').classList.remove('hidden');
+  if (!opts.keepVod && $('#vod-search-wrap')) $('#vod-search-wrap').classList.add('hidden');
+  if ($('#magnet-search-wrap')) $('#magnet-search-wrap').classList.remove('hidden');
   $('#home-loading').classList.add('hidden');
   renderHotMagnetKeywords('#magnet-hot-bar', k => {
     const inp = $('#search-input');
     if (inp) inp.value = k;
-    doMagnetSearch(k);
+    $('#search-clear').classList.remove('hidden');
+    runUnifiedSearch(k);
   });
   if (!kw) {
-    $('#search-title').textContent = '磁力搜索 · 本月热门推荐';
-    $('#search-progress').textContent = '点击上方本月热门搜索词，或输入片名点击「磁力」';
-    $('#search-grid').innerHTML = '';
-    $('#search-empty').classList.add('hidden');
+    $('#magnet-search-title').textContent = '磁力热搜 · 本月热门推荐';
+    $('#magnet-search-progress').textContent = '点击上方本月热门搜索词，或输入片名回车搜索';
+    $('#magnet-hero').classList.add('hidden');
+    $('#magnet-hero').innerHTML = '';
+    $('#magnet-list').innerHTML = '';
+    $('#magnet-empty').classList.add('hidden');
     updateNavBackBtn();
     return;
   }
-  $('#search-title').textContent = '磁力搜索「' + kw + '」';
-  $('#search-progress').textContent = '正在毫秒并发检索全网磁力源…';
-  $('#search-grid').innerHTML = '<div class="loading-block" style="grid-column:1/-1"><div class="spinner"></div><p>正在并发搜索磁力源（先到先出）…</p></div>';
-  $('#search-empty').classList.add('hidden');
+  $('#magnet-search-title').textContent = '磁力种子「' + kw + '」';
+  $('#magnet-search-progress').textContent = '正在并发检索 77 个磁力站点…';
+  $('#magnet-hero').classList.add('hidden');
+  $('#magnet-hero').innerHTML = '';
+  $('#magnet-list').innerHTML = '<div class="loading-block"><div class="spinner"></div><p>正在并发检索 77 个磁力站点与影视详情…</p></div>';
+  $('#magnet-empty').classList.add('hidden');
   const r = await API.magnetSearch({ keyword: kw });
   if (tok !== activeMagnetSearchToken) return;
   if (!r || !r.ok) {
-    $('#search-grid').innerHTML = '';
-    $('#search-progress').textContent = '磁力搜索失败';
+    $('#magnet-list').innerHTML = '';
+    $('#magnet-search-progress').textContent = '磁力搜索失败';
     toast((r && r.error) || '磁力搜索失败');
     return;
   }
+  if (r.mediaInfo) renderMagnetHero(r.mediaInfo);
   const items = r.items || [];
   P.magnets = items;
   const hints = [];
   if (r.correctedTitle) hints.push(`已纠错「${r.correctedTitle}」`);
   if (r.resolvedTitle) hints.push(`原名「${r.resolvedTitle}」`);
   const hintStr = hints.length ? `（${hints.join(' · ')}）` : '';
-  $('#search-progress').textContent = '共 ' + items.length + ' 条高匹配磁力' + hintStr;
-  if (!items.length) { $('#search-grid').innerHTML = ''; $('#search-empty').classList.remove('hidden'); return; }
-  renderMagnetSearchCards(items);
+  $('#magnet-search-progress').textContent = '共 ' + items.length + ' 条高匹配磁力' + hintStr;
+  if (!items.length) { $('#magnet-list').innerHTML = ''; $('#magnet-empty').classList.remove('hidden'); return; }
+  renderMagnetSearchCards(items, r.mediaInfo);
   updateNavBackBtn();
+}
+
+function runUnifiedSearch(keyword) {
+  const kw = String(keyword || '').trim();
+  if (!kw) {
+    doMagnetSearch('');
+    return;
+  }
+  const useVod = $('#opt-search-vod') ? $('#opt-search-vod').checked : true;
+  const useMag = $('#opt-search-mag') ? $('#opt-search-mag').checked : true;
+  if (!useVod && !useMag) {
+    toast('请至少勾选「在线」或「磁力」其中一项');
+    return;
+  }
+  if (useVod && useMag) {
+    doSearch(kw, { keepMagnet: true });
+    doMagnetSearch(kw, { keepVod: true });
+  } else if (useVod) {
+    doSearch(kw, { keepMagnet: false });
+  } else {
+    doMagnetSearch(kw, { keepVod: false });
+  }
 }
 
 async function addMagnetOffline(item, title) {
@@ -3982,7 +4084,7 @@ function bindNav() {
       const kw = e.target.value.trim();
       if (!kw) return;
       $('#search-clear').classList.remove('hidden');
-      doSearch(kw);
+      runUnifiedSearch(kw);
     }
   });
   $('#search-input').addEventListener('input', e => {
@@ -4080,17 +4182,19 @@ function bindNav() {
   });
   if (API.onMagnetSearchProgress) {
     API.onMagnetSearchProgress(ev => {
-      if (!ev || !Array.isArray(ev.items) || !ev.items.length) return;
-      if (S.page !== 'home' || $('#search-section').classList.contains('hidden')) return;
+      if (!ev || S.page !== 'home' || $('#search-section').classList.contains('hidden')) return;
+      if ($('#magnet-search-wrap')?.classList.contains('hidden')) return;
       if (ev.keyword !== S.searchKeyword) return;
+      if (ev.mediaInfo) renderMagnetHero(ev.mediaInfo);
+      if (!Array.isArray(ev.items) || !ev.items.length) return;
       P.magnets = ev.items;
       const hints = [];
       if (ev.correctedTitle) hints.push(`已纠错「${ev.correctedTitle}」`);
       if (ev.resolvedTitle) hints.push(`原名「${ev.resolvedTitle}」`);
       const hintStr = hints.length ? `（${hints.join(' · ')}）` : '';
-      $('#search-progress').textContent = `已返回 ${ev.items.length} 条（源 ${ev.done}/${ev.total}）${hintStr}`;
-      $('#search-empty').classList.add('hidden');
-      renderMagnetSearchCards(ev.items);
+      $('#magnet-search-progress').textContent = `已返回 ${ev.items.length} 条（源 ${ev.done}/${ev.total}）${hintStr}`;
+      $('#magnet-empty').classList.add('hidden');
+      renderMagnetSearchCards(ev.items, ev.mediaInfo);
     });
   }
   document.querySelectorAll('[data-open-cache]').forEach(b => {
