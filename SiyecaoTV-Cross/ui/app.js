@@ -2094,7 +2094,7 @@ function loadMedia(url, startAt, line) {
   {
     const fuseLine = P.lineIndex;
     const multi = P.lines && P.lines.length > 1;
-    const fuseMs = multi ? 2500 : 8000;
+    const fuseMs = multi ? 5500 : 10000;
     P.startFuse = setTimeout(() => {
       P.startFuse = null;
       if (P.active && !P.switching && P.lineIndex === fuseLine && !P.playbackStarted) autoSwitchLine('线路无响应');
@@ -2131,9 +2131,25 @@ function loadMedia(url, startAt, line) {
     armControlsHide();
   };
 
+  const isLinuxDesktop = /Linux/i.test(navigator.userAgent || '') && !/Android/i.test(navigator.userAgent || '');
+  let nativeHlsTried = false;
+  const tryNativeHlsFallback = reason => {
+    if (nativeHlsTried || !isM3U8 || !v.canPlayType('application/vnd.apple.mpegurl')) {
+      autoSwitchLine(reason);
+      return;
+    }
+    nativeHlsTried = true;
+    destroyHls();
+    v.src = proxied;
+    v.addEventListener('loadedmetadata', onReady, { once: true });
+    v.addEventListener('error', () => {
+      if (P.active && !P.switching) autoSwitchLine(reason);
+    }, { once: true });
+  };
+
   if (isM3U8 && window.Hls && Hls.isSupported()) {
     const hls = new Hls({
-      enableWorker: true,
+      enableWorker: !isLinuxDesktop,
       lowLatencyMode: false,
       maxBufferLength: 30,
       backBufferLength: 30,
@@ -2160,10 +2176,10 @@ function loadMedia(url, startAt, line) {
           setTimeout(() => { try { hls.recoverMediaError(); } catch (_) {} }, delay);
           return;
         }
-        autoSwitchLine('媒体解码连续失败');
+        tryNativeHlsFallback('媒体解码连续失败');
         return;
       }
-      autoSwitchLine('播放出错');
+      tryNativeHlsFallback('播放出错');
     });
     hls.loadSource(proxied);
     hls.attachMedia(v);
@@ -2176,7 +2192,12 @@ function loadMedia(url, startAt, line) {
   }
 
   v.addEventListener('error', () => {
-    if (P.active && !P.switching) autoSwitchLine('播放源无法连接');
+    if (!P.active || P.switching) return;
+    if (P.hls && isM3U8 && !nativeHlsTried && v.canPlayType('application/vnd.apple.mpegurl')) {
+      tryNativeHlsFallback('播放源无法连接');
+      return;
+    }
+    autoSwitchLine('播放源无法连接');
   }, { once: true });
 }
 
