@@ -4,7 +4,7 @@
 
 use crate::proxy::{blocked, CLIENT};
 use futures_util::StreamExt;
-use once_cell::sync::{Lazy, OnceCell};
+use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ enum Fail {
     Transient,
 }
 
-static DIR: OnceCell<PathBuf> = OnceCell::new();
+static DIR: Lazy<Mutex<PathBuf>> = Lazy::new(|| Mutex::new(PathBuf::new()));
 static GATE: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(UPSTREAM_CONCURRENCY));
 type FlightMap = HashMap<String, Arc<AsyncOnce<Option<Img>>>>;
 static FLIGHT: Lazy<Mutex<FlightMap>> = Lazy::new(|| Mutex::new(HashMap::new()));
@@ -97,11 +97,26 @@ pub fn sniff(b: &[u8]) -> Option<&'static str> {
     }
 }
 
-pub fn init(app_data: PathBuf) {
-    let dir = app_data.join("covercache");
+pub fn init(cache_root: PathBuf) {
+    let dir = cache_root.join("covercache");
     let _ = std::fs::create_dir_all(&dir);
-    let _ = DIR.set(dir.clone());
+    *DIR.lock() = dir.clone();
     std::thread::spawn(move || prune(&dir));
+}
+
+pub fn set_cache_root(cache_root: PathBuf) {
+    let dir = cache_root.join("covercache");
+    let _ = std::fs::create_dir_all(&dir);
+    *DIR.lock() = dir;
+}
+
+fn current_cover_dir() -> PathBuf {
+    let d = DIR.lock().clone();
+    if d.as_os_str().is_empty() {
+        crate::state::cache_root_dir().join("covercache")
+    } else {
+        d
+    }
 }
 
 /// 启动时按修改时间淘汰最旧文件，直到总量低于上限
@@ -161,7 +176,11 @@ fn mem_put(k: &str, v: Img) {
 }
 
 async fn disk_get(k: &str) -> Option<Img> {
-    let p = DIR.get()?.join(k);
+    let dir = current_cover_dir();
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    let p = dir.join(k);
     let b = tokio::fs::read(&p).await.ok()?;
     match sniff(&b) {
         Some(ct) => Some(Arc::new((Arc::new(b), ct))),
@@ -173,7 +192,9 @@ async fn disk_get(k: &str) -> Option<Img> {
 }
 
 async fn disk_put(k: &str, b: &[u8]) {
-    if let Some(d) = DIR.get() {
+    let d = current_cover_dir();
+    if !d.as_os_str().is_empty() {
+        let _ = std::fs::create_dir_all(&d);
         let tmp = d.join(format!("{}.tmp", k));
         if tokio::fs::write(&tmp, b).await.is_ok() {
             let _ = tokio::fs::rename(&tmp, d.join(k)).await;

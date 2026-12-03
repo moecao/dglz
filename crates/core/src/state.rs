@@ -30,7 +30,7 @@ fn default_state() -> Value {
             "homeMode": "aggregate", "doubanHome": true, "adultFilter": false,
             "danmakuEnabled": true, "alwaysOnTop": false, "danmakuSize": 20,
             "danmakuOpacity": 0.9, "mirrorIndex": 0, "deviceId": "", "deviceName": "",
-            "syncUsername": "", "syncToken": ""
+            "syncUsername": "", "syncToken": "", "customCacheDir": ""
         },
         "history": [],
         "favorites": []
@@ -182,6 +182,64 @@ pub fn persist() {
 
 pub fn data_dir() -> PathBuf {
     DIR.lock().clone()
+}
+
+static DEFAULT_CACHE_ROOT: once_cell::sync::OnceCell<PathBuf> = once_cell::sync::OnceCell::new();
+
+fn is_dir_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".syc_write_probe_{}", std::process::id()));
+    match std::fs::write(&probe, b"ok") {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 默认缓存根目录：优先使用应用安装所在目录（可执行文件所在目录），不可写时回退到 app_data_dir。
+pub fn default_cache_root_dir() -> PathBuf {
+    DEFAULT_CACHE_ROOT
+        .get_or_init(|| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(parent) = exe.parent() {
+                    if is_dir_writable(parent) {
+                        return parent.to_path_buf();
+                    }
+                }
+            }
+            data_dir()
+        })
+        .clone()
+}
+
+/// 当前生效的缓存根目录：若用户配置了 customCacheDir 且可写则使用它，否则使用默认目录。
+pub fn cache_root_dir() -> PathBuf {
+    let custom = pref_str("customCacheDir");
+    let trimmed = custom.trim();
+    if !trimmed.is_empty() {
+        let p = PathBuf::from(trimmed);
+        if std::fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    default_cache_root_dir()
+}
+
+pub fn cache_dir_info() -> Value {
+    let custom = pref_str("customCacheDir").trim().to_string();
+    let default_dir = default_cache_root_dir();
+    let current = cache_root_dir();
+    json!({
+        "current": current.to_string_lossy(),
+        "defaultDir": default_dir.to_string_lossy(),
+        "customDir": custom,
+        "isCustom": !custom.is_empty() && current != default_dir
+    })
 }
 
 static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -27,6 +27,7 @@ mod power;
 mod proxy;
 mod search;
 mod state;
+mod subtitle;
 mod sync;
 mod update;
 #[cfg(test)]
@@ -68,9 +69,19 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
         "cache:info" => Ok(cache::info()),
         "cache:clear" => Ok(cache::clear().await),
         "cache:open-dir" => Ok(cache::open_dir(&args)),
+        "cache:set-dir" => Ok(cache::set_dir(&args).await),
+        "cache:pick-dir" => Ok(cache::pick_dir(&app).await),
+        "line:probe" => Ok(proxy::probe_lines(&args).await),
+        "subtitle:search" => Ok(subtitle::ipc_search(&args).await),
         "magnet:search" => Ok(magnet::search(&args).await),
         "magnet:play" => Ok(magnet::play(&args).await),
         "magnet:status" => Ok(magnet::status(&args)),
+        "magnet:add-download" => Ok(magnet::add_download(&args).await),
+        "magnet:list-downloads" => Ok(magnet::list_downloads().await),
+        "magnet:pause-download" => Ok(magnet::pause_download(&args).await),
+        "magnet:resume-download" => Ok(magnet::resume_download(&args).await),
+        "magnet:remove-download" => Ok(magnet::remove_download(&args).await),
+        "magnet:play-download" => Ok(magnet::play_download(&args).await),
         "open:external" => {
             let u = args["url"].as_str().unwrap_or("");
             if u.starts_with("http://") || u.starts_with("https://") {
@@ -102,8 +113,8 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
 /// dir 由 app.path().app_data_dir() 取得，由平台层注入，core 不直接依赖 tauri 路径解析细节。
 pub fn init_all(app: tauri::AppHandle, dir: PathBuf) {
     logx::init(&dir);
-    cover::init(dir.clone());
     state::init(dir);
+    cover::init(state::cache_root_dir());
     proxy::start();
     sync::start(&app);
     #[cfg(all(target_os = "linux", not(target_os = "android")))]

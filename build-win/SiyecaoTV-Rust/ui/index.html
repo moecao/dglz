@@ -24,6 +24,7 @@
         <button class="tab active" data-page="home">首页</button>
         <button class="tab" data-page="live">直播</button>
         <button class="tab" data-page="library">收藏</button>
+        <button class="tab" data-page="downloads">下载</button>
         <button class="tab" data-page="settings">设置</button>
       </nav>
       <div class="searchbox">
@@ -256,6 +257,16 @@
           <div class="settings-card">
             <h3>视频缓存与存储路径</h3>
             <p id="settings-cache-summary" class="muted small">正在统计缓存大小…</p>
+            <div class="settings-cache-row" style="margin-top:8px">
+              <div class="settings-cache-info">
+                <b>缓存根目录 <span id="settings-cache-root-badge" class="pill" style="font-size:10px;padding:1px 6px;margin-left:4px">默认·安装目录</span></b>
+                <div id="settings-cache-root-path" class="settings-cache-path">-</div>
+              </div>
+              <div class="btn-row" style="gap:6px">
+                <button id="settings-pick-cache-dir" class="btn primary small-btn">自定义目录</button>
+                <button id="settings-reset-cache-dir" class="btn ghost small-btn hidden">恢复默认</button>
+              </div>
+            </div>
             <div class="settings-cache-list">
               <div class="settings-cache-row">
                 <div class="settings-cache-info">
@@ -292,6 +303,31 @@
             <h3>关于</h3>
             <p class="muted small">四叶草TV 终极版本1.0 · <span id="version-text"></span></p>
             <p class="muted small">本站不内置、不分发任何影视内容，接口均来自用户自行填写或公开的第三方站点。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="page-downloads" class="page">
+        <div class="page-pad">
+          <div class="section-head page-head">
+            <div>
+              <h1>离线缓存下载</h1>
+              <span id="downloads-summary" class="muted">磁力资源后台提前缓存，随时直接播放</span>
+            </div>
+            <div class="btn-row">
+              <button id="downloads-open-dir" class="btn ghost small-btn">打开缓存目录</button>
+              <button id="downloads-refresh" class="btn ghost small-btn">刷新</button>
+            </div>
+          </div>
+          <div class="downloads-add-row">
+            <input id="dl-magnet-input" class="text-input" type="text" placeholder="粘贴磁力链接 (magnet:?xt=urn:btih:...) 添加到离线缓存" />
+            <input id="dl-title-input" class="text-input dl-title-input" type="text" placeholder="片名备注（可选）" />
+            <button id="dl-add-btn" class="btn primary">添加离线缓存</button>
+          </div>
+          <div id="downloads-list" class="downloads-list"></div>
+          <div id="downloads-empty" class="empty hidden">
+            <div class="empty-icon">空</div>
+            <p>暂无离线缓存任务，可在磁力搜索结果中点击「+ 离线缓存」或上方粘贴磁力链接</p>
           </div>
         </div>
       </section>
@@ -345,6 +381,7 @@
         <button id="player-lines-btn" class="btn ghost small-btn">线路</button>
         <button id="player-magnet-btn" class="btn ghost small-btn" title="手动搜索或切换 P2P 磁力源">磁力源</button>
         <button id="player-eps-btn" class="btn ghost small-btn">选集</button>
+        <button id="player-sub-btn" class="btn ghost small-btn hidden" title="切换/开关中文字幕">字幕</button>
         <button id="player-danmaku-btn" class="btn ghost small-btn">弹幕</button>
         <button id="player-cache-btn" class="btn ghost small-btn" title="边看边缓存与下载地址">缓存</button>
         <button id="player-ontop" class="btn ghost small-btn ontop-btn" title="窗口始终显示在最前">置顶</button>

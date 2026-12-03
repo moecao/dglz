@@ -79,6 +79,8 @@ const P = {
   stutterSwitchCount: 0,
   stutterGaveUp: false,
   stutteredAt: {},
+  // MEDIA_ERROR 重试计数：每次 loadMedia 重置；超过上限不再 recoverMediaError，直接换线，避免在解码能力弱的平台上无限重试卡死
+  mediaErrorRetries: 0,
   filmKey: '',
   danmaku: [],
   danmakuSpawned: 0,
@@ -108,7 +110,8 @@ function proxyUrl(url, referer) {
   return SiCover.proxyUrl(S.proxyBase || '', url, referer);
 }
 
-// 封面走 cover:// 协议（Windows 上为 http://cover.localhost/），视频流仍走 /proxy
+// 封面走 cover:// 协议：Windows/Android 上 WebView 会把它映射成 http://cover.localhost/，
+// macOS/Linux 上是原生 scheme cover://localhost/（见 cover-url.js 的 detectCoverBase）；视频流仍走 /proxy
 function coverUrl(url, referer, title) {
   return SiCover.coverUrl(url, referer, title);
 }
@@ -251,6 +254,7 @@ async function boot() {
     API.onDetailPartial(onDetailPartial);
     API.onRemoteCommand(handleRemoteCommand);
     API.onSyncUpdated(onSyncUpdated);
+    if (API.onGstMissing) API.onGstMissing(onGstMissing);
     await refreshSyncUI();
     if (syncInfo.loggedIn) pullHistory(true);
     checkForUpdate(false);
@@ -1737,6 +1741,13 @@ async function refreshSettingsCache() {
   try {
     const r = await API.cacheInfo();
     if (!r || !r.ok) return;
+    if (r.cacheRoot) {
+      const rp = $('#settings-cache-root-path'); if (rp) rp.textContent = r.cacheRoot;
+      const badge = $('#settings-cache-root-badge');
+      if (badge) badge.textContent = r.isCustomCacheDir ? '自定义' : '默认·安装目录';
+      const resetBtn = $('#settings-reset-cache-dir');
+      if (resetBtn) resetBtn.classList.toggle('hidden', !r.isCustomCacheDir);
+    }
     const sum = $('#settings-cache-summary');
     if (sum) sum.textContent = '总计占用 ' + formatCacheBytes(r.totalBytes || 0);
     if (r.mediaCache) {
@@ -1798,18 +1809,42 @@ async function doMagnetSearch(keyword) {
   }
   const items = r.items || [];
   P.magnets = items;
-  $('#search-progress').textContent = '共 ' + items.length + ' 条磁力（点击 P2P 边下边播）';
+  const resolvedHint = r.resolvedTitle ? `（已自动关联原名「${r.resolvedTitle}」）` : '';
+  $('#search-progress').textContent = '共 ' + items.length + ' 条磁力' + resolvedHint;
   if (!items.length) { $('#search-empty').classList.remove('hidden'); return; }
   const frag = document.createDocumentFragment();
   for (const it of items) {
     const el = document.createElement('div');
     el.className = 'magnet-card';
-    el.innerHTML = `<strong>${escapeHtml(it.title || '')}</strong><div class="magnet-meta"><span>${escapeHtml(it.size || '')}</span><span>做种 ${Number(it.seeders || 0)}</span><span>${escapeHtml(it.source || 'P2P')}</span></div>`;
+    el.innerHTML = `<strong>${escapeHtml(it.title || '')}</strong>
+      <div class="magnet-meta"><span>${escapeHtml(it.size || '')}</span><span>做种 ${Number(it.seeders || 0)}</span><span>${escapeHtml(it.source || 'P2P')}</span></div>
+      <div class="magnet-actions">
+        <button class="btn primary small-btn mag-play-btn" type="button">边下边播</button>
+        <button class="btn ghost small-btn mag-dl-btn" type="button">+ 离线缓存</button>
+      </div>`;
+    el.querySelector('.mag-play-btn').addEventListener('click', e => { e.stopPropagation(); playMagnet(it, it.title); });
+    el.querySelector('.mag-dl-btn').addEventListener('click', e => { e.stopPropagation(); addMagnetOffline(it, it.title); });
     el.addEventListener('click', () => playMagnet(it, it.title));
     frag.appendChild(el);
   }
   $('#search-grid').appendChild(frag);
   updateNavBackBtn();
+}
+
+async function addMagnetOffline(item, title) {
+  if (!item || !item.magnet || !API.magnetAddDownload) { toast('无效的磁力链接'); return; }
+  const r = await API.magnetAddDownload({
+    magnet: item.magnet,
+    title: title || item.title || '磁力离线任务',
+    sizeBytes: item.sizeBytes || 0,
+    episode: item.episode || ''
+  });
+  if (r && r.ok) {
+    toast(r.alreadyExists ? '该磁力已在离线下载队列中，已恢复下载' : '已添加到「下载」页面，正在后台缓存', 3000);
+    if (S.page === 'downloads') refreshDownloadsPage();
+  } else {
+    toast((r && r.error) || '添加离线缓存失败');
+  }
 }
 
 async function copyText(txt, okMsg = '已复制') {
@@ -1853,7 +1888,9 @@ async function playMagnet(item, title) {
   $('#player-sub').textContent = 'P2P 磁力边下边播 · ' + (item.size || '');
   $('#player-line-name').textContent = 'P2P磁力';
   setPlayerStatus('正在连接 P2P 节点并解析磁力元数据…');
-  const r = await API.magnetPlay({ magnet: item.magnet, title: P.title });
+  const epHint = P.lines && P.lines[P.lineIndex] && P.lines[P.lineIndex].episodes && P.lines[P.lineIndex].episodes[P.epIndex]
+    ? P.lines[P.lineIndex].episodes[P.epIndex].name : '';
+  const r = await API.magnetPlay({ magnet: item.magnet, title: P.title, episode: epHint });
   if (!P.active) return;
   if (!r || !r.ok || !r.streamUrl) {
     setPlayerStatus('磁力播放失败：' + ((r && r.error) || '无可用节点'), false);
@@ -1865,8 +1902,10 @@ async function playMagnet(item, title) {
     const dirEl = $('#cache-dir-text');
     if (dirEl) dirEl.textContent = r.cacheDir;
   }
+  const subs = Array.isArray(r.subtitles) ? r.subtitles : [];
+  if (subs.length) toast('已自动匹配中文字幕：' + (subs[0].source || '字幕'), 2600);
   setPlayerStatus('正在 P2P 缓冲起播…');
-  loadMedia(r.streamUrl, 0, { sourceName: 'P2P磁力', flag: 'P2P', isP2P: true });
+  loadMedia(r.streamUrl, 0, { sourceName: 'P2P磁力', flag: 'P2P', isP2P: true, fileName: r.fileName || '', subtitles: subs });
   const inp = $('#cache-url-input');
   if (inp) inp.value = item.magnet;
 }
@@ -1877,7 +1916,12 @@ async function tryAutoMagnetPlay(title) {
   P.p2pTried = true;
   setPlayerStatus('原片源不可播，正在自动匹配磁力资源…');
   try {
-    const r = await API.magnetSearch({ keyword: kw });
+    const v = P.video || (S.detail && S.detail.video) || {};
+    const r = await API.magnetSearch({
+      keyword: kw,
+      enTitle: v.vodEn || v.enName || '',
+      year: v.year || ''
+    });
     const items = (r && r.ok && r.items) || [];
     P.magnets = items;
     const best = items.find(x => Number(x.seeders || 0) > 0) || items[0];
@@ -1893,12 +1937,17 @@ async function tryAutoMagnetPlay(title) {
 async function searchAndAttachMagnets(title) {
   const kw = String(title || '').trim();
   if (!kw || !API.magnetSearch) return;
-  const r = await API.magnetSearch({ keyword: kw });
+  const v = (S.detail && S.detail.video) || {};
+  const r = await API.magnetSearch({
+    keyword: kw,
+    enTitle: v.vodEn || v.enName || '',
+    year: v.year || ''
+  });
   if (!S.detail || !r || !r.ok || !r.items || !r.items.length) return;
   P.magnets = r.items;
   const box = $('#detail-episodes');
   const statusEl = $('#detail-ep-status');
-  if (statusEl) statusEl.textContent = '已匹配 ' + r.items.length + ' 条磁力资源（P2P 边下边播）';
+  if (statusEl) statusEl.textContent = '已匹配 ' + r.items.length + ' 条磁力资源（支持边下边播或离线缓存）';
   const wrap = document.createElement('div');
   wrap.className = 'episodes';
   for (const it of r.items.slice(0, 12)) {
@@ -1908,6 +1957,13 @@ async function searchAndAttachMagnets(title) {
     b.textContent = `[P2P·做种${it.seeders || 0}] ${(it.title || '').slice(0, 18)} (${it.size || ''})`;
     b.addEventListener('click', () => playMagnet(it, S.detail?.video?.name || it.title));
     wrap.appendChild(b);
+
+    const dlBtn = document.createElement('button');
+    dlBtn.className = 'ep-btn';
+    dlBtn.title = '添加到离线缓存下载页';
+    dlBtn.textContent = '+离线';
+    dlBtn.addEventListener('click', () => addMagnetOffline(it, S.detail?.video?.name || it.title));
+    wrap.appendChild(dlBtn);
   }
   box.appendChild(wrap);
 }
@@ -2106,38 +2162,90 @@ async function playEpisode(line, epIndex, startAt) {
   let mediaURL = ep.url;
   if (!isPlayableUrl(mediaURL)) {
     const r = await API.resolveParse(mediaURL);
-    if (!r.ok) {
-      setPlayerStatus('解析失败：' + (r.error || '请更换线路'), false);
-      toast('播放地址解析失败，可尝试切换线路');
+    if (!P.active) return;
+    if (!r || !r.ok) {
+      P.switching = false;
+      if (!P.live && P.lines && P.lines.length > 1) {
+        autoSwitchLine('解析失败');
+      } else {
+        setPlayerStatus('解析失败：' + ((r && r.error) || '请更换线路'), false);
+        toast('播放地址解析失败，可尝试切换线路');
+      }
       return;
     }
     mediaURL = r.url;
   }
+  P.switching = false;
   setPlayerStatus('正在缓冲…');
   loadMedia(mediaURL, startAt || 0, line);
+}
+
+function attachSubtitlesToVideo(v, subs) {
+  v.querySelectorAll('track').forEach(t => t.remove());
+  const subBtn = $('#player-sub-btn');
+  P.subtitles = Array.isArray(subs) ? subs : [];
+  P.subActiveIndex = 0;
+  if (!P.subtitles.length) {
+    if (subBtn) subBtn.classList.add('hidden');
+    return;
+  }
+  P.subtitles.forEach((s, idx) => {
+    if (!s || !s.url) return;
+    const track = document.createElement('track');
+    track.kind = 'subtitles';
+    track.label = s.label || '中文字幕';
+    track.srclang = s.lang || 'zh';
+    track.src = s.url;
+    if (idx === 0) track.default = true;
+    v.appendChild(track);
+  });
+  setTimeout(() => {
+    if (v.textTracks && v.textTracks.length) {
+      for (let i = 0; i < v.textTracks.length; i++) {
+        v.textTracks[i].mode = i === 0 ? 'showing' : 'disabled';
+      }
+    }
+  }, 50);
+  if (subBtn) {
+    subBtn.classList.remove('hidden');
+    subBtn.textContent = '字幕开';
+  }
 }
 
 function loadMedia(url, startAt, line) {
   destroyHls();
   stopWatchdog();
+  P.mediaErrorRetries = 0;
   P.currentUrl = url;
-  P.failed.delete(P.lineIndex);
   startMediaCache(url);
   const v = $('#video');
+  attachSubtitlesToVideo(v, line && line.subtitles);
   // 切线/切集恢复：load 会把倍速重置，先记下来，就绪后还原
   const resumeRate = startAt > 0 && v.playbackRate ? v.playbackRate : 0;
   const isP2p = !!(line && line.isP2P) || url.includes('/p2p/');
+  if (isP2p && (!line || !line.subtitles || !line.subtitles.length) && API.subtitleSearch) {
+    API.subtitleSearch({ title: P.title || '', fileName: (line && line.fileName) || '' })
+      .then(sr => {
+        if (P.active && P.currentUrl === url && sr && sr.ok && Array.isArray(sr.items) && sr.items.length) {
+          attachSubtitlesToVideo(v, sr.items);
+          toast('已自动匹配中文字幕', 2500);
+        }
+      })
+      .catch(() => {});
+  }
   const proxied = isP2p ? url : proxyUrl(url, P.referer || originOf(url));
   const isM3U8 = !isP2p && (/\.m3u8(?:$|\?)/i.test(url) || url.toLowerCase().includes('m3u8'));
 
   if (P.startFuse) { clearTimeout(P.startFuse); P.startFuse = null; }
-  // 启动熔断：多线路时，播放列表/元数据 2.5s 内没就绪就直接换线，不再干等 15~45s
-  if (P.lines && P.lines.length > 1) {
+  // 启动熔断：多线路时 5.5s；单线路 10s；P2P 磁力边下边播需要冷启动寻种与首片缓冲，放宽到 45s
+  {
     const fuseLine = P.lineIndex;
+    const multi = P.lines && P.lines.length > 1;
+    const fuseMs = isP2p ? 45000 : (multi ? 5500 : 10000);
     P.startFuse = setTimeout(() => {
       P.startFuse = null;
       if (P.active && !P.switching && P.lineIndex === fuseLine && !P.playbackStarted) autoSwitchLine('线路无响应');
-    }, 2500);
+    }, fuseMs);
   }
   P.playbackStarted = false;
 
@@ -2170,9 +2278,25 @@ function loadMedia(url, startAt, line) {
     armControlsHide();
   };
 
+  const isLinuxDesktop = /Linux/i.test(navigator.userAgent || '') && !/Android/i.test(navigator.userAgent || '');
+  let nativeHlsTried = false;
+  const tryNativeHlsFallback = reason => {
+    if (nativeHlsTried || !isM3U8 || !v.canPlayType('application/vnd.apple.mpegurl')) {
+      autoSwitchLine(reason);
+      return;
+    }
+    nativeHlsTried = true;
+    destroyHls();
+    v.src = proxied;
+    v.addEventListener('loadedmetadata', onReady, { once: true });
+    v.addEventListener('error', () => {
+      if (P.active && !P.switching) autoSwitchLine(reason);
+    }, { once: true });
+  };
+
   if (isM3U8 && window.Hls && Hls.isSupported()) {
     const hls = new Hls({
-      enableWorker: true,
+      enableWorker: !isLinuxDesktop,
       lowLatencyMode: false,
       maxBufferLength: 30,
       backBufferLength: 30,
@@ -2187,12 +2311,22 @@ function loadMedia(url, startAt, line) {
     });
     P.hls = hls;
     hls.on(Hls.Events.MANIFEST_PARSED, onReady);
+    const MEDIA_ERROR_MAX_RETRY = 3;
     hls.on(Hls.Events.ERROR, (_evt, data) => {
       if (!data || !data.fatal) return;
       if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-        try { hls.recoverMediaError(); return; } catch (_) {}
+        P.mediaErrorRetries = (P.mediaErrorRetries || 0) + 1;
+        // 上限内才重试，且加递增退避：避免在 Linux WebKitGTK 等硬解/MSE 能力弱的平台上
+        // 高频 ERROR→recoverMediaError 的同步死循环把主线程打满，表现为“播放卡死”
+        if (P.mediaErrorRetries <= MEDIA_ERROR_MAX_RETRY) {
+          const delay = Math.min(1500, 200 * P.mediaErrorRetries);
+          setTimeout(() => { try { hls.recoverMediaError(); } catch (_) {} }, delay);
+          return;
+        }
+        tryNativeHlsFallback('媒体解码连续失败');
+        return;
       }
-      autoSwitchLine('播放出错');
+      tryNativeHlsFallback('播放出错');
     });
     hls.loadSource(proxied);
     hls.attachMedia(v);
@@ -2205,7 +2339,12 @@ function loadMedia(url, startAt, line) {
   }
 
   v.addEventListener('error', () => {
-    if (P.active && !P.switching) autoSwitchLine('播放源无法连接');
+    if (!P.active || P.switching) return;
+    if (P.hls && isM3U8 && !nativeHlsTried && v.canPlayType('application/vnd.apple.mpegurl')) {
+      tryNativeHlsFallback('播放源无法连接');
+      return;
+    }
+    autoSwitchLine('播放源无法连接');
   }, { once: true });
 }
 
@@ -2228,45 +2367,109 @@ function startWatchdog() {
   }, 1000);
 }
 
-function autoSwitchLine(reason) {
+// Linux 缺 GStreamer 插件时 WebKitGTK 播放管线起不来：启动时 Rust 侧检测到就推事件，这里记住并提示
+function onGstMissing(data) {
+  if (!data || !Array.isArray(data.missing) || !data.missing.length) return;
+  S.gstMissing = data;
+  const names = data.missing.map(m => m.element).join('、');
+  toast('系统缺少 GStreamer 插件（' + names + '），视频可能无法播放，安装后需重启应用', 8000);
+  console.warn('[gst:missing]', data.hint);
+}
+
+// 起播失败提示里追加的 GStreamer 诊断线索（仅 Linux 自检命中时非空）
+function gstStallHint() {
+  const g = S.gstMissing;
+  if (!g || !Array.isArray(g.missing) || !g.missing.length) return '';
+  return '。系统缺少 GStreamer 插件（' + g.missing.map(m => m.element).join('、') + '），请先安装 gst-plugins-good/bad/libav 后重启应用';
+}
+
+function matchEpisodeIndex(nextLine) {
+  const currentEpName = P.lines[P.lineIndex] && P.lines[P.lineIndex].episodes[P.epIndex]
+    ? P.lines[P.lineIndex].episodes[P.epIndex].name : '';
+  let targetIndex = currentEpName ? nextLine.episodes.findIndex(e => e.name === currentEpName) : -1;
+  if (targetIndex < 0 && currentEpName) {
+    const num = (String(currentEpName).match(/[0-9]{1,4}/) || [])[0];
+    if (num) {
+      targetIndex = nextLine.episodes.findIndex(e => (String(e.name).match(/[0-9]{1,4}/) || [])[0] === num);
+    }
+  }
+  if (targetIndex < 0) targetIndex = Math.min(P.epIndex, Math.max(0, nextLine.episodes.length - 1));
+  return targetIndex;
+}
+
+async function autoSwitchLine(reason) {
   if (!P.active || P.switching) return;
   if (!P.lines || P.lines.length <= 1) {
     tryAutoMagnetPlay(P.title).then(ok => {
       if (!ok) {
-        setPlayerStatus('无法播放：' + reason, false);
-        toast('无法播放：' + reason);
+        setPlayerStatus('无法播放：' + reason + gstStallHint(), false);
+        toast('无法播放：' + reason + gstStallHint(), 6000);
       }
     });
     return;
   }
   P.failed.add(P.lineIndex);
-  const candidates = P.lines.map((l, i) => ({ l, i })).filter(x => !P.failed.has(x.i));
+  let candidates = P.lines.map((l, i) => ({ l, i })).filter(x => !P.failed.has(x.i));
   if (!candidates.length) {
     P.failed.clear();
     tryAutoMagnetPlay(P.title).then(ok => {
       if (!ok) {
-        setPlayerStatus('所有线路都无法播放', false);
-        toast('所有线路都无法播放');
+        setPlayerStatus('所有线路都无法播放' + gstStallHint(), false);
+        toast('所有线路都无法播放' + gstStallHint(), 6000);
       }
     });
     return;
+  }
+
+  // 自动并发探测候选直连线路，过滤死链并优先切到延迟最低的可用线路
+  P.switching = true;
+  if (API.probeLines && candidates.length > 1) {
+    setPlayerStatus('当前线路异常，正在自动检测可用线路…');
+    try {
+      const probeBatch = [];
+      for (const c of candidates.slice(0, 12)) {
+        const epIdx = matchEpisodeIndex(c.l);
+        const ep = c.l.episodes && c.l.episodes[epIdx];
+        if (ep && ep.url && isPlayableUrl(ep.url)) {
+          probeBatch.push({ index: c.i, url: ep.url, referer: c.l.referer || '' });
+        }
+      }
+      if (probeBatch.length) {
+        const pr = await API.probeLines(probeBatch);
+        if (!P.active) { P.switching = false; return; }
+        if (pr && pr.ok && Array.isArray(pr.results)) {
+          for (const res of pr.results) {
+            if (!res.playable) P.failed.add(res.index);
+          }
+          const best = pr.results.find(res => res.playable);
+          if (best) {
+            const picked = candidates.find(c => c.i === best.index);
+            if (picked) {
+              switchToCandidate(picked, reason);
+              return;
+            }
+          }
+          candidates = P.lines.map((l, i) => ({ l, i })).filter(x => !P.failed.has(x.i));
+          if (!candidates.length) {
+            P.switching = false;
+            P.failed.clear();
+            const ok = await tryAutoMagnetPlay(P.title);
+            if (!ok) {
+              setPlayerStatus('所有线路检测均不可播' + gstStallHint(), false);
+              toast('所有线路检测均不可播' + gstStallHint(), 6000);
+            }
+            return;
+          }
+        }
+      }
+    } catch (_) {}
   }
   switchToCandidate(candidates[0], reason);
 }
 
 /** 切到指定候选线路，按集名/集号保持同一集与播放进度 */
 function switchToCandidate(next, reason) {
-  const currentEpName = P.lines[P.lineIndex] && P.lines[P.lineIndex].episodes[P.epIndex]
-    ? P.lines[P.lineIndex].episodes[P.epIndex].name : '';
-  // 先按集名精确匹配；失败再按集号匹配（不同源「第01集 / 01 / EP01」写法不一）
-  let targetIndex = currentEpName ? next.l.episodes.findIndex(e => e.name === currentEpName) : -1;
-  if (targetIndex < 0 && currentEpName) {
-    const num = (String(currentEpName).match(/[0-9]{1,4}/) || [])[0];
-    if (num) {
-      targetIndex = next.l.episodes.findIndex(e => (String(e.name).match(/[0-9]{1,4}/) || [])[0] === num);
-    }
-  }
-  if (targetIndex < 0) targetIndex = Math.min(P.epIndex, next.l.episodes.length - 1);
+  const targetIndex = matchEpisodeIndex(next.l);
   const position = $('#video').currentTime || 0;
   P.switching = true;
   setPlayerStatus('线路异常，正在切换线路…');
@@ -2277,7 +2480,7 @@ function switchToCandidate(next, reason) {
     } finally {
       P.switching = false;
     }
-  }, 120);
+  }, 80);
 }
 
 // ---------------------------------------------------------------- 卡顿自动换线路
@@ -2860,6 +3063,19 @@ function bindPlayerControls() {
     $('#player-danmaku-btn').textContent = P.danmakuOn ? '弹幕' : '弹幕关';
     toast(P.danmakuOn ? '弹幕已开启' : '弹幕已关闭');
   });
+  const subBtn = $('#player-sub-btn');
+  if (subBtn) {
+    subBtn.addEventListener('click', () => {
+      const tracks = v.textTracks;
+      if (!tracks || !tracks.length) { toast('暂无可用字幕'); return; }
+      const cur = tracks[0].mode === 'showing';
+      for (let i = 0; i < tracks.length; i++) {
+        tracks[i].mode = cur ? 'disabled' : (i === 0 ? 'showing' : 'disabled');
+      }
+      subBtn.textContent = cur ? '字幕关' : '字幕开';
+      toast(cur ? '已关闭字幕' : '已开启中文字幕');
+    });
+  }
   document.querySelectorAll('[data-close]').forEach(b => {
     b.addEventListener('click', () => $('#' + b.dataset.close).classList.add('hidden'));
   });
@@ -3517,6 +3733,100 @@ function goBack() {
   return false;
 }
 
+let dlPollTimer = null;
+
+function stopDownloadsPoll() {
+  if (dlPollTimer) { clearInterval(dlPollTimer); dlPollTimer = null; }
+}
+
+function startDownloadsPoll() {
+  stopDownloadsPoll();
+  dlPollTimer = setInterval(() => {
+    if (S.page === 'downloads') refreshDownloadsPage();
+    else stopDownloadsPoll();
+  }, 1800);
+}
+
+async function refreshDownloadsPage() {
+  if (!API.magnetListDownloads) return;
+  try {
+    const r = await API.magnetListDownloads();
+    if (!r || !r.ok) return;
+    const items = r.items || [];
+    const sumEl = $('#downloads-summary');
+    if (sumEl) sumEl.textContent = `共 ${items.length} 个任务 · 缓存目录：${r.cacheDir || '-'}`;
+    const listEl = $('#downloads-list');
+    const emptyEl = $('#downloads-empty');
+    if (!listEl) return;
+    listEl.innerHTML = '';
+    if (!items.length) {
+      if (emptyEl) emptyEl.classList.remove('hidden');
+      return;
+    }
+    if (emptyEl) emptyEl.classList.add('hidden');
+    const frag = document.createDocumentFragment();
+    for (const t of items) {
+      const card = document.createElement('div');
+      card.className = 'download-item';
+      const statusMap = {
+        completed: '已完成',
+        downloading: '缓存中',
+        paused: '已暂停',
+        queued: '解析中',
+        error: '出错'
+      };
+      const stLabel = statusMap[t.status] || t.status;
+      const pct = Math.max(0, Math.min(100, Number(t.progress) || 0));
+      const spd = t.status === 'downloading' && t.speedMbps ? ` · ${Number(t.speedMbps).toFixed(2)} MB/s` : '';
+      const errText = t.error ? ` · ${escapeHtml(t.error)}` : '';
+      card.innerHTML = `
+        <div class="download-head">
+          <strong>${escapeHtml(t.title || t.fileName || '磁力任务')}</strong>
+          <span class="status-pill ${escapeHtml(t.status || '')}">${escapeHtml(stLabel)} ${pct}%${spd}</span>
+        </div>
+        <div class="download-progress-bar"><i style="width:${pct}%"></i></div>
+        <div class="download-meta">
+          <span>${escapeHtml(t.fileName || '等待元数据…')}</span>
+          <span>${formatCacheBytes(t.downloadedBytes || 0)} / ${escapeHtml(t.size || formatCacheBytes(t.totalBytes || 0))}${errText}</span>
+        </div>
+        <div class="download-actions">
+          <button class="btn primary small-btn dl-play-btn" type="button">立即播放</button>
+          ${t.status === 'paused'
+            ? '<button class="btn ghost small-btn dl-resume-btn" type="button">继续</button>'
+            : (t.status !== 'completed' ? '<button class="btn ghost small-btn dl-pause-btn" type="button">暂停</button>' : '')}
+          <button class="btn ghost small-btn dl-del-btn" type="button">删除</button>
+        </div>`;
+      card.querySelector('.dl-play-btn').addEventListener('click', async () => {
+        if (!API.magnetPlayDownload) return;
+        showPlayer();
+        P.live = false;
+        P.p2pTried = true;
+        P.title = t.title || t.fileName || 'P2P 离线播放';
+        P.currentRaw = t.magnet;
+        $('#player-title-text').textContent = P.title;
+        $('#player-sub').textContent = 'P2P 离线缓存播放 · ' + (t.size || '');
+        $('#player-line-name').textContent = 'P2P磁力';
+        setPlayerStatus('正在加载本地离线缓存…');
+        const pr = await API.magnetPlayDownload(t.id);
+        if (!P.active) return;
+        if (!pr || !pr.ok || !pr.streamUrl) {
+          setPlayerStatus('播放失败：' + ((pr && pr.error) || '未知错误'), false);
+          return;
+        }
+        P.p2pStreamId = pr.streamId || '';
+        loadMedia(pr.streamUrl, 0, { sourceName: 'P2P磁力', flag: 'P2P', isP2P: true, fileName: pr.fileName || '', subtitles: pr.subtitles || [] });
+      });
+      const pauseBtn = card.querySelector('.dl-pause-btn');
+      if (pauseBtn) pauseBtn.addEventListener('click', () => API.magnetPauseDownload(t.id).then(refreshDownloadsPage));
+      const resumeBtn = card.querySelector('.dl-resume-btn');
+      if (resumeBtn) resumeBtn.addEventListener('click', () => API.magnetResumeDownload(t.id).then(refreshDownloadsPage));
+      card.querySelector('.dl-del-btn').addEventListener('click', () => API.magnetRemoveDownload(t.id, true).then(refreshDownloadsPage));
+      frag.appendChild(card);
+    }
+    listEl.appendChild(frag);
+  } catch (_) {}
+}
+
 function switchPage(page) {
   const mainEl0 = document.querySelector('main');
   if (mainEl0 && S.page) pageScroll[S.page] = mainEl0.scrollTop;
@@ -3526,6 +3836,8 @@ function switchPage(page) {
   if (page === 'live' && !S.live.groups.length) loadLive(false);
   if (page === 'library' && libStale()) renderLibrary();
   if (page === 'settings') refreshSettingsCache();
+  if (page === 'downloads') { refreshDownloadsPage(); startDownloadsPoll(); }
+  else stopDownloadsPoll();
   // 没有搜索关键词时永远不显示搜索结果区，防止迟到的进度事件把页面弹回搜索页
   if (!S.searchKeyword) $('#search-section').classList.add('hidden');
   showTopbar();
@@ -3684,6 +3996,42 @@ function bindNav() {
   if (settingsClearBtn) settingsClearBtn.addEventListener('click', clearAllVideoCache);
   const settingsRefreshBtn = $('#settings-refresh-cache');
   if (settingsRefreshBtn) settingsRefreshBtn.addEventListener('click', refreshSettingsCache);
+  const pickCacheDirBtn = $('#settings-pick-cache-dir');
+  if (pickCacheDirBtn) pickCacheDirBtn.addEventListener('click', async () => {
+    if (!API.cachePickDir) return;
+    const r = await API.cachePickDir();
+    if (r && r.ok) {
+      toast('缓存目录已更新：' + (r.cacheRoot || ''), 3000);
+      refreshSettingsCache();
+    } else if (r && !r.canceled && r.error) {
+      toast(r.error);
+    }
+  });
+  const resetCacheDirBtn = $('#settings-reset-cache-dir');
+  if (resetCacheDirBtn) resetCacheDirBtn.addEventListener('click', async () => {
+    if (!API.cacheSetDir) return;
+    const r = await API.cacheSetDir('');
+    if (r && r.ok) {
+      toast('已恢复为默认安装目录', 2600);
+      refreshSettingsCache();
+    }
+  });
+  const dlAddBtn = $('#dl-add-btn');
+  if (dlAddBtn) dlAddBtn.addEventListener('click', async () => {
+    const mag = ($('#dl-magnet-input')?.value || '').trim();
+    const title = ($('#dl-title-input')?.value || '').trim();
+    if (!mag.startsWith('magnet:?')) { toast('请输入有效的 magnet:? 磁力链接'); return; }
+    await addMagnetOffline({ magnet: mag }, title || '磁力离线任务');
+    if ($('#dl-magnet-input')) $('#dl-magnet-input').value = '';
+    if ($('#dl-title-input')) $('#dl-title-input').value = '';
+    refreshDownloadsPage();
+  });
+  const dlRefreshBtn = $('#downloads-refresh');
+  if (dlRefreshBtn) dlRefreshBtn.addEventListener('click', refreshDownloadsPage);
+  const dlOpenDirBtn = $('#downloads-open-dir');
+  if (dlOpenDirBtn) dlOpenDirBtn.addEventListener('click', () => {
+    if (API.cacheOpenDir) API.cacheOpenDir('p2p');
+  });
   document.querySelectorAll('[data-open-cache]').forEach(b => {
     b.addEventListener('click', () => {
       if (API.cacheOpenDir) API.cacheOpenDir(b.dataset.openCache).then(r => { if (r && !r.ok && r.path) toast('缓存目录：' + r.path, 3500); });

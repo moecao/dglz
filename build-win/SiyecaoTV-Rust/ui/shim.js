@@ -54,12 +54,23 @@
     cacheInfo: () => call('cache:info'),
     cacheClear: () => call('cache:clear'),
     cacheOpenDir: kind => call('cache:open-dir', { kind }),
+    cacheSetDir: path => call('cache:set-dir', { path }),
+    cachePickDir: () => call('cache:pick-dir'),
+    probeLines: items => call('line:probe', { items }),
+    subtitleSearch: payload => call('subtitle:search', payload),
     magnetSearch: payload => call('magnet:search', payload),
     magnetPlay: payload => call('magnet:play', payload),
     magnetStatus: payload => call('magnet:status', payload),
+    magnetAddDownload: payload => call('magnet:add-download', payload),
+    magnetListDownloads: () => call('magnet:list-downloads'),
+    magnetPauseDownload: id => call('magnet:pause-download', { id }),
+    magnetResumeDownload: id => call('magnet:resume-download', { id }),
+    magnetRemoveDownload: (id, deleteFiles = true) => call('magnet:remove-download', { id, deleteFiles }),
+    magnetPlayDownload: id => call('magnet:play-download', { id }),
     onSearchProgress: cb => on('search:progress', cb),
     onDetailPartial: cb => on('detail:partial', cb),
     onRemoteCommand: cb => on('remote:command', cb),
-    onSyncUpdated: cb => on('sync:updated', cb)
+    onSyncUpdated: cb => on('sync:updated', cb),
+    onGstMissing: cb => on('gst:missing', cb)
   };
 })();

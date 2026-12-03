@@ -664,6 +664,134 @@ async fn handle_p2p(
     b.body(Body::from_stream(body_stream)).unwrap_or_default()
 }
 
+// ------------------------------------------------------------ 字幕托管与线路探测
+
+static SUBTITLES: Lazy<Mutex<(HashMap<String, String>, VecDeque<String>)>> =
+    Lazy::new(|| Mutex::new((HashMap::new(), VecDeque::new())));
+
+pub fn register_subtitle(vtt: String) -> String {
+    let base = base();
+    if base.is_empty() || vtt.trim().is_empty() {
+        return String::new();
+    }
+    let id = format!("{}.vtt", uuid::Uuid::new_v4().simple());
+    {
+        let mut guard = SUBTITLES.lock();
+        if guard.1.len() >= 64 {
+            if let Some(old) = guard.1.pop_front() {
+                guard.0.remove(&old);
+            }
+        }
+        guard.1.push_back(id.clone());
+        guard.0.insert(id.clone(), vtt);
+    }
+    format!("{}/subtitle/{}", base, id)
+}
+
+async fn handle_subtitle(method: Method, Path((token, id)): Path<(String, String)>) -> Response {
+    if method == Method::OPTIONS {
+        return cors(Response::builder().status(StatusCode::NO_CONTENT))
+            .body(Body::empty())
+            .unwrap_or_default();
+    }
+    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::empty())
+            .unwrap_or_default();
+    }
+    let content = SUBTITLES.lock().0.get(&id).cloned();
+    let Some(vtt) = content else {
+        return cors(Response::builder().status(StatusCode::NOT_FOUND))
+            .body(Body::empty())
+            .unwrap_or_default();
+    };
+    cors(Response::builder().status(StatusCode::OK))
+        .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(vtt))
+        .unwrap_or_default()
+}
+
+/// 并发探测候选线路的真实可播性（HTTP 状态 + m3u8/视频格式校验 + 延迟测速）
+pub async fn probe_lines(args: &serde_json::Value) -> serde_json::Value {
+    let Some(items) = args["items"].as_array() else {
+        return serde_json::json!({ "ok": true, "results": [] });
+    };
+    let mut futs = Vec::new();
+    for item in items.iter().take(16) {
+        let index = item["index"].as_u64().unwrap_or(0);
+        let raw_url = item["url"].as_str().unwrap_or("").trim().to_string();
+        let referer = item["referer"].as_str().unwrap_or("").trim().to_string();
+        futs.push(async move {
+            if raw_url.is_empty() {
+                return serde_json::json!({ "index": index, "playable": false, "ms": 9999, "reason": "空地址" });
+            }
+            let Ok(parsed) = Url::parse(&raw_url) else {
+                return serde_json::json!({ "index": index, "playable": false, "ms": 9999, "reason": "URL无效" });
+            };
+            if blocked(&parsed).await {
+                return serde_json::json!({ "index": index, "playable": false, "ms": 9999, "reason": "地址被拦截" });
+            }
+            let ref_hdr = if referer.is_empty() {
+                parsed.origin().ascii_serialization()
+            } else {
+                referer
+            };
+            let t0 = std::time::Instant::now();
+            let is_m3u8 = IS_M3U8_URL.is_match(&raw_url) || raw_url.to_lowercase().contains("m3u8");
+            let mut req = CLIENT
+                .get(parsed.as_str())
+                .header("Accept", "*/*")
+                .header("Referer", ref_hdr)
+                .timeout(Duration::from_secs(4));
+            if !is_m3u8 {
+                req = req.header("Range", "bytes=0-1023");
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let ms = t0.elapsed().as_millis() as u64;
+                    if code >= 400 {
+                        return serde_json::json!({ "index": index, "playable": false, "ms": ms, "reason": format!("HTTP {}", code) });
+                    }
+                    let ct = resp
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if ct.contains("text/html") {
+                        return serde_json::json!({ "index": index, "playable": false, "ms": ms, "reason": "返回HTML非视频" });
+                    }
+                    if is_m3u8 || IS_M3U8_TYPE.is_match(&ct) {
+                        if let Ok(bytes) = resp.bytes().await {
+                            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+                            let ok = head.contains("#EXTM3U");
+                            return serde_json::json!({
+                                "index": index,
+                                "playable": ok,
+                                "ms": ms,
+                                "reason": if ok { "ok" } else { "无效M3U8" }
+                            });
+                        }
+                        return serde_json::json!({ "index": index, "playable": false, "ms": ms, "reason": "读取失败" });
+                    }
+                    serde_json::json!({ "index": index, "playable": true, "ms": ms, "reason": "ok" })
+                }
+                Err(_) => serde_json::json!({ "index": index, "playable": false, "ms": 9999, "reason": "连接超时" }),
+            }
+        });
+    }
+    let mut results = futures_util::future::join_all(futs).await;
+    results.sort_by_key(|r| {
+        let playable = r["playable"].as_bool().unwrap_or(false);
+        let ms = r["ms"].as_u64().unwrap_or(9999);
+        (!playable, ms)
+    });
+    serde_json::json!({ "ok": true, "results": results })
+}
+
 pub fn start() {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let _ = TOKEN.set(token.clone());
@@ -691,6 +819,7 @@ pub fn start() {
     let app = Router::new()
         .route("/:token/proxy", any(handle))
         .route("/:token/p2p/:id", any(handle_p2p))
+        .route("/:token/subtitle/:id", any(handle_subtitle))
         .route("/:token/health", any(health));
     tauri::async_runtime::spawn(async move {
         match tokio::net::TcpListener::from_std(std_l) {

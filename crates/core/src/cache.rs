@@ -32,7 +32,7 @@ struct CacheEntry {
 static JOBS: Lazy<Mutex<HashMap<String, CacheEntry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn cache_dir() -> PathBuf {
-    let dir = state::data_dir().join("media_cache");
+    let dir = state::cache_root_dir().join("media_cache");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -486,14 +486,19 @@ fn clear_dir_contents(dir: &std::path::Path) -> (u64, u64) {
 pub fn info() -> Value {
     let media_dir = cache_dir();
     let p2p_dir = crate::magnet::p2p_dir();
-    let cover_dir = state::data_dir().join("covercache");
+    let cover_dir = state::cache_root_dir().join("covercache");
     let _ = std::fs::create_dir_all(&cover_dir);
+    let root_info = state::cache_dir_info();
 
     let (mb, mf) = dir_stats(&media_dir);
     let (pb, pf) = dir_stats(&p2p_dir);
     let (cb, cf) = dir_stats(&cover_dir);
     json!({
         "ok": true,
+        "cacheRoot": root_info["current"],
+        "defaultCacheRoot": root_info["defaultDir"],
+        "customCacheDir": root_info["customDir"],
+        "isCustomCacheDir": root_info["isCustom"],
         "mediaCache": { "path": media_dir.to_string_lossy(), "bytes": mb, "files": mf },
         "p2pCache": { "path": p2p_dir.to_string_lossy(), "bytes": pb, "files": pf },
         "coverCache": { "path": cover_dir.to_string_lossy(), "bytes": cb, "files": cf },
@@ -508,7 +513,7 @@ pub async fn clear() -> Value {
 
     let media_dir = cache_dir();
     let p2p_dir = crate::magnet::p2p_dir();
-    let cover_dir = state::data_dir().join("covercache");
+    let cover_dir = state::cache_root_dir().join("covercache");
 
     let (mb, mf) = clear_dir_contents(&media_dir);
     let (pb, pf) = clear_dir_contents(&p2p_dir);
@@ -524,13 +529,69 @@ pub fn open_dir(args: &Value) -> Value {
     let kind = sv(&args["kind"]);
     let dir = match kind.as_str() {
         "p2p" => crate::magnet::p2p_dir(),
-        "cover" => state::data_dir().join("covercache"),
+        "cover" => state::cache_root_dir().join("covercache"),
+        "root" => state::cache_root_dir(),
         _ => cache_dir(),
     };
     let _ = std::fs::create_dir_all(&dir);
     match tauri_plugin_opener::open_path(dir.to_string_lossy().as_ref(), None::<&str>) {
         Ok(_) => json!({ "ok": true, "path": dir.to_string_lossy() }),
         Err(e) => json!({ "ok": false, "error": format!("打开目录失败: {}", e), "path": dir.to_string_lossy() }),
+    }
+}
+
+fn check_writable_dir(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建缓存目录: {}", e))?;
+    let probe = dir.join(format!(".syc_probe_{}", std::process::id()));
+    std::fs::write(&probe, b"ok").map_err(|e| format!("缓存目录不可写: {}", e))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+pub async fn set_dir(args: &Value) -> Value {
+    let raw = sv(&args["path"]).trim().to_string();
+    if !raw.is_empty() {
+        let target = PathBuf::from(&raw);
+        if let Err(e) = check_writable_dir(&target) {
+            return json!({ "ok": false, "error": e });
+        }
+    }
+    state::save_now(&json!({ "preferences": { "customCacheDir": raw } }));
+    crate::cover::set_cache_root(state::cache_root_dir());
+    crate::magnet::on_cache_dir_changed().await;
+    let mut res = info();
+    res["ok"] = json!(true);
+    res
+}
+
+pub async fn pick_dir(app: &tauri::AppHandle) -> Value {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let app_c = app.clone();
+        let picked = tokio::task::spawn_blocking(move || {
+            app_c
+                .dialog()
+                .file()
+                .set_title("选择视频缓存目录")
+                .blocking_pick_folder()
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(folder) = picked else {
+            return json!({ "ok": false, "canceled": true });
+        };
+        let path = match folder.into_path() {
+            Ok(p) => p,
+            Err(e) => return json!({ "ok": false, "error": format!("目录路径无效: {}", e) }),
+        };
+        return set_dir(&json!({ "path": path.to_string_lossy() })).await;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        json!({ "ok": false, "error": "移动端暂不支持自定义目录选择" })
     }
 }
 
