@@ -254,6 +254,7 @@ async function boot() {
     API.onDetailPartial(onDetailPartial);
     API.onRemoteCommand(handleRemoteCommand);
     API.onSyncUpdated(onSyncUpdated);
+    if (API.onGstMissing) API.onGstMissing(onGstMissing);
     await refreshSyncUI();
     if (syncInfo.loggedIn) pullHistory(true);
     checkForUpdate(false);
@@ -1814,8 +1815,37 @@ async function doMagnetSearch(keyword) {
   updateNavBackBtn();
 }
 
+async function copyText(txt, okMsg = '已复制') {
+  const s = String(txt || '').trim();
+  if (!s) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(s);
+      if (okMsg) toast(okMsg);
+      return true;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = s;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, s.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) {
+      if (okMsg) toast(okMsg);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
 async function playMagnet(item, title) {
   if (!item || !item.magnet || !API.magnetPlay) { toast('无效的磁力链接'); return; }
+  copyText(item.magnet, '已复制磁力链接，正在连接 P2P…');
   showPlayer();
   P.live = false;
   P.p2pTried = true;
@@ -2057,13 +2087,18 @@ function loadMedia(url, startAt, line) {
   const isM3U8 = /\.m3u8(?:$|\?)/i.test(url) || url.toLowerCase().includes('m3u8');
 
   if (P.startFuse) { clearTimeout(P.startFuse); P.startFuse = null; }
-  // 启动熔断：多线路时，播放列表/元数据 2.5s 内没就绪就直接换线，不再干等 15~45s
-  if (P.lines && P.lines.length > 1) {
+  // 启动熔断：多线路时，播放列表/元数据 2.5s 内没就绪就直接换线，不再干等 15~45s；
+  // 单线路时也起 8s 熔断——否则缺 GStreamer 插件等「管线起不来」的场景既不触发 error
+  // 也不触发 loadedmetadata，用户只能对着「正在缓冲…」无限转圈（autoSwitchLine 单线
+  // 分支会给出明确报错并尝试磁力兜底）
+  {
     const fuseLine = P.lineIndex;
+    const multi = P.lines && P.lines.length > 1;
+    const fuseMs = multi ? 2500 : 8000;
     P.startFuse = setTimeout(() => {
       P.startFuse = null;
       if (P.active && !P.switching && P.lineIndex === fuseLine && !P.playbackStarted) autoSwitchLine('线路无响应');
-    }, 2500);
+    }, fuseMs);
   }
   P.playbackStarted = false;
 
@@ -2164,13 +2199,29 @@ function startWatchdog() {
   }, 1000);
 }
 
+// Linux 缺 GStreamer 插件时 WebKitGTK 播放管线起不来：启动时 Rust 侧检测到就推事件，这里记住并提示
+function onGstMissing(data) {
+  if (!data || !Array.isArray(data.missing) || !data.missing.length) return;
+  S.gstMissing = data;
+  const names = data.missing.map(m => m.element).join('、');
+  toast('系统缺少 GStreamer 插件（' + names + '），视频可能无法播放，安装后需重启应用', 8000);
+  console.warn('[gst:missing]', data.hint);
+}
+
+// 起播失败提示里追加的 GStreamer 诊断线索（仅 Linux 自检命中时非空）
+function gstStallHint() {
+  const g = S.gstMissing;
+  if (!g || !Array.isArray(g.missing) || !g.missing.length) return '';
+  return '。系统缺少 GStreamer 插件（' + g.missing.map(m => m.element).join('、') + '），请先安装 gst-plugins-good/bad/libav 后重启应用';
+}
+
 function autoSwitchLine(reason) {
   if (!P.active || P.switching) return;
   if (!P.lines || P.lines.length <= 1) {
     tryAutoMagnetPlay(P.title).then(ok => {
       if (!ok) {
-        setPlayerStatus('无法播放：' + reason, false);
-        toast('无法播放：' + reason);
+        setPlayerStatus('无法播放：' + reason + gstStallHint(), false);
+        toast('无法播放：' + reason + gstStallHint(), 6000);
       }
     });
     return;
@@ -2181,8 +2232,8 @@ function autoSwitchLine(reason) {
     P.failed.clear();
     tryAutoMagnetPlay(P.title).then(ok => {
       if (!ok) {
-        setPlayerStatus('所有线路都无法播放', false);
-        toast('所有线路都无法播放');
+        setPlayerStatus('所有线路都无法播放' + gstStallHint(), false);
+        toast('所有线路都无法播放' + gstStallHint(), 6000);
       }
     });
     return;
@@ -2752,19 +2803,16 @@ function bindPlayerControls() {
     const inp = $('#cache-url-input');
     const txt = (inp && inp.value) || P.currentUrl || P.currentRaw || '';
     if (!txt) { toast('暂无可复制的下载地址'); return; }
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(txt);
-      } else if (inp) {
-        inp.select();
-        document.execCommand('copy');
-      }
-      toast('已复制下载地址');
-    } catch (_) {
-      if (inp) { inp.select(); try { document.execCommand('copy'); toast('已复制下载地址'); return; } catch (__) {} }
-      toast('复制失败，请手动选中输入框复制');
-    }
+    const ok = await copyText(txt, '已复制下载地址');
+    if (!ok) toast('复制失败，请手动选中输入框复制');
   });
+  const cacheUrlInp = $('#cache-url-input');
+  if (cacheUrlInp) {
+    cacheUrlInp.addEventListener('click', async () => {
+      const txt = cacheUrlInp.value || P.currentUrl || P.currentRaw || '';
+      if (txt) await copyText(txt, P.p2pStreamId ? '已复制磁力链接' : '已复制下载地址');
+    });
+  }
   $('#player-danmaku-btn').addEventListener('click', () => {
     P.danmakuOn = !P.danmakuOn;
     $('#player-danmaku-btn').textContent = P.danmakuOn ? '弹幕' : '弹幕关';
@@ -3600,6 +3648,8 @@ function bindNav() {
     });
   });
   $('#search-back-btn').addEventListener('click', () => { clearSearch(); updateNavBackBtn(); });
+  window.__sycAndroidBack = () => goBack();
+  window.toast = toast;
   window.addEventListener('popstate', () => {
     if (goBack()) pushNavStep();
   });

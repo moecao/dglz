@@ -1811,8 +1811,37 @@ async function doMagnetSearch(keyword) {
   updateNavBackBtn();
 }
 
+async function copyText(txt, okMsg = '已复制') {
+  const s = String(txt || '').trim();
+  if (!s) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(s);
+      if (okMsg) toast(okMsg);
+      return true;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = s;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, s.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) {
+      if (okMsg) toast(okMsg);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
 async function playMagnet(item, title) {
   if (!item || !item.magnet || !API.magnetPlay) { toast('无效的磁力链接'); return; }
+  copyText(item.magnet, '已复制磁力链接，正在连接 P2P…');
   showPlayer();
   P.live = false;
   P.p2pTried = true;
@@ -2738,19 +2767,16 @@ function bindPlayerControls() {
     const inp = $('#cache-url-input');
     const txt = (inp && inp.value) || P.currentUrl || P.currentRaw || '';
     if (!txt) { toast('暂无可复制的下载地址'); return; }
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(txt);
-      } else if (inp) {
-        inp.select();
-        document.execCommand('copy');
-      }
-      toast('已复制下载地址');
-    } catch (_) {
-      if (inp) { inp.select(); try { document.execCommand('copy'); toast('已复制下载地址'); return; } catch (__) {} }
-      toast('复制失败，请手动选中输入框复制');
-    }
+    const ok = await copyText(txt, '已复制下载地址');
+    if (!ok) toast('复制失败，请手动选中输入框复制');
   });
+  const cacheUrlInp = $('#cache-url-input');
+  if (cacheUrlInp) {
+    cacheUrlInp.addEventListener('click', async () => {
+      const txt = cacheUrlInp.value || P.currentUrl || P.currentRaw || '';
+      if (txt) await copyText(txt, P.p2pStreamId ? '已复制磁力链接' : '已复制下载地址');
+    });
+  }
   $('#player-danmaku-btn').addEventListener('click', () => {
     P.danmakuOn = !P.danmakuOn;
     $('#player-danmaku-btn').textContent = P.danmakuOn ? '弹幕' : '弹幕关';
@@ -3586,6 +3612,8 @@ function bindNav() {
     });
   });
   $('#search-back-btn').addEventListener('click', () => { clearSearch(); updateNavBackBtn(); });
+  window.__sycAndroidBack = () => goBack();
+  window.toast = toast;
   window.addEventListener('popstate', () => {
     if (goBack()) pushNavStep();
   });

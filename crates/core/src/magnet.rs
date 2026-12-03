@@ -4,7 +4,7 @@
 
 use crate::{config, http, names, proxy, state};
 use futures_util::future::join_all;
-use librqbit::{AddTorrent, AddTorrentOptions, ManagedTorrent, Session};
+use librqbit::{AddTorrent, AddTorrentOptions, DhtSessionConfig, ManagedTorrent, Session, SessionOptions};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -61,7 +61,15 @@ async fn get_session() -> Result<Arc<Session>, String> {
         return Ok(s.clone());
     }
     let dir = p2p_dir();
-    let sess = Session::new(dir)
+    let opts = SessionOptions {
+        dht: Some(DhtSessionConfig {
+            persistence: None,
+            ..Default::default()
+        }),
+        persistence: None,
+        ..Default::default()
+    };
+    let sess = Session::new_with_opts(dir, opts)
         .await
         .map_err(|e| format!("初始化 P2P 引擎失败: {}", e))?;
     *guard = Some(sess.clone());
