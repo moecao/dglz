@@ -197,34 +197,16 @@ jobs:
           tauriScript: cargo tauri
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: --bundles appimage,deb
-      - name: Upload standalone Linux binary
+      - name: Build standalone & Arch Linux packages
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
         run: |
           bin="target/release/siyecao-tv"
           [ -f "$bin" ] || bin=$(find . -maxdepth 4 -path '*/release/siyecao-tv' -type f | head -1)
           [ -f "$bin" ] || { echo "standalone binary not found"; exit 1; }
           cp -f "$bin" siyecao-tv
           chmod +x siyecao-tv
-          TGZ="SiyecaoTV_${TAG}_linux_x86_64.tar.gz"
-          tar -czf "$TGZ" siyecao-tv
-          for i in 1 2 3; do
-            curl -fsSL -X POST \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "Content-Type: application/gzip" \
-              --data-binary "@${TGZ}" \
-              "https://uploads.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?name=${TGZ}" && break
-            sleep 3
-          done
-      - name: Build & upload Arch Linux package (.pkg.tar.zst)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
-        run: |
+          tar -czf "SiyecaoTV_${TAG}_linux_x86_64.tar.gz" siyecao-tv
           pkgroot="/tmp/arch-pkg"
           rm -rf "$pkgroot"
           mkdir -p "$pkgroot/usr/bin" "$pkgroot/usr/share/applications" "$pkgroot/usr/share/icons/hicolor/128x128/apps"
@@ -263,18 +245,18 @@ jobs:
             "depend = gst-libav" \
             "depend = gst-plugin-pipewire" \
             > "$pkgroot/.PKGINFO"
-          ARCH_PKG="SiyecaoTV_${TAG}_x86_64.pkg.tar.zst"
-          tar --numeric-owner --owner=0 --group=0 -C "$pkgroot" -cf - .PKGINFO usr | zstd -q -T0 -19 -o "$ARCH_PKG"
-          for i in 1 2 3; do
-            curl -fsSL -X POST \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "Content-Type: application/zstd" \
-              --data-binary "@${ARCH_PKG}" \
-              "https://uploads.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?name=${ARCH_PKG}" && exit 0
-            sleep 3
-          done
-          exit 1
+          tar --numeric-owner --owner=0 --group=0 -C "$pkgroot" -cf - .PKGINFO usr | zstd -q -T0 -19 -o "SiyecaoTV_${TAG}_x86_64.pkg.tar.zst"
+      - name: Upload Linux standalone & Arch packages
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          draft: false
+          fail_on_unmatched_files: true
+          files: |
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_x86_64.tar.gz
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_x86_64.pkg.tar.zst
 
   android:
     needs: [create-release, prepare]
@@ -352,18 +334,22 @@ jobs:
           $bt/apksigner sign --ks ks.jks --ks-pass pass:"$KS_PASS" --ks-key-alias "$KS_ALIAS" --out "$out" aligned.apk
           $bt/apksigner verify --verbose "$out"
       - name: Upload APK to release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          draft: false
+          fail_on_unmatched_files: true
+          files: SiyecaoTV_${{ needs.prepare.outputs.tag }}_android.apk
+
+  publish-release:
+    needs: [prepare, create-release, windows, macos, linux, android]
+    if: always() && needs.create-release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure release is published
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
-        run: |
-          APK="SiyecaoTV_${TAG}_android.apk"
-          for i in 1 2 3; do
-            curl -fsSL -X POST \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "Content-Type: application/vnd.android.package-archive" \
-              --data-binary "@${APK}" \
-              "https://uploads.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?name=${APK}" && exit 0
-            sleep 3
-          done
-          exit 1
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release edit "$TAG" --draft=false || true
