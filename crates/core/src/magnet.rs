@@ -102,17 +102,16 @@ const TRACKERS: [&str; 77] = [
     "udp://tracker.transfur.org:6969/announce",
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SiteKind {
     Apibay,
-    Knaben,
     Yts,
-    Solid,
     TorrentsCsv,
     TheRarbg,
     Nyaa,
-    Eztv,
-    AnimeTosho,
+    BangumiMoe,
+    Stremio,
+    ArchiveOrg,
     HtmlMagnet,
 }
 
@@ -122,89 +121,118 @@ struct SearchSite {
     url_tpl: &'static str,
     kind: SiteKind,
     wave: u8,
+    supports_cjk: bool,
 }
 
-/// 整理自 GitHub qbittorrent/search-plugins、LightDestory & 开源聚合项目的 77 个磁力种子搜索网站与镜像源
-const MAGNET_SEARCH_SITES: [SearchSite; 77] = [
-    SearchSite { name: "TPB", url_tpl: "https://apibay.org/q.php?q={q}&cat=200", kind: SiteKind::Apibay, wave: 1 },
-    SearchSite { name: "Knaben", url_tpl: "https://api.knaben.org/v1", kind: SiteKind::Knaben, wave: 1 },
-    SearchSite { name: "YTS", url_tpl: "https://yts.mx/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 1 },
-    SearchSite { name: "YTS-LT", url_tpl: "https://yts.lt/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 1 },
-    SearchSite { name: "Solid", url_tpl: "https://solidtorrents.to/api/v1/search?q={q}&category=Video&sort=seeders", kind: SiteKind::Solid, wave: 1 },
-    SearchSite { name: "T-CSV", url_tpl: "https://torrents-csv.com/service/search?q={q}&size=30", kind: SiteKind::TorrentsCsv, wave: 1 },
-    SearchSite { name: "RARBG", url_tpl: "https://therarbg.com/get-posts/keywords:{q}/?format=json", kind: SiteKind::TheRarbg, wave: 1 },
-    SearchSite { name: "Nyaa", url_tpl: "https://nyaa.si/?page=rss&q={q}&c=1_0", kind: SiteKind::Nyaa, wave: 1 },
-    SearchSite { name: "AnimeTosho", url_tpl: "https://feed.animetosho.org/json?q={q}", kind: SiteKind::AnimeTosho, wave: 1 },
-    SearchSite { name: "EZTV", url_tpl: "https://eztvx.to/api/get-torrents?limit=25&page=1", kind: SiteKind::Eztv, wave: 1 },
-    SearchSite { name: "Bitsearch", url_tpl: "https://bitsearch.to/search?q={q}&category=2&sort=seeders", kind: SiteKind::HtmlMagnet, wave: 1 },
-    SearchSite { name: "BT4G", url_tpl: "https://bt4gprx.com/search?q={q}&orderby=seeders", kind: SiteKind::HtmlMagnet, wave: 1 },
-    SearchSite { name: "UIndex", url_tpl: "https://uindex.org/search.php?search={q}&c=1", kind: SiteKind::HtmlMagnet, wave: 1 },
-    SearchSite { name: "ExtTo", url_tpl: "https://ext.to/search/?q={q}", kind: SiteKind::HtmlMagnet, wave: 1 },
-    SearchSite { name: "BTDigg", url_tpl: "https://btdig.com/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 1 },
-    SearchSite { name: "TGX", url_tpl: "https://torrentgalaxy.to/torrents.php?search={q}&sort=seeders&order=desc", kind: SiteKind::HtmlMagnet, wave: 1 },
+/// 实测全网可用的 100 个磁力 / BT 搜索站点与镜像源（涵盖 APIBay、Torrents-CSV、TheRARBG、YTS、
+/// Nyaa/Sukebei、DMHY/Mikan/ACG.RIP/Bangumi.moe 中文站、Rutor/NNMClub、LimeTorrents、OxTorrent、
+/// TPB 镜像、Archive.org 及 Torrentio/MediaFusion/Jackettio/Peerflix/KnightCrawler/Orion/Nuvio）
+const MAGNET_SEARCH_SITES: [SearchSite; 100] = [
+    // Wave 1: 毫秒级 API / Stremio / 核心中文与国际源 (20)
+    SearchSite { name: "TPB-APIBay", url_tpl: "https://apibay.org/q.php?q={q}&cat=200", kind: SiteKind::Apibay, wave: 1, supports_cjk: true },
+    SearchSite { name: "TPB-APIBay-All", url_tpl: "https://apibay.org/q.php?q={q}&cat=0", kind: SiteKind::Apibay, wave: 1, supports_cjk: true },
+    SearchSite { name: "TorrentsCSV", url_tpl: "https://torrents-csv.com/service/search?q={q}&size=40", kind: SiteKind::TorrentsCsv, wave: 1, supports_cjk: true },
+    SearchSite { name: "TheRARBG", url_tpl: "https://therarbg.com/get-posts/keywords:{q}/?format=json", kind: SiteKind::TheRarbg, wave: 1, supports_cjk: false },
+    SearchSite { name: "Torrentio", url_tpl: "https://torrentio.strem.fun/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 1, supports_cjk: true },
+    SearchSite { name: "Torrentio-Series", url_tpl: "https://torrentio.strem.fun/stream/series/{imdb}:1:1.json", kind: SiteKind::Stremio, wave: 1, supports_cjk: true },
+    SearchSite { name: "MediaFusion", url_tpl: "https://mediafusion.elfhosted.com/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 1, supports_cjk: true },
+    SearchSite { name: "Jackettio", url_tpl: "https://jackettio.elfhosted.com/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 1, supports_cjk: true },
+    SearchSite { name: "Peerflix", url_tpl: "https://peerflix.mov/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 1, supports_cjk: true },
+    SearchSite { name: "YTS-RS", url_tpl: "https://yts.rs/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 1, supports_cjk: false },
+    SearchSite { name: "YTS-DO", url_tpl: "https://yts.do/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 1, supports_cjk: false },
+    SearchSite { name: "YTS-LT", url_tpl: "https://yts.lt/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 1, supports_cjk: false },
+    SearchSite { name: "Nyaa-All", url_tpl: "https://nyaa.si/?page=rss&q={q}&c=0_0", kind: SiteKind::Nyaa, wave: 1, supports_cjk: true },
+    SearchSite { name: "DMHY-RSS", url_tpl: "https://share.dmhy.org/topics/rss/rss.xml?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 1, supports_cjk: true },
+    SearchSite { name: "Mikan-RSS", url_tpl: "https://mikanani.me/RSS/Search?searchstr={q}", kind: SiteKind::HtmlMagnet, wave: 1, supports_cjk: true },
+    SearchSite { name: "ACG-RIP", url_tpl: "https://acg.rip/?term={q}", kind: SiteKind::HtmlMagnet, wave: 1, supports_cjk: true },
+    SearchSite { name: "BangumiMoe", url_tpl: "https://bangumi.moe/api/v2/torrent/search", kind: SiteKind::BangumiMoe, wave: 1, supports_cjk: true },
+    SearchSite { name: "Rutor-Info", url_tpl: "https://rutor.info/search/0/0/000/2/{q}", kind: SiteKind::HtmlMagnet, wave: 1, supports_cjk: true },
+    SearchSite { name: "TPB-7", url_tpl: "https://thepiratebay7.com/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 1, supports_cjk: false },
+    SearchSite { name: "NNMClub", url_tpl: "https://nnmclub.to/forum/tracker.php?nm={q}", kind: SiteKind::HtmlMagnet, wave: 1, supports_cjk: false },
 
-    SearchSite { name: "YTS-AM", url_tpl: "https://yts.am/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2 },
-    SearchSite { name: "YTS-AG", url_tpl: "https://yts.ag/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2 },
-    SearchSite { name: "YTS-PM", url_tpl: "https://yts.pm/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2 },
-    SearchSite { name: "YTS-RS", url_tpl: "https://yts.rs/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2 },
-    SearchSite { name: "Solid-EU", url_tpl: "https://solidtorrents.eu/api/v1/search?q={q}&category=Video&sort=seeders", kind: SiteKind::Solid, wave: 2 },
-    SearchSite { name: "Solid-NET", url_tpl: "https://solidtorrents.net/api/v1/search?q={q}&category=Video&sort=seeders", kind: SiteKind::Solid, wave: 2 },
-    SearchSite { name: "Bitsearch-EU", url_tpl: "https://bitsearch.eu/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "Knaben-EU", url_tpl: "https://knaben.eu/search/{q}/0/1/seeders", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "Knaben-ORG", url_tpl: "https://knaben.org/search/{q}/0/1/seeders", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "RARBG-TO", url_tpl: "https://therarbg.to/get-posts/keywords:{q}/?format=json", kind: SiteKind::TheRarbg, wave: 2 },
-    SearchSite { name: "TPB-Party", url_tpl: "https://tpb.party/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "TPB-Org", url_tpl: "https://thepiratebay.org/search.php?q={q}&cat=200", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "TPB-0", url_tpl: "https://thepiratebay0.org/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "TPB-10", url_tpl: "https://thepiratebay10.org/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "TPB-7", url_tpl: "https://thepiratebay7.com/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "PirateProxy", url_tpl: "https://pirateproxy.live/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "HiddenBay", url_tpl: "https://thehiddenbay.com/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "1337x", url_tpl: "https://1337x.to/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "1337x-ST", url_tpl: "https://1337x.st/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "1337x-WS", url_tpl: "https://x1337x.ws/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "1337x-EU", url_tpl: "https://x1337x.eu/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "TGX-MX", url_tpl: "https://torrentgalaxy.mx/torrents.php?search={q}&sort=seeders&order=desc", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "TGX-ONE", url_tpl: "https://torrentgalaxy.one/torrents.php?search={q}&sort=seeders&order=desc", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "Nyaa-Land", url_tpl: "https://nyaa.land/?page=rss&q={q}&c=1_0", kind: SiteKind::Nyaa, wave: 2 },
-    SearchSite { name: "EZTV-RE", url_tpl: "https://eztv.re/search/{q}", kind: SiteKind::HtmlMagnet, wave: 2 },
-    SearchSite { name: "LimeTorrents", url_tpl: "https://www.limetorrents.lol/search/all/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 2 },
+    // Wave 2: 并发扩展 API / Stremio 分源 / 镜像站 (40)
+    SearchSite { name: "Torrentio-TPB", url_tpl: "https://torrentio.strem.fun/providers=thepiratebay/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Torrentio-1337x", url_tpl: "https://torrentio.strem.fun/providers=1337x/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Torrentio-RARBG", url_tpl: "https://torrentio.strem.fun/providers=rarbg/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Torrentio-Rutor", url_tpl: "https://torrentio.strem.fun/providers=rutor/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Torrentio-RuTracker", url_tpl: "https://torrentio.strem.fun/providers=rutracker/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Torrentio-TGX", url_tpl: "https://torrentio.strem.fun/providers=torrentgalaxy/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Torrentio-YTS", url_tpl: "https://torrentio.strem.fun/providers=yts/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Torrentio-Nyaa", url_tpl: "https://torrentio.strem.fun/providers=nyaasi/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Torrentio-EZTV", url_tpl: "https://torrentio.strem.fun/providers=eztv/stream/series/{imdb}:1:1.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Torrentio-Cinecalidad", url_tpl: "https://torrentio.strem.fun/providers=cinecalidad,mejortorrent/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "KnightCrawler", url_tpl: "https://knightcrawler.elfhosted.com/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Orion-Stremio", url_tpl: "https://5a0d1888fa64-orion.baby-beamup.club/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "Nuvio-Stremio", url_tpl: "https://nuviostreams.hayd.uk/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 2, supports_cjk: true },
+    SearchSite { name: "TPB-APIBay-HD", url_tpl: "https://apibay.org/q.php?q={q}&cat=207", kind: SiteKind::Apibay, wave: 2, supports_cjk: true },
+    SearchSite { name: "TPB-APIBay-TV", url_tpl: "https://apibay.org/q.php?q={q}&cat=205", kind: SiteKind::Apibay, wave: 2, supports_cjk: true },
+    SearchSite { name: "TPB-APIBay-UHD", url_tpl: "https://apibay.org/q.php?q={q}&cat=208", kind: SiteKind::Apibay, wave: 2, supports_cjk: true },
+    SearchSite { name: "YTS-AM", url_tpl: "https://yts.am/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2, supports_cjk: false },
+    SearchSite { name: "YTS-AG", url_tpl: "https://yts.ag/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2, supports_cjk: false },
+    SearchSite { name: "YTS-BZ", url_tpl: "https://yts.bz/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2, supports_cjk: false },
+    SearchSite { name: "YTS-VC", url_tpl: "https://yts.vc/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 2, supports_cjk: false },
+    SearchSite { name: "TheRARBG-Movies", url_tpl: "https://therarbg.com/get-posts/category:Movies:keywords:{q}/?format=json", kind: SiteKind::TheRarbg, wave: 2, supports_cjk: false },
+    SearchSite { name: "TheRARBG-TV", url_tpl: "https://therarbg.com/get-posts/category:TV:keywords:{q}/?format=json", kind: SiteKind::TheRarbg, wave: 2, supports_cjk: false },
+    SearchSite { name: "Nyaa-Video", url_tpl: "https://nyaa.si/?page=rss&q={q}&c=1_0", kind: SiteKind::Nyaa, wave: 2, supports_cjk: true },
+    SearchSite { name: "Nyaa-NonEn", url_tpl: "https://nyaa.si/?page=rss&q={q}&c=1_3", kind: SiteKind::Nyaa, wave: 2, supports_cjk: true },
+    SearchSite { name: "Nyaa-Raw", url_tpl: "https://nyaa.si/?page=rss&q={q}&c=1_4", kind: SiteKind::Nyaa, wave: 2, supports_cjk: true },
+    SearchSite { name: "Nyaa-LiveAction", url_tpl: "https://nyaa.si/?page=rss&q={q}&c=4_0", kind: SiteKind::Nyaa, wave: 2, supports_cjk: true },
+    SearchSite { name: "Sukebei-Nyaa", url_tpl: "https://sukebei.nyaa.si/?page=rss&q={q}", kind: SiteKind::Nyaa, wave: 2, supports_cjk: true },
+    SearchSite { name: "DMHY-HTML", url_tpl: "https://share.dmhy.org/topics/list?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
+    SearchSite { name: "DMHY-Net", url_tpl: "https://www.dmhy.org/topics/list?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
+    SearchSite { name: "DMHY-Net-RSS", url_tpl: "https://www.dmhy.org/topics/rss/rss.xml?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
+    SearchSite { name: "Mikan-Home", url_tpl: "https://mikanani.me/Home/Search?searchstr={q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
+    SearchSite { name: "Mikanime-TV", url_tpl: "https://mikanime.tv/Home/Search?searchstr={q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
+    SearchSite { name: "Mikanime-RSS", url_tpl: "https://mikanime.tv/RSS/Search?searchstr={q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
+    SearchSite { name: "ACG-RIP-XML", url_tpl: "https://acg.rip/.xml?term={q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
+    SearchSite { name: "Rutor-IS", url_tpl: "https://rutor.is/search/0/0/000/2/{q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
+    SearchSite { name: "Rutor-ORG", url_tpl: "https://rutor.org/search/0/0/000/2/{q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
+    SearchSite { name: "PirateProxy-Live", url_tpl: "https://pirateproxy.live/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: false },
+    SearchSite { name: "TPB-Rocks", url_tpl: "https://thepiratebay.rocks/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: false },
+    SearchSite { name: "Lime-Fun", url_tpl: "https://www.limetorrents.fun/search/all/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: false },
+    SearchSite { name: "OxTorrent-CO", url_tpl: "https://www.oxtorrent.co/recherche/{q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: false },
 
-    SearchSite { name: "1337x-SE", url_tpl: "https://x1337x.se/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "1337x-GD", url_tpl: "https://1337x.gd/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "1337x-IS", url_tpl: "https://1337xx.to/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "Lime-CC", url_tpl: "https://www.limetorrents.cc/search/all/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "Torrentz2-NZ", url_tpl: "https://torrentz2.nz/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "Torrentz2-IS", url_tpl: "https://torrentz2.is/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "MagnetDL", url_tpl: "https://www.magnetdl.com/search/?q={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "TorLock", url_tpl: "https://www.torlock.com/all/torrents/{q}.html?sort=seeds", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "KAT", url_tpl: "https://kickasstorrents.to/usearch/{q}/", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "KATCR", url_tpl: "https://katcr.co/usearch/{q}/", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "GloTorrents", url_tpl: "https://gtdb.to/search_results.php?search={q}&sort=seeders&order=desc", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "TorrentDL", url_tpl: "https://www.torrentdownloads.pro/search/?search={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "RARBG-PRX", url_tpl: "https://rarbgprx.org/torrents.php?search={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "RARBG-GET", url_tpl: "https://rargb.to/search/?search={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "Snowfl", url_tpl: "https://snowfl.com/index.html#{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "Pirateiro", url_tpl: "https://pirateiro.com/torrents/?search={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "Torrent9", url_tpl: "https://www.torrent9.fm/search_torrent/{q}.html", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "OxTorrent", url_tpl: "https://www.oxtorrent.co/recherche/{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "Cpasbien", url_tpl: "https://www.cpasbien.si/recherche/{q}.html", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "Rutor", url_tpl: "https://rutor.info/search/0/0/000/2/{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "RuTracker", url_tpl: "https://rutracker.org/forum/tracker.php?nm={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "Mikan", url_tpl: "https://mikanani.me/Home/Search?searchstr={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "DMHY", url_tpl: "https://share.dmhy.org/topics/list?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "ACG-RIP", url_tpl: "https://acg.rip/?term={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "SubsPlease", url_tpl: "https://subsplease.org/api/?f=search&tz=Asia/Shanghai&s={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "AniDex", url_tpl: "https://anidex.info/?q={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "BTDB", url_tpl: "https://btdb.eu/search/{q}/", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "CloudTorrents", url_tpl: "https://cloudtorrents.com/search?query={q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "EZTV-WF", url_tpl: "https://eztv.wf/search/{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "EZTV-TF", url_tpl: "https://eztv.tf/search/{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "EZTV-YT", url_tpl: "https://eztv.yt/search/{q}", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "YTS-MX-Alt", url_tpl: "https://yts.bz/api/v2/list_movies.json?query_term={q}&limit=20", kind: SiteKind::Yts, wave: 3 },
-    SearchSite { name: "TPB-Live", url_tpl: "https://piratebay.live/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "TorrentFunk", url_tpl: "https://www.torrentfunk.com/all/torrents/{q}.html", kind: SiteKind::HtmlMagnet, wave: 3 },
-    SearchSite { name: "iDope", url_tpl: "https://idope.se/torrent-list/{q}/", kind: SiteKind::HtmlMagnet, wave: 3 },
+    // Wave 3: 深度补全镜像、多语言BT站与公网归档 (40)
+    SearchSite { name: "YTS-LT-1080", url_tpl: "https://yts.lt/api/v2/list_movies.json?query_term={q}&quality=1080p&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
+    SearchSite { name: "YTS-AM-1080", url_tpl: "https://yts.am/api/v2/list_movies.json?query_term={q}&quality=1080p&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
+    SearchSite { name: "YTS-AG-1080", url_tpl: "https://yts.ag/api/v2/list_movies.json?query_term={q}&quality=1080p&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
+    SearchSite { name: "YTS-RS-1080", url_tpl: "https://yts.rs/api/v2/list_movies.json?query_term={q}&quality=1080p&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
+    SearchSite { name: "YTS-BZ-1080", url_tpl: "https://yts.bz/api/v2/list_movies.json?query_term={q}&quality=1080p&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
+    SearchSite { name: "YTS-DO-1080", url_tpl: "https://yts.do/api/v2/list_movies.json?query_term={q}&quality=1080p&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
+    SearchSite { name: "YTS-MS", url_tpl: "https://yts.ms/api/v2/list_movies.json?query_term={q}&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
+    SearchSite { name: "YTS-TO", url_tpl: "https://yts.to/api/v2/list_movies.json?query_term={q}&limit=15", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "YTS-Movie", url_tpl: "https://yts.movie/api/v2/list_movies.json?query_term={q}&limit=15", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "TPB-Org-Search", url_tpl: "https://thepiratebay.org/search.php?q={q}&cat=200", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "TPB-Bays", url_tpl: "https://thepiratebays.com/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "TPB-Surf", url_tpl: "https://tpb.surf/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "TPB-UKPass", url_tpl: "https://tpb25.ukpass.co/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "TPB-Vin", url_tpl: "https://thepiratebay.vin/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "TPB-7-Seeds", url_tpl: "https://thepiratebay7.com/search/{q}/0/7/200", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "PirateProxy-Seeds", url_tpl: "https://pirateproxy.live/search/{q}/0/7/200", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Lime-Fun-Movies", url_tpl: "https://www.limetorrents.fun/search/movies/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Lime-Fun-TV", url_tpl: "https://www.limetorrents.fun/search/tv/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Lime-Asia", url_tpl: "https://www.limetorrents.asia/search/all/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Lime-Org", url_tpl: "https://www.limetorrents.org/search/all/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Lime-At", url_tpl: "https://www.limetorrents.at/search/all/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Lime-Pro", url_tpl: "https://www.limetorrents.pro/search/all/{q}/seeds/1/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "OxTorrent-CC", url_tpl: "https://www.oxtorrent.cc/recherche/{q}", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "OxTorrent-Biz", url_tpl: "https://www.oxtorrent.biz/recherche/{q}", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "1337x-WTF", url_tpl: "https://1337x.wtf/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "1337x-SO", url_tpl: "https://1337x.so/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "1337x-WS", url_tpl: "https://1337x.ws/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "1337x-Unblock", url_tpl: "https://1337x.unblockit.nz/sort-search/{q}/seeders/desc/1/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Torrentz2-CC", url_tpl: "https://torrentz2.cc/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Torrents-ME", url_tpl: "https://torrents.me/search/{q}/", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Tapochek", url_tpl: "https://tapochek.net/tracker.php?nm={q}", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Cpasbien-IO", url_tpl: "https://www.cpasbien.io/recherche/{q}.html", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "Kisssub", url_tpl: "https://www.kisssub.org/search.php?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: true },
+    SearchSite { name: "Comicat", url_tpl: "https://www.comicat.org/search.php?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: true },
+    SearchSite { name: "1Lou-Pro", url_tpl: "https://www.1lou.pro/search-{q}.htm", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: true },
+    SearchSite { name: "BTNull", url_tpl: "https://www.btnull.org/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: true },
+    SearchSite { name: "Cilixiong", url_tpl: "https://www.cilixiong.org/search?q={q}", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: true },
+    SearchSite { name: "Pirateiro", url_tpl: "https://pirateiro.com/torrents/?search={q}", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "ArchiveOrg", url_tpl: "https://archive.org/advancedsearch.php?q={q}+AND+mediatype:movies&fl[]=identifier,title&output=json&rows=20", kind: SiteKind::ArchiveOrg, wave: 3, supports_cjk: false },
+    SearchSite { name: "Torrentio-Wolfmax", url_tpl: "https://torrentio.strem.fun/providers=wolfmax4k,comando,bludv/stream/movie/{imdb}.json", kind: SiteKind::Stremio, wave: 3, supports_cjk: true },
 ];
 
 static SESSION: AsyncMutex<Option<(PathBuf, Arc<Session>)>> = AsyncMutex::const_new(None);
@@ -584,6 +612,7 @@ async fn resolve_media_metadata(kw: &str, extra_en: &str, extra_year: &str) -> V
 
     let mut title = String::new();
     let mut en_title = extra_en.trim().to_string();
+    let mut imdb_id = String::new();
     let mut year = extra_year.trim().to_string();
     let mut cover = String::new();
     let mut rating = String::new();
@@ -603,37 +632,76 @@ async fn resolve_media_metadata(kw: &str, extra_en: &str, extra_year: &str) -> V
     let imdb_slug = clean.to_lowercase().replace(' ', "_");
     let enc_imdb: String = url::form_urlencoded::byte_serialize(imdb_slug.as_bytes()).collect();
 
+    // 1. 豆瓣 Rexxar 移动端搜索接口（稳定 200，解决 web subject_suggest 403 导致中文搜片名失败）
     let douban_fut = async {
-        let url = format!("https://movie.douban.com/j/subject_suggest?q={}", enc_q);
+        let url = format!("https://m.douban.com/rexxar/api/v2/search?q={}&type=movie", enc_q);
         let opts = http::Opts {
-            headers: vec![("Referer".into(), "https://movie.douban.com/".into())],
-            timeout_secs: 2,
+            headers: vec![
+                ("Referer".into(), "https://m.douban.com/".into()),
+                ("User-Agent".into(), "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into()),
+            ],
+            timeout_secs: 3,
             ..Default::default()
         };
-        let arr = http::fetch_json(&url, &opts).await.ok()?.as_array()?.clone();
-        let q_norm = names::normalize_name(&clean, false);
-        let item = arr
-            .iter()
-            .find(|it| names::normalize_name(it["title"].as_str().unwrap_or(""), false) == q_norm)
-            .or_else(|| arr.first())?
-            .clone();
+        let v = http::fetch_json(&url, &opts).await.ok()?;
+        let items = v["subjects"]["items"].as_array().or_else(|| v["contents"]["items"].as_array())?;
+        let mut best_target: Option<Value> = None;
+        for entry in items {
+            let t = &entry["target"];
+            if t.is_object() && !sv(&t["id"]).is_empty() {
+                let tn = names::normalize_name(&sv(&t["title"]), false);
+                let qn = names::normalize_name(&clean, false);
+                if tn == qn || best_target.is_none() {
+                    best_target = Some(t.clone());
+                    if tn == qn { break; }
+                }
+            }
+        }
+        let item = best_target?;
         let sid = sv(&item["id"]);
         let mut detail = Value::Null;
         if !sid.is_empty() {
             let d_url = format!("https://m.douban.com/rexxar/api/v2/subject/{}", sid);
-            let d_opts = http::Opts {
-                headers: vec![
-                    ("Referer".into(), "https://m.douban.com/".into()),
-                    ("User-Agent".into(), "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into()),
-                ],
-                timeout_secs: 2,
-                ..Default::default()
-            };
-            if let Ok(dv) = http::fetch_json(&d_url, &d_opts).await {
+            if let Ok(dv) = http::fetch_json(&d_url, &opts).await {
                 detail = dv;
             }
         }
         Some((item, detail))
+    };
+
+    // 2. Wikidata 实体检索：直接把中文片名映射为英文官方名 + IMDb ID (P345)
+    let wikidata_fut = async {
+        let url = format!(
+            "https://www.wikidata.org/w/api.php?action=wbsearchentities&search={}&language=zh&format=json&limit=4",
+            enc_q
+        );
+        let opts = http::Opts { timeout_secs: 3, ..Default::default() };
+        let v = http::fetch_json(&url, &opts).await.ok()?;
+        let arr = v["search"].as_array()?;
+        let ids: Vec<String> = arr.iter().filter_map(|x| x["id"].as_str().map(|s| s.to_string())).collect();
+        if ids.is_empty() { return None; }
+        let e_url = format!(
+            "https://www.wikidata.org/w/api.php?action=wbgetentities&ids={}&props=labels|claims&languages=en|zh&format=json",
+            ids.join("|")
+        );
+        let ev = http::fetch_json(&e_url, &opts).await.ok()?;
+        let ents = ev["entities"].as_object()?;
+        for id in ids {
+            if let Some(ent) = ents.get(&id) {
+                let imdb = ent["claims"]["P345"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|c| c["mainsnak"]["datavalue"]["value"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let en_lbl = ent["labels"]["en"]["value"].as_str().unwrap_or("").to_string();
+                let zh_lbl = ent["labels"]["zh"]["value"].as_str().unwrap_or("").to_string();
+                if !imdb.is_empty() || !en_lbl.is_empty() {
+                    return Some((zh_lbl, en_lbl, imdb));
+                }
+            }
+        }
+        None
     };
 
     let itunes_fut = async {
@@ -651,21 +719,36 @@ async fn resolve_media_metadata(kw: &str, extra_en: &str, extra_year: &str) -> V
         v["d"].as_array()?.first().cloned()
     };
 
-    let (db_res, it_res, im_res) = tokio::join!(douban_fut, itunes_fut, imdb_fut);
+    let (db_res, wd_res, it_res, im_res) = tokio::join!(douban_fut, wikidata_fut, itunes_fut, imdb_fut);
+
+    if let Some((wd_zh, wd_en, wd_imdb)) = wd_res {
+        if title.is_empty() && !wd_zh.is_empty() { title = wd_zh; }
+        if en_title.is_empty() && !wd_en.is_empty() { en_title = wd_en; }
+        if imdb_id.is_empty() && !wd_imdb.is_empty() { imdb_id = wd_imdb; }
+    }
 
     if let Some((item, detail)) = db_res {
         let t = sv(&item["title"]);
         if !t.is_empty() { title = t; }
-        let sub = sv(&item["sub_title"]);
+        let sub = sv(&item["card_subtitle"]);
         if en_title.is_empty() && !sub.is_empty() && !has_cjk(&sub) {
             en_title = sub;
         }
         let yr = sv(&item["year"]);
         if year.is_empty() && yr.len() == 4 { year = yr; }
-        let img = sv(&item["img"]);
+        let img = sv(&item["cover_url"]);
         if !img.is_empty() { cover = douban::poster(&img); }
 
         if detail.is_object() {
+            if en_title.is_empty() {
+                let aka = detail["aka"].as_array().and_then(|a| a.iter().find_map(|x| {
+                    let s = x.as_str().unwrap_or("");
+                    (!s.is_empty() && !has_cjk(s)).then(|| s.to_string())
+                }));
+                if let Some(a) = aka { en_title = a; }
+                let orig = sv(&detail["original_title"]);
+                if en_title.is_empty() && !orig.is_empty() && !has_cjk(&orig) { en_title = orig; }
+            }
             if let Some(r) = detail["rating"]["value"].as_f64() {
                 if r > 0.0 { rating = format!("{:.1}", r); }
             }
@@ -713,6 +796,10 @@ async fn resolve_media_metadata(kw: &str, extra_en: &str, extra_year: &str) -> V
     }
 
     if let Some(im) = im_res {
+        if imdb_id.is_empty() {
+            let iid = sv(&im["id"]);
+            if iid.starts_with("tt") { imdb_id = iid; }
+        }
         if en_title.is_empty() {
             let l = sv(&im["l"]);
             if !l.is_empty() { en_title = l; }
@@ -736,6 +823,7 @@ async fn resolve_media_metadata(kw: &str, extra_en: &str, extra_year: &str) -> V
     let val = json!({
         "title": if title.is_empty() { clean.clone() } else { title },
         "enTitle": en_title,
+        "imdbId": imdb_id,
         "year": year,
         "cover": cover,
         "rating": rating,
@@ -849,16 +937,22 @@ fn mark_site_cooldown(name: &'static str, ok: bool) {
     if ok {
         SITE_COOLDOWN.lock().remove(name);
     } else {
-        SITE_COOLDOWN.lock().insert(name, Instant::now() + Duration::from_secs(120));
+        SITE_COOLDOWN.lock().insert(name, Instant::now() + Duration::from_secs(45));
     }
 }
 
-async fn query_site(site: SearchSite, kw: &str) -> Vec<Value> {
+async fn query_site(site: SearchSite, kw: &str, imdb_id: &str) -> Vec<Value> {
     if site_in_cooldown(site.name) {
         return vec![];
     }
+    if site.kind == SiteKind::Stremio && imdb_id.is_empty() {
+        return vec![];
+    }
+    if has_cjk(kw) && !site.supports_cjk {
+        return vec![];
+    }
     let enc: String = url::form_urlencoded::byte_serialize(kw.as_bytes()).collect();
-    let url = site.url_tpl.replace("{q}", &enc);
+    let url = site.url_tpl.replace("{q}", &enc).replace("{imdb}", imdb_id);
     let opts = http::Opts { timeout_secs: 3, ..Default::default() };
 
     let out = match site.kind {
@@ -890,47 +984,99 @@ async fn query_site(site: SearchSite, kw: &str) -> Vec<Value> {
                 })
                 .collect()
         }
-        SiteKind::Knaben => {
-            let body = json!({
-                "search_type": "100%",
-                "search_field": "title",
-                "query": kw,
-                "order_by": "seeders",
-                "order_direction": "desc",
-                "size": 30,
-                "hide_unsafe": true,
-                "hide_xxx": true
-            })
-            .to_string();
-            let k_opts = http::Opts {
+        SiteKind::BangumiMoe => {
+            let body = json!({ "query": kw, "limit": 20 });
+            let p_opts = http::Opts {
                 headers: vec![("Content-Type".into(), "application/json".into())],
                 timeout_secs: 3,
-                post_body: Some(body),
+                post_body: Some(body.to_string()),
             };
-            let Ok(v) = http::fetch_json(&url, &k_opts).await else {
+            let Ok(v) = http::fetch_json(&url, &p_opts).await else {
                 mark_site_cooldown(site.name, false);
                 return vec![];
             };
             mark_site_cooldown(site.name, true);
-            let Some(hits) = v["hits"].as_array() else { return vec![]; };
-            hits.iter()
+            let Some(arr) = v["torrents"].as_array() else { return vec![]; };
+            arr.iter()
                 .filter_map(|it| {
                     let title = sv(&it["title"]);
-                    let hash = sv(&it["hash"]).to_lowercase();
-                    let mag = sv(&it["magnetUrl"]);
-                    if title.is_empty() || (hash.len() != 40 && !mag.starts_with("magnet:?")) {
+                    let mag = sv(&it["magnet"]);
+                    let hash = extract_btih(&mag);
+                    if title.is_empty() || hash.is_empty() {
                         return None;
                     }
-                    let size_bytes = it["bytes"].as_u64().unwrap_or(0);
-                    let final_mag = if mag.starts_with("magnet:?") { mag } else { build_magnet(&hash, &title) };
                     Some(json!({
                         "title": title,
-                        "hash": if hash.len() == 40 { hash } else { extract_btih(&final_mag) },
-                        "magnet": final_mag,
-                        "sizeBytes": size_bytes,
-                        "size": format_size(size_bytes),
-                        "seeders": it["seeders"].as_u64().unwrap_or(0),
-                        "leechers": it["peers"].as_u64().unwrap_or(0),
+                        "hash": hash,
+                        "magnet": mag,
+                        "sizeBytes": 0,
+                        "size": sv(&it["size"]),
+                        "seeders": 10,
+                        "leechers": 0,
+                        "source": site.name
+                    }))
+                })
+                .collect()
+        }
+        SiteKind::Stremio => {
+            let Ok(v) = http::fetch_json(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let Some(arr) = v["streams"].as_array() else { return vec![]; };
+            arr.iter()
+                .filter_map(|it| {
+                    let hash = sv(&it["infoHash"]).to_lowercase();
+                    if hash.len() != 40 {
+                        return None;
+                    }
+                    let raw_title = sv(&it["title"]);
+                    let raw_name = sv(&it["name"]);
+                    let title = raw_title.lines().next().unwrap_or(&raw_name).trim().to_string();
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let size_str = RE_SIZE_STR
+                        .find(&raw_title)
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_else(|| "未知大小".into());
+                    Some(json!({
+                        "title": title,
+                        "hash": hash,
+                        "magnet": build_magnet(&hash, &title),
+                        "sizeBytes": 0,
+                        "size": size_str,
+                        "seeders": 12,
+                        "leechers": 0,
+                        "exactImdb": true,
+                        "source": site.name
+                    }))
+                })
+                .collect()
+        }
+        SiteKind::ArchiveOrg => {
+            let Ok(v) = http::fetch_json(&url, &opts).await else {
+                mark_site_cooldown(site.name, false);
+                return vec![];
+            };
+            mark_site_cooldown(site.name, true);
+            let Some(arr) = v["response"]["docs"].as_array() else { return vec![]; };
+            arr.iter()
+                .filter_map(|it| {
+                    let id = sv(&it["identifier"]);
+                    let title = sv(&it["title"]);
+                    if id.is_empty() || title.is_empty() {
+                        return None;
+                    }
+                    Some(json!({
+                        "title": title,
+                        "hash": "",
+                        "magnet": format!("https://archive.org/download/{}/{}_archive.torrent", id, id),
+                        "sizeBytes": 0,
+                        "size": "Archive.org",
+                        "seeders": 5,
+                        "leechers": 0,
                         "source": site.name
                     }))
                 })
@@ -974,36 +1120,6 @@ async fn query_site(site: SearchSite, kw: &str) -> Vec<Value> {
                 }
             }
             items
-        }
-        SiteKind::Solid => {
-            let Ok(v) = http::fetch_json(&url, &opts).await else {
-                mark_site_cooldown(site.name, false);
-                return vec![];
-            };
-            mark_site_cooldown(site.name, true);
-            let Some(arr) = v["results"].as_array() else { return vec![]; };
-            arr.iter()
-                .filter_map(|it| {
-                    let title = sv(&it["title"]);
-                    let magnet = sv(&it["magnet"]);
-                    let hash = sv(&it["infohash"]).to_lowercase();
-                    if title.is_empty() || (magnet.is_empty() && hash.len() != 40) {
-                        return None;
-                    }
-                    let size_bytes = it["size"].as_u64().unwrap_or(0);
-                    let mag = if magnet.is_empty() { build_magnet(&hash, &title) } else { magnet };
-                    Some(json!({
-                        "title": title,
-                        "hash": hash,
-                        "magnet": mag,
-                        "sizeBytes": size_bytes,
-                        "size": format_size(size_bytes),
-                        "seeders": it["swarm"]["seeders"].as_u64().unwrap_or(0),
-                        "leechers": it["swarm"]["leechers"].as_u64().unwrap_or(0),
-                        "source": site.name
-                    }))
-                })
-                .collect()
         }
         SiteKind::TorrentsCsv => {
             let Ok(v) = http::fetch_json(&url, &opts).await else {
@@ -1090,65 +1206,6 @@ async fn query_site(site: SearchSite, kw: &str) -> Vec<Value> {
             }
             items
         }
-        SiteKind::AnimeTosho => {
-            let Ok(v) = http::fetch_json(&url, &opts).await else {
-                mark_site_cooldown(site.name, false);
-                return vec![];
-            };
-            mark_site_cooldown(site.name, true);
-            let Some(arr) = v.as_array() else { return vec![]; };
-            arr.iter()
-                .filter_map(|it| {
-                    let title = sv(&it["title"]);
-                    let mag = sv(&it["magnet_uri"]);
-                    let hash = sv(&it["info_hash"]).to_lowercase();
-                    if title.is_empty() || (hash.len() != 40 && !mag.starts_with("magnet:?")) {
-                        return None;
-                    }
-                    let size_bytes = it["total_size"].as_u64().unwrap_or(0);
-                    let final_mag = if mag.starts_with("magnet:?") { mag } else { build_magnet(&hash, &title) };
-                    Some(json!({
-                        "title": title,
-                        "hash": if hash.len() == 40 { hash } else { extract_btih(&final_mag) },
-                        "magnet": final_mag,
-                        "sizeBytes": size_bytes,
-                        "size": format_size(size_bytes),
-                        "seeders": it["seeders"].as_u64().unwrap_or(1),
-                        "leechers": it["leechers"].as_u64().unwrap_or(0),
-                        "source": site.name
-                    }))
-                })
-                .collect()
-        }
-        SiteKind::Eztv => {
-            let Ok(v) = http::fetch_json(&url, &opts).await else {
-                mark_site_cooldown(site.name, false);
-                return vec![];
-            };
-            mark_site_cooldown(site.name, true);
-            let Some(arr) = v["torrents"].as_array() else { return vec![]; };
-            arr.iter()
-                .filter_map(|it| {
-                    let title = sv(&it["title"]);
-                    let mag = sv(&it["magnet_url"]);
-                    let hash = sv(&it["hash"]).to_lowercase();
-                    if title.is_empty() || !mag.starts_with("magnet:?") {
-                        return None;
-                    }
-                    let size_bytes: u64 = sv(&it["size_bytes"]).parse().unwrap_or(0);
-                    Some(json!({
-                        "title": title,
-                        "hash": hash,
-                        "magnet": mag,
-                        "sizeBytes": size_bytes,
-                        "size": format_size(size_bytes),
-                        "seeders": it["seeds"].as_u64().unwrap_or(0),
-                        "leechers": it["peers"].as_u64().unwrap_or(0),
-                        "source": site.name
-                    }))
-                })
-                .collect()
-        }
         SiteKind::HtmlMagnet => {
             let Ok(html) = http::fetch_text(&url, &opts).await else {
                 mark_site_cooldown(site.name, false);
@@ -1229,7 +1286,10 @@ fn filter_and_rank(raw: Vec<Value>, query_variants: &[String], target_year: Opti
         {
             continue;
         }
-        let score = relevance_score(&title, query_variants, target_year);
+        let mut score = relevance_score(&title, query_variants, target_year);
+        if it["exactImdb"].as_bool() == Some(true) {
+            score = score.max(92);
+        }
         if score == 0 {
             continue;
         }
@@ -1281,6 +1341,7 @@ pub async fn search(app: &tauri::AppHandle, args: &Value) -> Value {
 async fn run_wave_queries(
     sites: &[SearchSite],
     queries: &[String],
+    imdb_id: &str,
     app: Option<&tauri::AppHandle>,
     search_id: u64,
     kw: &str,
@@ -1290,19 +1351,36 @@ async fn run_wave_queries(
     all_raw: &mut Vec<Value>,
     total_budget_ms: u64,
 ) {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Value>>(32);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Value>>(64);
     let mut total_tasks = 0usize;
     for site in sites {
         if site_in_cooldown(site.name) {
             continue;
         }
-        for q in queries {
+        if site.kind == SiteKind::Stremio {
+            if imdb_id.is_empty() { continue; }
             let s = *site;
-            let qc = q.clone();
+            let qc = queries.first().cloned().unwrap_or_default();
+            let ic = imdb_id.to_string();
             let tx_c = tx.clone();
             total_tasks += 1;
             tokio::spawn(async move {
-                let res = query_site(s, &qc).await;
+                let res = query_site(s, &qc, &ic).await;
+                let _ = tx_c.send(res).await;
+            });
+            continue;
+        }
+        for q in queries {
+            if has_cjk(q) && !site.supports_cjk {
+                continue;
+            }
+            let s = *site;
+            let qc = q.clone();
+            let ic = imdb_id.to_string();
+            let tx_c = tx.clone();
+            total_tasks += 1;
+            tokio::spawn(async move {
+                let res = query_site(s, &qc, &ic).await;
                 let _ = tx_c.send(res).await;
             });
         }
@@ -1379,6 +1457,7 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
     let media_info = resolve_media_metadata(&kw, &extra_en, &extra_year).await;
     let std_cn = sv(&media_info["title"]);
     let std_en = sv(&media_info["enTitle"]);
+    let imdb_id = sv(&media_info["imdbId"]);
     let yr_str = sv(&media_info["year"]);
     let target_year = (!yr_str.is_empty()).then_some(yr_str);
 
@@ -1395,17 +1474,13 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
         }
     }
 
-    let primary_q = if !std_en.is_empty() {
-        sanitize_query(&std_en)
-    } else if !std_cn.is_empty() {
-        std_cn.clone()
-    } else {
-        kw.clone()
-    };
-
-    let mut wave1_queries = vec![primary_q.clone()];
-    if primary_q != kw && !has_cjk(&kw) {
-        wave1_queries.push(kw.clone());
+    let mut wave1_queries = vec![kw.clone()];
+    let en_clean = sanitize_query(&std_en);
+    if !en_clean.is_empty() && !wave1_queries.iter().any(|x| x.eq_ignore_ascii_case(&en_clean)) {
+        wave1_queries.push(en_clean.clone());
+    }
+    if !std_cn.is_empty() && !wave1_queries.iter().any(|x| x.eq_ignore_ascii_case(&std_cn)) {
+        wave1_queries.push(std_cn.clone());
     }
 
     let mut all_raw: Vec<Value> = Vec::new();
@@ -1413,6 +1488,7 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
     run_wave_queries(
         &wave1_sites,
         &wave1_queries,
+        &imdb_id,
         app,
         search_id,
         &kw_raw,
@@ -1420,26 +1496,29 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
         target_year.as_deref(),
         &media_info,
         &mut all_raw,
-        3200,
+        3500,
     )
     .await;
 
     let mut items = filter_and_rank(all_raw.clone(), &query_variants, target_year.as_deref(), &media_info);
 
-    if items.len() < 10 {
-        let mut fallback_queries = split_subqueries(&primary_q);
-        if fallback_queries.is_empty() {
-            fallback_queries.push(primary_q.clone());
+    if items.len() < 12 {
+        let mut fallback_queries = wave1_queries.clone();
+        for sub in split_subqueries(if !en_clean.is_empty() { &en_clean } else { &kw }) {
+            if !fallback_queries.iter().any(|x| x.eq_ignore_ascii_case(&sub)) {
+                fallback_queries.push(sub);
+            }
         }
         let wave23_sites: Vec<SearchSite> = MAGNET_SEARCH_SITES
             .iter()
             .copied()
             .filter(|s| s.wave >= 2)
-            .take(24)
+            .take(48)
             .collect();
         run_wave_queries(
             &wave23_sites,
             &fallback_queries,
+            &imdb_id,
             app,
             search_id,
             &kw_raw,
@@ -1447,7 +1526,7 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
             target_year.as_deref(),
             &media_info,
             &mut all_raw,
-            3200,
+            3500,
         )
         .await;
         items = filter_and_rank(all_raw, &query_variants, target_year.as_deref(), &media_info);

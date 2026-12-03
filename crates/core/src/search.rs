@@ -131,18 +131,20 @@ async fn search_site(site: &config::Site, kw: &str, timeout: u64) -> Vec<Value> 
     let t0 = Instant::now();
     match cms::search(site, kw, 1, timeout).await {
         Ok(list) => {
-            let ms = t0.elapsed().as_millis() as i64;
+            let ms = t0.elapsed().as_millis() as u64;
+            config::record_site_health(&site.key, true, ms);
             list.into_iter()
                 .map(|mut v| {
                     v["siteKey"] = json!(site.key);
                     v["siteName"] = json!(site.name);
-                    v["speedMs"] = json!(ms);
+                    v["speedMs"] = json!(ms as i64);
                     v
                 })
                 .collect()
         }
         // #10：单站点搜索失败此前完全静默，用户无法区分「无结果」与「站点超时/失败」
         Err(e) => {
+            config::record_site_health(&site.key, false, t0.elapsed().as_millis() as u64);
             log::warn!("[search] 站点 {} 搜索失败: {}", site.key, e);
             vec![]
         }
@@ -164,16 +166,25 @@ async fn run_search(app: Option<&AppHandle>, keyword: &str, track: bool) -> Vec<
         return vec![];
     }
     let gen = if track { GENERATION.fetch_add(1, Ordering::SeqCst) + 1 } else { 0 };
-    let sites: Vec<_> = config::current_sites().into_iter().filter(|s| s.searchable != 0).collect();
+    let mut sites: Vec<_> = config::current_sites()
+        .into_iter()
+        .filter(|s| s.searchable != 0 && !config::is_site_in_cooldown(&s.key))
+        .collect();
+    // 按历史延迟从低到高排序；百源模式下优先并发前 64 个健康高速站点，保证秒出结果不卡顿
+    sites.sort_by_key(|s| config::site_latency_score(&s.key));
+    if sites.len() > 64 {
+        sites.truncate(64);
+    }
     let mut found: Vec<Value> = Vec::new();
     let total = sites.len();
-    // 滑动窗口并发：先回先显示，慢站点不再拖住同批的快站点；窗口大小 12
+    // 滑动窗口并发：先回先显示，慢站点不再拖住同批的快站点；窗口大小 16
     let mut pending = futures_util::stream::FuturesUnordered::new();
     let mut it = sites.iter();
-    for s in it.by_ref().take(12) {
-        pending.push(search_site(s, kw, 4));
+    for s in it.by_ref().take(16) {
+        pending.push(search_site(s, kw, 3));
     }
     let mut done = 0usize;
+    let mut last_found = 0usize;
     while let Some(list) = futures_util::StreamExt::next(&mut pending).await {
         // 每个站点完成都检查取消；返回即丢弃剩余在途请求
         if track && GENERATION.load(Ordering::SeqCst) != gen {
@@ -181,7 +192,7 @@ async fn run_search(app: Option<&AppHandle>, keyword: &str, track: bool) -> Vec<
         }
         done += 1;
         if let Some(s) = it.next() {
-            pending.push(search_site(s, kw, 4));
+            pending.push(search_site(s, kw, 3));
         }
         for v in list {
             if !config::is_adult_video(&v) {
@@ -189,8 +200,11 @@ async fn run_search(app: Option<&AppHandle>, keyword: &str, track: bool) -> Vec<
             }
         }
         if let Some(app) = app {
-            let items = build_items_for(&found, kw);
-            let _ = app.emit("search:progress", json!({ "done": done, "total": total, "found": found.len(), "items": items }));
+            if found.len() != last_found || done == total || done % 4 == 0 {
+                last_found = found.len();
+                let items = build_items_for(&found, kw);
+                let _ = app.emit("search:progress", json!({ "done": done, "total": total, "found": found.len(), "items": items }));
+            }
         }
     }
     if track && GENERATION.load(Ordering::SeqCst) != gen {

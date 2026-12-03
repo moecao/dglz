@@ -22,6 +22,7 @@ mod logx;
 mod magnet;
 mod matching;
 mod names;
+mod pan;
 mod parse;
 mod power;
 mod proxy;
@@ -47,6 +48,20 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
         "config:load" => Ok(config::ipc_load(&args).await),
         "config:mirrors" => Ok(config::ipc_mirrors()),
         "sites:list" => Ok(config::ipc_sites()),
+        "sources:list" => Ok(config::ipc_sources_list()),
+        "sources:save" => Ok(config::ipc_sources_save(&args).await),
+        "sources:probe" => Ok(config::ipc_sources_probe(&args).await),
+        "sources:cache-all" => Ok(config::ipc_sources_cache_all(&args).await),
+        "sources:pick-dir" => {
+            use tauri_plugin_dialog::DialogExt;
+            let p = app.dialog().file().set_title("选择本地 TVBox 源目录").blocking_pick_folder();
+            Ok(p.map(|f| json!(f.to_string())).unwrap_or(Value::Null))
+        }
+        "pan:cookies-get" => Ok(config::ipc_pan_cookies_get()),
+        "pan:cookies-set" => Ok(config::ipc_pan_cookies_set(&args)),
+        "pan:list" => Ok(pan::ipc_list(&args).await),
+        "pan:search" => Ok(pan::ipc_search(&args).await),
+        "pan:probe" => Ok(pan::ipc_probe_with_cookie(&args).await),
         "cms:home" => Ok(cms::ipc_home(&args).await),
         "cms:list" => Ok(cms::ipc_list(&args).await),
         "aggregate:home" => Ok(aggregate::ipc_home().await),
@@ -119,6 +134,7 @@ pub fn init_all(app: tauri::AppHandle, dir: PathBuf) {
     proxy::start();
     sync::start(&app);
     magnet::warm_up();
+    config::start_idle_source_caching();
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     gst_preflight(app);
 }

@@ -22,6 +22,7 @@
       </div>
       <nav class="tabs">
         <button class="tab active" data-page="home">首页</button>
+        <button class="tab" data-page="pan">网盘聚合</button>
         <button class="tab" data-page="live">直播</button>
         <button class="tab" data-page="library">收藏</button>
         <button class="tab" data-page="downloads">下载</button>
@@ -210,6 +211,59 @@
           </div>
 
           <div class="settings-card">
+            <h3>TVBox 多源管理与本地缓存（支持百源流畅并发）</h3>
+            <p class="muted small">已整合饭太硬导航与 GitHub 精选可用源，支持远程 URL、本地 JSON 文件或本地目录格式。</p>
+            <div class="custom-row" style="margin-top:8px">
+              <input id="new-source-name" class="text-input" style="max-width:150px" type="text" placeholder="源名称（可选）" />
+              <input id="new-source-url" class="text-input" type="text" placeholder="https://... 或本地 .json / 目录路径" />
+              <button id="pick-source-file" class="btn ghost small-btn" type="button">选文件</button>
+              <button id="pick-source-dir" class="btn ghost small-btn" type="button">选目录</button>
+              <button id="add-source-btn" class="btn primary small-btn" type="button">添加源</button>
+            </div>
+            <div class="settings-cache-row" style="margin-top:10px">
+              <div class="settings-cache-info">
+                <b>本地源缓存目录</b>
+                <div id="settings-sources-cache-dir" class="settings-cache-path">-</div>
+              </div>
+              <div class="btn-row" style="gap:6px">
+                <button id="copy-sources-cache-dir" class="btn ghost small-btn" type="button">复制目录</button>
+                <button id="cache-all-sources-btn" class="btn primary small-btn" type="button">一键缓存到本地</button>
+              </div>
+            </div>
+            <label class="switch-row" style="margin-top:8px">
+              <span>空闲时间自动缓存已启用源到本地（启动秒开不走网络）</span>
+              <input id="set-idle-cache" type="checkbox" class="switch" checked />
+            </label>
+            <div class="btn-row" style="margin:8px 0;flex-wrap:wrap">
+              <button id="src-select-all" class="btn ghost small-btn" type="button">全选</button>
+              <button id="src-select-none" class="btn ghost small-btn" type="button">全不选</button>
+              <button id="src-batch-enable" class="btn primary small-btn" type="button">批量开启选中</button>
+              <button id="src-batch-disable" class="btn ghost small-btn" type="button">批量关闭选中</button>
+              <button id="src-probe-all" class="btn ghost small-btn" type="button">批量检测可用性</button>
+            </div>
+            <div id="tvbox-sources-list" class="tvbox-source-list"></div>
+          </div>
+
+          <div class="settings-card">
+            <h3>各大网盘 Cookies 配置</h3>
+            <p class="muted small">填入对应网盘 Cookie（用于网盘聚合解析与高画质播放，仅保存在本机）。</p>
+            <div id="pan-cookies-grid" class="pan-cookie-grid">
+              <div class="pan-cookie-row"><label>夸克网盘</label><input class="text-input pan-cookie-input" data-pan="quark" type="text" placeholder="夸克 Cookie (__puus=...)" /></div>
+              <div class="pan-cookie-row"><label>阿里云盘</label><input class="text-input pan-cookie-input" data-pan="aliyun" type="text" placeholder="阿里云盘 Cookie / refresh_token" /></div>
+              <div class="pan-cookie-row"><label>UC 网盘</label><input class="text-input pan-cookie-input" data-pan="uc" type="text" placeholder="UC 网盘 Cookie" /></div>
+              <div class="pan-cookie-row"><label>百度网盘</label><input class="text-input pan-cookie-input" data-pan="baidu" type="text" placeholder="百度网盘 Cookie (BDUSS=...)" /></div>
+              <div class="pan-cookie-row"><label>115 网盘</label><input class="text-input pan-cookie-input" data-pan="pan115" type="text" placeholder="115 网盘 Cookie (UID=...; CID=...)" /></div>
+              <div class="pan-cookie-row"><label>迅雷云盘</label><input class="text-input pan-cookie-input" data-pan="thunder" type="text" placeholder="迅雷云盘 Cookie" /></div>
+              <div class="pan-cookie-row"><label>天翼云盘</label><input class="text-input pan-cookie-input" data-pan="tianyi" type="text" placeholder="天翼云盘 Cookie" /></div>
+              <div class="pan-cookie-row"><label>PikPak</label><input class="text-input pan-cookie-input" data-pan="pikpak" type="text" placeholder="PikPak Cookie / Token" /></div>
+              <div class="pan-cookie-row"><label>移动云盘</label><input class="text-input pan-cookie-input" data-pan="pan139" type="text" placeholder="移动云盘 Cookie" /></div>
+            </div>
+            <div class="btn-row" style="margin-top:10px">
+              <button id="save-pan-cookies" class="btn primary small-btn" type="button">保存网盘 Cookies</button>
+            </div>
+          </div>
+
+          <div class="settings-card">
             <h3>配置源</h3>
             <label class="radio-row">
               <input type="radio" name="config-mode" value="mirror" />
@@ -320,6 +374,40 @@
             <h3>关于</h3>
             <p class="muted small">四叶草TV 终极版本1.0 · <span id="version-text"></span></p>
             <p class="muted small">本站不内置、不分发任何影视内容，接口均来自用户自行填写或公开的第三方站点。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="page-pan" class="page">
+        <div class="page-pad">
+          <div class="section-head page-head">
+            <div>
+              <h1>网盘聚合</h1>
+              <span id="pan-summary" class="muted">聚合夸克 / 阿里 / UC / 百度 / 115 / 迅雷 / 天翼 / PikPak 资源</span>
+            </div>
+            <div class="btn-row" style="gap:8px;flex-wrap:wrap">
+              <input id="pan-search-input" class="text-input" style="width:220px" type="search" placeholder="搜索网盘影视资源…" />
+              <button id="pan-search-btn" class="btn primary small-btn" type="button">搜索网盘</button>
+              <button id="pan-refresh-btn" class="btn ghost small-btn" type="button">刷新</button>
+            </div>
+          </div>
+          <div id="pan-provider-chips" class="chips" style="margin-bottom:10px">
+            <button class="chip active" data-pan="all">全部网盘</button>
+            <button class="chip" data-pan="quark">夸克网盘</button>
+            <button class="chip" data-pan="aliyun">阿里云盘</button>
+            <button class="chip" data-pan="uc">UC网盘</button>
+            <button class="chip" data-pan="baidu">百度网盘</button>
+            <button class="chip" data-pan="pan115">115网盘</button>
+            <button class="chip" data-pan="thunder">迅雷云盘</button>
+            <button class="chip" data-pan="tianyi">天翼云盘</button>
+            <button class="chip" data-pan="pikpak">PikPak</button>
+            <button class="chip" data-pan="pan139">移动云盘</button>
+          </div>
+          <div id="pan-sites-bar" class="pan-sites-bar"></div>
+          <div id="pan-grid" class="grid"></div>
+          <div id="pan-empty" class="empty hidden">
+            <div class="empty-icon">空</div>
+            <p>暂无匹配的网盘资源，可在设置中开启更多 TVBox 源或搜索片名</p>
           </div>
         </div>
       </section>

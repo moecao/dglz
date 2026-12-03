@@ -66,7 +66,61 @@ pub fn adult_text_hit(text: &str) -> bool {
 }
 
 static CONFIG: Lazy<Mutex<Option<Value>>> = Lazy::new(|| Mutex::new(None));
+static RAW_SITES: Lazy<Mutex<Vec<Value>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static LABEL: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
+
+#[derive(Clone, Debug, Default)]
+pub struct SiteHealth {
+    pub latency_ema_ms: u64,
+    pub ok_count: u32,
+    pub fail_count: u32,
+    pub consecutive_fails: u32,
+    pub cooldown_until: Option<Instant>,
+}
+
+static SITE_HEALTH: Lazy<Mutex<std::collections::HashMap<String, SiteHealth>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub fn record_site_health(key: &str, ok: bool, latency_ms: u64) {
+    let mut map = SITE_HEALTH.lock();
+    let h = map.entry(key.to_string()).or_default();
+    if ok {
+        h.ok_count = h.ok_count.saturating_add(1);
+        h.consecutive_fails = 0;
+        h.cooldown_until = None;
+        h.latency_ema_ms = if h.latency_ema_ms == 0 {
+            latency_ms.max(1)
+        } else {
+            (h.latency_ema_ms * 7 + latency_ms.max(1) * 3) / 10
+        };
+    } else {
+        h.fail_count = h.fail_count.saturating_add(1);
+        h.consecutive_fails = h.consecutive_fails.saturating_add(1);
+        if h.consecutive_fails >= 2 {
+            let secs = (30u64 * (1u64 << (h.consecutive_fails - 2).min(3))).min(240);
+            h.cooldown_until = Some(Instant::now() + std::time::Duration::from_secs(secs));
+        }
+    }
+}
+
+pub fn is_site_in_cooldown(key: &str) -> bool {
+    let map = SITE_HEALTH.lock();
+    if let Some(h) = map.get(key) {
+        if let Some(until) = h.cooldown_until {
+            return Instant::now() < until;
+        }
+    }
+    false
+}
+
+pub fn site_latency_score(key: &str) -> u64 {
+    let map = SITE_HEALTH.lock();
+    map.get(key).map(|h| if h.latency_ema_ms == 0 { 800 } else { h.latency_ema_ms }).unwrap_or(800)
+}
+
+pub fn raw_sites_snapshot() -> Vec<Value> {
+    RAW_SITES.lock().clone()
+}
 
 #[derive(Clone, Debug)]
 pub struct Site {
@@ -291,6 +345,8 @@ pub fn parses() -> Vec<Value> {
 }
 
 fn set_config(cfg: Value, label: &str) {
+    let raw = cfg["sites"].as_array().cloned().unwrap_or_default();
+    *RAW_SITES.lock() = raw;
     *CONFIG.lock() = Some(cfg);
     *LABEL.lock() = label.to_string();
     let apis: Vec<String> = current_sites().into_iter().map(|s| s.api).collect();
@@ -311,17 +367,56 @@ pub fn ensure_config_loaded() -> bool {
     false
 }
 
+fn read_local_dir_merged(dir: &std::path::Path) -> Result<String, String> {
+    let mut sites: Vec<Value> = Vec::new();
+    let mut parses: Vec<Value> = Vec::new();
+    let mut lives: Vec<Value> = Vec::new();
+    let mut seen_apis: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("读取本地源目录失败: {}", e))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() { continue; }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if ext != "json" && ext != "txt" { continue; }
+        if let Ok(bytes) = std::fs::read(&p) {
+            let txt = http::decode_body(&bytes, "");
+            if let Some(cfg) = parse_config_text(&txt) {
+                if let Some(arr) = cfg["sites"].as_array() {
+                    for s in arr {
+                        let api = js_str(&s["api"]);
+                        let key = js_str(&s["key"]);
+                        let dedup = if !api.is_empty() { api } else { key };
+                        if dedup.is_empty() || seen_apis.insert(dedup) {
+                            sites.push(s.clone());
+                        }
+                    }
+                }
+                if let Some(arr) = cfg["parses"].as_array() { parses.extend(arr.iter().cloned()); }
+                if let Some(arr) = cfg["lives"].as_array() { lives.extend(arr.iter().cloned()); }
+            }
+        }
+    }
+    if sites.is_empty() {
+        return Err("本地目录中未找到有效的 TVBox JSON 配置".into());
+    }
+    Ok(json!({ "sites": sites, "parses": parses, "lives": lives }).to_string())
+}
+
 async fn fetch_source(url: &str, timeout: u64) -> Result<String, String> {
     if url.starts_with("http://") || url.starts_with("https://") {
         http::fetch_text(url, &http::Opts { timeout_secs: timeout, ..Default::default() }).await
     } else {
-        // #6：本地配置文件读取加体积上限，避免畸形大文件撑爆内存
-        let path = local_path(url);
-        let meta = std::fs::metadata(&path).map_err(|e| format!("读取本地文件失败: {}", e))?;
+        // #6：本地配置文件/目录读取加体积上限，避免畸形大文件撑爆内存
+        let path_str = local_path(url);
+        let path = std::path::Path::new(&path_str);
+        let meta = std::fs::metadata(path).map_err(|e| format!("读取本地文件失败: {}", e))?;
+        if meta.is_dir() {
+            return read_local_dir_merged(path);
+        }
         if meta.len() > crate::http::MAX_BODY as u64 {
             return Err(format!("本地配置文件过大（{} 字节）", meta.len()));
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("读取本地文件失败: {}", e))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("读取本地文件失败: {}", e))?;
         Ok(http::decode_body(&bytes, ""))
     }
 }
@@ -436,6 +531,14 @@ async fn load_config_inner(force: bool, exact_url: Option<String>, fallback: boo
         };
     }
 
+    // 多源合并（优先本地缓存 0ms 启动，自动聚合所有已勾选 TVBox 源）
+    if !fallback {
+        let merged = apply_enabled_sources_merged().await;
+        if merged["ok"] == json!(true) {
+            return merged;
+        }
+    }
+
     // 自动：从上次成功的镜像开始轮换，至少 3 个可用站点才算合格
     const MIN_USABLE_SITES: usize = 3;
     // mirrorIndex 的上下限收口已经统一收进 state::sanitize_preferences（落盘前做一次），
@@ -525,9 +628,426 @@ pub fn ipc_sites() -> Value {
     Value::Array(
         current_sites()
             .iter()
-            .map(|s| json!({ "key": s.key, "name": s.name, "title": s.title, "searchable": s.searchable }))
+            .map(|s| json!({
+                "key": s.key,
+                "name": s.name,
+                "title": s.title,
+                "searchable": s.searchable,
+                "latencyMs": site_latency_score(&s.key),
+                "cooldown": is_site_in_cooldown(&s.key),
+            }))
             .collect(),
     )
+}
+
+// ------------------------------------------------------------ 多源管理、本地缓存与百源合并
+
+const BUILTIN_TVBOX_SOURCES: [(&str, &str, &str, &str, bool); 20] = [
+    ("fty_main", "饭太硬 · 主源", "http://www.饭太硬.cc/tv", "饭太硬导航", true),
+    ("fty_jsfj", "饭太硬 · 江苏福建专用", "https://cdn09022024.gitlink.org.cn/api/v1/repos/xxooo/in/raw/in.bmp", "饭太硬导航", true),
+    ("fty_bak", "饭太硬 · 备用", "http://fty.xxooo.cf/tv", "饭太硬导航", false),
+    ("fty_wex", "王二小放牛娃", "http://tvbox.xn--4kq62z5rby2qupq9ub.top/", "饭太硬导航", true),
+    ("fty_qiaoji", "巧技", "http://cdn.qiaoji8.com/tvbox.json", "饭太硬导航", false),
+    ("fty_nanfeng", "南风 (gh-proxy)", "https://gh-proxy.net/https://raw.githubusercontent.com/yoursmile66/TVBox/refs/heads/main/XC.json", "饭太硬导航", false),
+    ("gh_subhub_gcore", "SubHub 聚合206站 (gcore)", "https://gcore.jsdelivr.net/gh/SakuraByteCore/subHub@main/tvbox.json", "GitHub精选", true),
+    ("gh_subhub_fastly", "SubHub 聚合206站 (fastly)", "https://fastly.jsdelivr.net/gh/SakuraByteCore/subHub@main/tvbox.json", "GitHub精选", false),
+    ("gh_subhub_pages", "SubHub 聚合 (GitHub Pages)", "https://sakurabytecore.github.io/subHub/tvbox.json", "GitHub精选", false),
+    ("gh_qist_jsm", "qist / tvbox (jsm)", "https://ghfast.top/https://raw.githubusercontent.com/qist/tvbox/master/jsm.json", "GitHub精选", true),
+    ("gh_qist_wyfc", "qist / wyfc 镜像", "https://qist.wyfc.qzz.io/jsm.json", "GitHub精选", false),
+    ("gh_jinenge", "jinenge / tvbox", "https://jinenge.us.kg/app/tvbox/tvbox.json", "GitHub精选", true),
+    ("gh_hkuc_meow", "hkuc / anaer_meow", "https://ghfast.top/https://raw.githubusercontent.com/hkuc/tvbox-config/main/tv/0/anaer_meow.json", "GitHub精选", true),
+    ("gh_liu673cn", "liu673cn / box", "https://ghfast.top/https://raw.githubusercontent.com/liu673cn/box/main/m.json", "GitHub精选", true),
+    ("gh_xyq", "xyq / XYQTVBox", "https://ghfast.top/https://raw.githubusercontent.com/xyq254245/xyqonlinerule/main/XYQTVBox.json", "GitHub精选", true),
+    ("gh_yoursmile", "yoursmile66 / 南风XC", "https://ghfast.top/https://raw.githubusercontent.com/yoursmile66/TVBox/main/XC.json", "GitHub精选", false),
+    ("gh_franksun", "franksun1211 / TVBOX", "https://ghfast.top/https://raw.githubusercontent.com/franksun1211/TVBOX/main/box.json", "GitHub精选", true),
+    ("gh_pkujf", "pkujf / TVBOX 0825", "https://ghfast.top/https://raw.githubusercontent.com/pkujf/TVBOX/main/0825.json", "GitHub精选", true),
+    ("gh_ahhfzwl", "ahhfzwl / TVBox", "https://ghfast.top/https://raw.githubusercontent.com/ahhfzwl/TVBox/master/api.json", "GitHub精选", false),
+    ("gh_fongmi", "FongMi / CatVodSpider", "https://ghfast.top/https://raw.githubusercontent.com/FongMi/CatVodSpider/main/json/config.json", "GitHub精选", false),
+];
+
+fn source_hash_key(url: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in url.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn source_cache_path(url: &str) -> std::path::PathBuf {
+    state::cache_sources_dir().join(format!("{}.json", source_hash_key(url)))
+}
+
+fn read_source_disk_cache(url: &str) -> Option<(String, u64)> {
+    let p = source_cache_path(url);
+    let raw = std::fs::read_to_string(&p).ok()?;
+    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+        if let Some(txt) = v["rawText"].as_str() {
+            let ts = v["fetchedAt"].as_u64().unwrap_or(0);
+            return Some((txt.to_string(), ts));
+        }
+    }
+    Some((raw, 0))
+}
+
+fn write_source_disk_cache(url: &str, name: &str, raw_text: &str, latency_ms: u64) {
+    let dir = state::cache_sources_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = json!({
+        "url": url,
+        "name": name,
+        "fetchedAt": now,
+        "latencyMs": latency_ms,
+        "rawText": decode_image_config(raw_text),
+    });
+    let _ = std::fs::write(source_cache_path(url), payload.to_string());
+}
+
+fn ensure_tvbox_sources_initialized() -> Vec<Value> {
+    let prefs = state::snapshot()["preferences"].clone();
+    let existing = prefs["tvboxSources"].as_array().cloned().unwrap_or_default();
+    let mut out = existing.clone();
+    let mut seen_urls: std::collections::HashSet<String> = out
+        .iter()
+        .filter_map(|s| s["url"].as_str().map(|u| u.trim().to_string()))
+        .collect();
+    let mut changed = false;
+    for (id, name, url, group, default_enabled) in BUILTIN_TVBOX_SOURCES.iter() {
+        if !seen_urls.contains(*url) {
+            seen_urls.insert(url.to_string());
+            out.push(json!({
+                "id": id,
+                "name": name,
+                "url": url,
+                "group": group,
+                "enabled": default_enabled,
+                "builtin": true,
+                "lastStatus": if source_cache_path(url).exists() { "已缓存" } else { "未检测" },
+                "lastLatencyMs": 0,
+                "siteCount": 0,
+                "cached": source_cache_path(url).exists(),
+            }));
+            changed = true;
+        }
+    }
+    for item in &mut out {
+        if let Some(u) = item["url"].as_str() {
+            item["cached"] = json!(source_cache_path(u).exists());
+        }
+    }
+    if changed || existing.is_empty() {
+        state::save(&json!({ "preferences": { "tvboxSources": out } }));
+    }
+    out
+}
+
+pub fn ipc_sources_list() -> Value {
+    let sources = ensure_tvbox_sources_initialized();
+    let prefs = state::snapshot()["preferences"].clone();
+    let idle = prefs["idleCacheEnabled"].as_bool().unwrap_or(true);
+    let dir = state::cache_sources_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    json!({
+        "ok": true,
+        "sources": sources,
+        "cacheDir": dir.to_string_lossy(),
+        "idleCacheEnabled": idle,
+    })
+}
+
+pub async fn ipc_sources_save(args: &Value) -> Value {
+    let mut list = ensure_tvbox_sources_initialized();
+    let action = args["action"].as_str().unwrap_or("");
+    match action {
+        "add" => {
+            let url = args["url"].as_str().unwrap_or("").trim().to_string();
+            let name = args["name"].as_str().unwrap_or("").trim().to_string();
+            if url.is_empty() {
+                return json!({ "ok": false, "error": "请输入配置地址或本地路径" });
+            }
+            let display = if name.is_empty() {
+                if url.starts_with("http") {
+                    url.split('/').last().unwrap_or("自定义源").to_string()
+                } else {
+                    std::path::Path::new(&local_path(&url))
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("本地源")
+                        .to_string()
+                }
+            } else {
+                name
+            };
+            if let Some(item) = list.iter_mut().find(|s| s["url"].as_str() == Some(url.as_str())) {
+                item["name"] = json!(display);
+                item["enabled"] = json!(true);
+            } else {
+                let id = format!("custom_{}", source_hash_key(&url));
+                list.insert(0, json!({
+                    "id": id,
+                    "name": display,
+                    "url": url,
+                    "group": if url.starts_with("http") { "自定义网络源" } else { "本地源" },
+                    "enabled": true,
+                    "builtin": false,
+                    "lastStatus": "未检测",
+                    "lastLatencyMs": 0,
+                    "siteCount": 0,
+                    "cached": source_cache_path(&url).exists(),
+                }));
+            }
+        }
+        "delete" => {
+            let id = args["id"].as_str().unwrap_or("");
+            list.retain(|s| s["id"].as_str() != Some(id));
+        }
+        "toggle" => {
+            let id = args["id"].as_str().unwrap_or("");
+            let en = args["enabled"].as_bool().unwrap_or(true);
+            for s in &mut list {
+                if s["id"].as_str() == Some(id) {
+                    s["enabled"] = json!(en);
+                }
+            }
+        }
+        "batch_toggle" => {
+            let ids: std::collections::HashSet<String> = args["ids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let en = args["enabled"].as_bool().unwrap_or(true);
+            for s in &mut list {
+                let sid = s["id"].as_str().unwrap_or("");
+                if ids.is_empty() || ids.contains(sid) {
+                    s["enabled"] = json!(en);
+                }
+            }
+        }
+        "idle_cache" => {
+            let en = args["enabled"].as_bool().unwrap_or(true);
+            state::save(&json!({ "preferences": { "idleCacheEnabled": en } }));
+            return ipc_sources_list();
+        }
+        "apply_enabled" => {}
+        _ => return json!({ "ok": false, "error": "未知操作" }),
+    }
+    state::save_now(&json!({ "preferences": { "tvboxSources": list } }));
+    let merged = apply_enabled_sources_merged().await;
+    let mut res = ipc_sources_list();
+    res["merged"] = merged;
+    res
+}
+
+/// 合并所有已勾选启用的 TVBox 源（优先走本地缓存，0ms 启动不卡顿）
+pub async fn apply_enabled_sources_merged() -> Value {
+    let list = ensure_tvbox_sources_initialized();
+    let enabled: Vec<(String, String)> = list
+        .iter()
+        .filter(|s| s["enabled"].as_bool() == Some(true))
+        .filter_map(|s| {
+            let url = s["url"].as_str()?.trim().to_string();
+            let name = s["name"].as_str().unwrap_or("").to_string();
+            if url.is_empty() { None } else { Some((name, url)) }
+        })
+        .collect();
+    if enabled.is_empty() {
+        return json!({ "ok": false, "error": "没有启用的 TVBox 源" });
+    }
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut futs = Vec::new();
+    for (name, url) in enabled {
+        let sem = sem.clone();
+        futs.push(async move {
+            if url.starts_with("http://") || url.starts_with("https://") {
+                if let Some((cached_txt, _)) = read_source_disk_cache(&url) {
+                    if let Some(cfg) = parse_config_text(&cached_txt) {
+                        return Some((name, url, cfg, true));
+                    }
+                }
+            }
+            let _permit = sem.acquire().await.ok()?;
+            let t0 = Instant::now();
+            match fetch_source(&url, 10).await {
+                Ok(txt) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    if let Some(cfg) = parse_config_text(&txt) {
+                        write_source_disk_cache(&url, &name, &txt, ms);
+                        return Some((name, url, cfg, false));
+                    }
+                    None
+                }
+                Err(_) => None,
+            }
+        });
+    }
+    let results = futures_util::future::join_all(futs).await;
+    let mut merged_sites: Vec<Value> = Vec::new();
+    let mut merged_parses: Vec<Value> = Vec::new();
+    let mut merged_lives: Vec<Value> = Vec::new();
+    let mut seen_apis: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_parses: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ok_sources = 0usize;
+    for res in results.into_iter().flatten() {
+        ok_sources += 1;
+        let (_name, _url, cfg, _from_cache) = res;
+        if let Some(arr) = cfg["sites"].as_array() {
+            for s in arr {
+                let api = js_str(&s["api"]);
+                let key = js_str(&s["key"]);
+                let dedup = if !api.is_empty() && api.starts_with("http") { api } else { format!("{}#{}", key, api) };
+                if seen_apis.insert(dedup) {
+                    merged_sites.push(s.clone());
+                }
+            }
+        }
+        if let Some(arr) = cfg["parses"].as_array() {
+            for p in arr {
+                let u = js_str(&p["url"]);
+                if u.is_empty() || seen_parses.insert(u) {
+                    merged_parses.push(p.clone());
+                }
+            }
+        }
+        if let Some(arr) = cfg["lives"].as_array() {
+            merged_lives.extend(arr.iter().cloned());
+        }
+    }
+    if merged_sites.is_empty() {
+        return json!({ "ok": false, "error": "已启用的源均未解析出可用站点" });
+    }
+    let merged_cfg = json!({
+        "sites": with_builtin_extra_sites(merged_sites),
+        "parses": merged_parses,
+        "lives": merged_lives,
+        "flags": [],
+    });
+    let count = sites_from(&merged_cfg, adult_filter_on()).len();
+    let label = format!("多源聚合 ({} 源 · {} 站)", ok_sources, count);
+    set_config(merged_cfg, &label);
+    json!({ "ok": true, "sourceCount": ok_sources, "siteCount": count, "source": label })
+}
+
+pub async fn ipc_sources_probe(args: &Value) -> Value {
+    let mut list = ensure_tvbox_sources_initialized();
+    let only_ids: std::collections::HashSet<String> = args["ids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut futs = Vec::new();
+    for (idx, s) in list.iter().enumerate() {
+        let id = s["id"].as_str().unwrap_or("").to_string();
+        if !only_ids.is_empty() && !only_ids.contains(&id) { continue; }
+        let url = s["url"].as_str().unwrap_or("").to_string();
+        let name = s["name"].as_str().unwrap_or("").to_string();
+        let sem = sem.clone();
+        futs.push(async move {
+            let _permit = sem.acquire().await.ok()?;
+            let t0 = Instant::now();
+            match fetch_source(&url, 8).await {
+                Ok(txt) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    if let Some(cfg) = parse_config_text(&txt) {
+                        let cnt = cfg["sites"].as_array().map(|a| a.len()).unwrap_or(0);
+                        write_source_disk_cache(&url, &name, &txt, ms);
+                        Some((idx, true, ms, cnt, "可用".to_string()))
+                    } else {
+                        Some((idx, false, ms, 0, "解析失败".to_string()))
+                    }
+                }
+                Err(e) => Some((idx, false, t0.elapsed().as_millis() as u64, 0, format!("不可用({})", e.chars().take(18).collect::<String>()))),
+            }
+        });
+    }
+    for r in futures_util::future::join_all(futs).await.into_iter().flatten() {
+        let (idx, ok, ms, cnt, status) = r;
+        if let Some(item) = list.get_mut(idx) {
+            item["lastStatus"] = json!(status);
+            item["lastLatencyMs"] = json!(ms);
+            item["siteCount"] = json!(cnt);
+            item["cached"] = json!(ok || item["cached"].as_bool() == Some(true));
+        }
+    }
+    state::save_now(&json!({ "preferences": { "tvboxSources": list } }));
+    ipc_sources_list()
+}
+
+pub async fn ipc_sources_cache_all(args: &Value) -> Value {
+    let only_enabled = args["onlyEnabled"].as_bool().unwrap_or(false);
+    let mut list = ensure_tvbox_sources_initialized();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+    let mut futs = Vec::new();
+    for (idx, s) in list.iter().enumerate() {
+        if only_enabled && s["enabled"].as_bool() != Some(true) { continue; }
+        let url = s["url"].as_str().unwrap_or("").to_string();
+        let name = s["name"].as_str().unwrap_or("").to_string();
+        let sem = sem.clone();
+        futs.push(async move {
+            let _permit = sem.acquire().await.ok()?;
+            let t0 = Instant::now();
+            match fetch_source(&url, 10).await {
+                Ok(txt) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    if let Some(cfg) = parse_config_text(&txt) {
+                        let cnt = cfg["sites"].as_array().map(|a| a.len()).unwrap_or(0);
+                        write_source_disk_cache(&url, &name, &txt, ms);
+                        Some((idx, true, ms, cnt))
+                    } else {
+                        Some((idx, false, ms, 0))
+                    }
+                }
+                Err(_) => Some((idx, false, 0, 0)),
+            }
+        });
+    }
+    let mut cached = 0usize;
+    let mut failed = 0usize;
+    for r in futures_util::future::join_all(futs).await.into_iter().flatten() {
+        let (idx, ok, ms, cnt) = r;
+        if ok { cached += 1; } else { failed += 1; }
+        if let Some(item) = list.get_mut(idx) {
+            if ok {
+                item["lastStatus"] = json!("已缓存");
+                item["lastLatencyMs"] = json!(ms);
+                item["siteCount"] = json!(cnt);
+                item["cached"] = json!(true);
+            }
+        }
+    }
+    state::save_now(&json!({ "preferences": { "tvboxSources": list } }));
+    let mut res = ipc_sources_list();
+    res["cachedCount"] = json!(cached);
+    res["failedCount"] = json!(failed);
+    res
+}
+
+/// 启动后空闲后台自动缓存已启用源到本地目录
+pub fn start_idle_source_caching() {
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        h.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            let prefs = state::snapshot()["preferences"].clone();
+            if prefs["idleCacheEnabled"].as_bool() == Some(false) {
+                return;
+            }
+            let _ = ipc_sources_cache_all(&json!({ "onlyEnabled": true })).await;
+        });
+    }
+}
+
+pub fn ipc_pan_cookies_get() -> Value {
+    json!({ "ok": true, "cookies": state::pan_cookies() })
+}
+
+pub fn ipc_pan_cookies_set(args: &Value) -> Value {
+    if let Some(obj) = args["cookies"].as_object() {
+        state::save_now(&json!({ "preferences": { "panCookies": obj } }));
+    }
+    ipc_pan_cookies_get()
 }
 
 #[cfg(test)]

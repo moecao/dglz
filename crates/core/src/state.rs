@@ -30,7 +30,8 @@ fn default_state() -> Value {
             "homeMode": "aggregate", "doubanHome": true, "adultFilter": false,
             "danmakuEnabled": true, "alwaysOnTop": false, "danmakuSize": 20,
             "danmakuOpacity": 0.9, "mirrorIndex": 0, "deviceId": "", "deviceName": "",
-            "syncUsername": "", "syncToken": "", "customCacheDir": ""
+            "syncUsername": "", "syncToken": "", "customCacheDir": "",
+            "idleCacheEnabled": true, "tvboxSources": [], "panCookies": {}
         },
         "history": [],
         "favorites": []
@@ -234,12 +235,26 @@ pub fn cache_dir_info() -> Value {
     let custom = pref_str("customCacheDir").trim().to_string();
     let default_dir = default_cache_root_dir();
     let current = cache_root_dir();
+    let sources_dir = cache_sources_dir();
     json!({
         "current": current.to_string_lossy(),
         "defaultDir": default_dir.to_string_lossy(),
         "customDir": custom,
+        "sourcesDir": sources_dir.to_string_lossy(),
         "isCustom": !custom.is_empty() && current != default_dir
     })
+}
+
+pub fn cache_sources_dir() -> PathBuf {
+    cache_root_dir().join("sources_cache")
+}
+
+pub fn pan_cookies() -> serde_json::Map<String, Value> {
+    STATE.lock()["preferences"]["panCookies"].as_object().cloned().unwrap_or_default()
+}
+
+pub fn pan_cookie(provider: &str) -> String {
+    STATE.lock()["preferences"]["panCookies"][provider].as_str().unwrap_or("").trim().to_string()
 }
 
 static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

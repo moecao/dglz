@@ -3822,6 +3822,264 @@ function bindSettings() {
     renderLibrary();
     toast('收藏已清空');
   });
+  bindTvboxSourcesAndPanSettings();
+  bindPanPage();
+}
+
+let panActiveProvider = 'all';
+
+function renderTvboxSourcesList(r) {
+  const listEl = $('#tvbox-sources-list');
+  const dirEl = $('#settings-sources-cache-dir');
+  const idleEl = $('#set-idle-cache');
+  if (dirEl && r.cacheDir) dirEl.textContent = r.cacheDir;
+  if (idleEl && typeof r.idleCacheEnabled === 'boolean') idleEl.checked = r.idleCacheEnabled;
+  if (!listEl) return;
+  const sources = Array.isArray(r.sources) ? r.sources : [];
+  listEl.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  for (const s of sources) {
+    const row = document.createElement('div');
+    row.className = 'tvbox-source-row';
+    const stCls = s.lastStatus && String(s.lastStatus).includes('不可用') ? 'error'
+      : (s.cached || s.lastStatus === '可用' || s.lastStatus === '已缓存' ? 'completed' : '');
+    const meta = [
+      s.group || '内置源',
+      s.siteCount ? `${s.siteCount} 站` : '',
+      s.lastLatencyMs ? `${s.lastLatencyMs}ms` : '',
+      s.cached ? '已缓存' : ''
+    ].filter(Boolean).join(' · ');
+    row.innerHTML = `
+      <div class="tvbox-source-left">
+        <input type="checkbox" class="src-batch-chk" data-id="${escapeHtml(s.id || '')}" title="批量勾选" />
+        <div class="tvbox-source-info">
+          <div class="tvbox-source-title">
+            <span>${escapeHtml(s.name || '未命名源')}</span>
+            <span class="status-pill ${stCls}">${escapeHtml(s.lastStatus || '未检测')}</span>
+          </div>
+          <div class="tvbox-source-url" title="${escapeHtml(s.url || '')}">${escapeHtml(meta)} · ${escapeHtml(s.url || '')}</div>
+        </div>
+      </div>
+      <div class="tvbox-source-right">
+        <input type="checkbox" class="switch src-enable-chk" data-id="${escapeHtml(s.id || '')}" ${s.enabled ? 'checked' : ''} title="启用/禁用此源" />
+        ${s.builtin ? '' : `<button type="button" class="btn ghost small-btn src-del-btn" data-id="${escapeHtml(s.id || '')}">删除</button>`}
+      </div>`;
+    row.querySelector('.src-enable-chk').addEventListener('change', async e => {
+      const enabled = e.target.checked;
+      const res = await API.sourcesSave({ action: 'toggle', id: s.id, enabled });
+      if (res && res.ok) {
+        renderTvboxSourcesList(res);
+        if (res.merged && res.merged.ok) {
+          $('#brand-sub').textContent = res.merged.source || '';
+          S.latestSiteKey = '';
+          clearAggregateCategoryCache();
+          loadHome();
+        }
+      }
+    });
+    const delBtn = row.querySelector('.src-del-btn');
+    if (delBtn) {
+      delBtn.addEventListener('click', async () => {
+        const res = await API.sourcesSave({ action: 'delete', id: s.id });
+        if (res && res.ok) {
+          renderTvboxSourcesList(res);
+          toast('已删除源');
+        }
+      });
+    }
+    frag.appendChild(row);
+  }
+  listEl.appendChild(frag);
+}
+
+async function refreshTvboxSourcesUI() {
+  if (!API.sourcesList) return;
+  try {
+    const r = await API.sourcesList();
+    if (r && r.ok) renderTvboxSourcesList(r);
+  } catch (_) {}
+}
+
+async function refreshPanCookiesUI() {
+  if (!API.panCookiesGet) return;
+  try {
+    const r = await API.panCookiesGet();
+    if (!r || !r.ok || !r.cookies) return;
+    document.querySelectorAll('.pan-cookie-input').forEach(inp => {
+      const k = inp.dataset.pan;
+      if (k && r.cookies[k] !== undefined) inp.value = r.cookies[k] || '';
+    });
+  } catch (_) {}
+}
+
+function bindTvboxSourcesAndPanSettings() {
+  const pickFileBtn = $('#pick-source-file');
+  if (pickFileBtn) pickFileBtn.addEventListener('click', async () => {
+    const p = await API.pickConfigFile();
+    if (p && $('#new-source-url')) $('#new-source-url').value = p;
+  });
+  const pickDirBtn = $('#pick-source-dir');
+  if (pickDirBtn) pickDirBtn.addEventListener('click', async () => {
+    if (!API.sourcesPickDir) return;
+    const p = await API.sourcesPickDir();
+    if (p && $('#new-source-url')) $('#new-source-url').value = p;
+  });
+  const addBtn = $('#add-source-btn');
+  if (addBtn) addBtn.addEventListener('click', async () => {
+    const url = ($('#new-source-url')?.value || '').trim();
+    const name = ($('#new-source-name')?.value || '').trim();
+    if (!url) { toast('请输入配置地址或选择本地文件/目录'); return; }
+    const r = await API.sourcesSave({ action: 'add', url, name });
+    if (r && r.ok) {
+      if ($('#new-source-url')) $('#new-source-url').value = '';
+      if ($('#new-source-name')) $('#new-source-name').value = '';
+      renderTvboxSourcesList(r);
+      toast('源已添加并合并生效');
+      if (r.merged && r.merged.ok) {
+        $('#brand-sub').textContent = r.merged.source || '';
+        clearAggregateCategoryCache();
+        loadHome();
+      }
+    } else {
+      toast((r && r.error) || '添加失败');
+    }
+  });
+  const copyDirBtn = $('#copy-sources-cache-dir');
+  if (copyDirBtn) copyDirBtn.addEventListener('click', () => {
+    const dir = $('#settings-sources-cache-dir')?.textContent?.trim();
+    if (!dir || dir === '-') return;
+    copyText(dir, '已复制本地源缓存目录：' + dir);
+  });
+  const cacheAllBtn = $('#cache-all-sources-btn');
+  if (cacheAllBtn) cacheAllBtn.addEventListener('click', async () => {
+    if (!API.sourcesCacheAll) return;
+    toast('正在并发缓存全部源到本地…');
+    const r = await API.sourcesCacheAll({ onlyEnabled: false });
+    if (r && r.ok) {
+      renderTvboxSourcesList(r);
+      toast(`已缓存 ${r.cachedCount || 0} 个源到本地目录`);
+    }
+  });
+  const idleChk = $('#set-idle-cache');
+  if (idleChk) idleChk.addEventListener('change', async () => {
+    if (!API.sourcesSave) return;
+    await API.sourcesSave({ action: 'idle_cache', enabled: idleChk.checked });
+    toast(idleChk.checked ? '已开启空闲自动缓存源到本地' : '已关闭空闲自动缓存');
+  });
+  const selAllBtn = $('#src-select-all');
+  if (selAllBtn) selAllBtn.addEventListener('click', () => {
+    document.querySelectorAll('.src-batch-chk').forEach(c => { c.checked = true; });
+  });
+  const selNoneBtn = $('#src-select-none');
+  if (selNoneBtn) selNoneBtn.addEventListener('click', () => {
+    document.querySelectorAll('.src-batch-chk').forEach(c => { c.checked = false; });
+  });
+  const batchToggle = async enabled => {
+    const ids = Array.from(document.querySelectorAll('.src-batch-chk:checked')).map(c => c.dataset.id).filter(Boolean);
+    if (!ids.length) { toast('请先勾选要批量操作的源'); return; }
+    const r = await API.sourcesSave({ action: 'batch_toggle', ids, enabled });
+    if (r && r.ok) {
+      renderTvboxSourcesList(r);
+      toast(enabled ? `已批量开启 ${ids.length} 个源` : `已批量关闭 ${ids.length} 个源`);
+      if (r.merged && r.merged.ok) {
+        $('#brand-sub').textContent = r.merged.source || '';
+        clearAggregateCategoryCache();
+        loadHome();
+      }
+    }
+  };
+  const bEnBtn = $('#src-batch-enable');
+  if (bEnBtn) bEnBtn.addEventListener('click', () => batchToggle(true));
+  const bDisBtn = $('#src-batch-disable');
+  if (bDisBtn) bDisBtn.addEventListener('click', () => batchToggle(false));
+  const probeBtn = $('#src-probe-all');
+  if (probeBtn) probeBtn.addEventListener('click', async () => {
+    if (!API.sourcesProbe) return;
+    toast('正在并发检测全部 TVBox 源可用性…');
+    const r = await API.sourcesProbe({});
+    if (r && r.ok) {
+      renderTvboxSourcesList(r);
+      toast('检测完成，已自动缓存可用源');
+    }
+  });
+  const saveCookiesBtn = $('#save-pan-cookies');
+  if (saveCookiesBtn) saveCookiesBtn.addEventListener('click', async () => {
+    if (!API.panCookiesSet) return;
+    const cookies = {};
+    document.querySelectorAll('.pan-cookie-input').forEach(inp => {
+      const k = inp.dataset.pan;
+      if (k) cookies[k] = (inp.value || '').trim();
+    });
+    const r = await API.panCookiesSet(cookies);
+    if (r && r.ok) toast('网盘 Cookies 已保存到本机');
+  });
+}
+
+async function loadPanPage(keyword) {
+  if (!API.panList) return;
+  const kw = String(keyword !== undefined ? keyword : ($('#pan-search-input')?.value || '')).trim();
+  const grid = $('#pan-grid');
+  const empty = $('#pan-empty');
+  const sitesBar = $('#pan-sites-bar');
+  const sumEl = $('#pan-summary');
+  if (grid) grid.innerHTML = '<div class="loading-block" style="grid-column:1/-1"><div class="spinner"></div><p>正在聚合网盘资源…</p></div>';
+  if (empty) empty.classList.add('hidden');
+  try {
+    const r = kw
+      ? await API.panSearch({ keyword: kw, provider: panActiveProvider })
+      : await API.panList({ provider: panActiveProvider });
+    if (!r || !r.ok) {
+      if (grid) grid.innerHTML = '';
+      if (empty) empty.classList.remove('hidden');
+      return;
+    }
+    if (sitesBar && Array.isArray(r.sites)) {
+      sitesBar.innerHTML = r.sites.slice(0, 20).map(s =>
+        `<span class="hot-chip" title="${escapeHtml(s.api || '')}">${escapeHtml(s.providerLabel || '网盘')} · ${escapeHtml(s.name || s.key || '')}</span>`
+      ).join('');
+    }
+    const items = r.items || [];
+    if (sumEl) {
+      const ck = Array.isArray(r.configuredCookies) && r.configuredCookies.length
+        ? ` · 已配置 Cookie: ${r.configuredCookies.join(', ')}`
+        : '';
+      sumEl.textContent = `共 ${items.length} 条网盘资源${ck}`;
+    }
+    if (!items.length) {
+      if (grid) grid.innerHTML = '';
+      if (empty) empty.classList.remove('hidden');
+      return;
+    }
+    renderGrid(grid, items, item => ({
+      title: item.name,
+      pic: item.pic,
+      sub: [item.panLabel, item.siteName, item.remarks].filter(Boolean).join(' · '),
+      onClick: it => openDetail(it, [it]),
+      onPlay: it => quickPlay(it, [it])
+    }));
+  } catch (_) {
+    if (grid) grid.innerHTML = '';
+    if (empty) empty.classList.remove('hidden');
+  }
+}
+
+function bindPanPage() {
+  document.querySelectorAll('#pan-provider-chips .chip').forEach(ch => {
+    ch.addEventListener('click', () => {
+      document.querySelectorAll('#pan-provider-chips .chip').forEach(x => x.classList.remove('active'));
+      ch.classList.add('active');
+      panActiveProvider = ch.dataset.pan || 'all';
+      loadPanPage();
+    });
+  });
+  const sBtn = $('#pan-search-btn');
+  if (sBtn) sBtn.addEventListener('click', () => loadPanPage());
+  const rBtn = $('#pan-refresh-btn');
+  if (rBtn) rBtn.addEventListener('click', () => loadPanPage(''));
+  const sInp = $('#pan-search-input');
+  if (sInp) sInp.addEventListener('keydown', e => {
+    if (e.key === 'Enter') loadPanPage();
+  });
 }
 
 // ---------------------------------------------------------------- 页面切换
@@ -3982,8 +4240,9 @@ function switchPage(page) {
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.page === page));
   document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + page));
   if (page === 'live' && !S.live.groups.length) loadLive(false);
+  if (page === 'pan') loadPanPage();
   if (page === 'library' && libStale()) renderLibrary();
-  if (page === 'settings') refreshSettingsCache();
+  if (page === 'settings') { refreshSettingsCache(); refreshTvboxSourcesUI(); refreshPanCookiesUI(); }
   if (page === 'downloads') { refreshDownloadsPage(); startDownloadsPoll(); }
   else stopDownloadsPoll();
   // 没有搜索关键词时永远不显示搜索结果区，防止迟到的进度事件把页面弹回搜索页
