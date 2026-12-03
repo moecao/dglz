@@ -161,7 +161,7 @@ jobs:
             --config '{"bundle":{"icon":["icons-gen/icon.icns","icons-gen/icon.png"]}}'
 
   linux:
-    needs: create-release
+    needs: [create-release, prepare]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -197,6 +197,21 @@ jobs:
           tauriScript: cargo tauri
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: --bundles appimage,deb
+      - name: Upload standalone Linux binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          bin="target/release/siyecao-tv"
+          [ -f "$bin" ] || bin=$(find . -maxdepth 4 -path '*/release/siyecao-tv' -type f | head -1)
+          [ -f "$bin" ] || { echo "standalone binary not found"; exit 1; }
+          cp -f "$bin" siyecao-tv
+          chmod +x siyecao-tv
+          tar -czf "SiyecaoTV_${TAG}_linux_x86_64.tar.gz" siyecao-tv
+          for i in 1 2 3; do
+            gh release upload "$TAG" "SiyecaoTV_${TAG}_linux_x86_64.tar.gz" --clobber && break
+            sleep 3
+          done
 
   android:
     needs: [create-release, prepare]
@@ -276,4 +291,9 @@ jobs:
       - name: Upload APK to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$TAG" "SiyecaoTV_${TAG}_android.apk" --clobber
+        run: |
+          for i in 1 2 3; do
+            gh release upload "$TAG" "SiyecaoTV_${TAG}_android.apk" --clobber && exit 0
+            sleep 3
+          done
+          exit 1
