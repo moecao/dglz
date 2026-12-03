@@ -1,0 +1,9 @@
+.qw-backups/
+.alma-snapshots/
+build-win/SiyecaoTV-Win/
+build-win/archive/
+build-win/.qw-backups/
+build-win/.git_bak_hktv/
+build-mac/
+build-tv/
+target/
