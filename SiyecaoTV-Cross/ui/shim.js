@@ -60,6 +60,7 @@
     onSearchProgress: cb => on('search:progress', cb),
     onDetailPartial: cb => on('detail:partial', cb),
     onRemoteCommand: cb => on('remote:command', cb),
-    onSyncUpdated: cb => on('sync:updated', cb)
+    onSyncUpdated: cb => on('sync:updated', cb),
+    onGstMissing: cb => on('gst:missing', cb)
   };
 })();

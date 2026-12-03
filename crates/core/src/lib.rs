@@ -106,6 +106,50 @@ pub fn init_all(app: tauri::AppHandle, dir: PathBuf) {
     state::init(dir);
     proxy::start();
     sync::start(&app);
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    gst_preflight(app);
+}
+
+/// Linux 启动自检：WebKitGTK 的 <video> 走系统 GStreamer 管线（AppImage 不自带插件），
+/// 缺 autoaudiosink / hlsdemux / 解码器时播放管线静默起不来，
+/// 表现为「点击播放后无限缓冲」且不触发 error 事件。这里启动时检测关键元素，
+/// 缺失就发 gst:missing 事件给前端提示安装，避免用户只能盯着转圈。
+/// 注意：检测放后台线程跑，每个 gst-inspect 调用约几十 ms，不阻塞启动。
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn gst_preflight(app: tauri::AppHandle) {
+    use tauri::Emitter;
+    const REQUIRED: [(&str, &str); 3] = [
+        ("autoaudiosink", "音频输出 gst-plugins-good"),
+        ("hlsdemux", "HLS/m3u8 播放 gst-plugins-bad"),
+        ("avdec_h264", "H.264 解码 gst-libav"),
+    ];
+    std::thread::spawn(move || {
+        let probe = |el: &str| {
+            std::process::Command::new("gst-inspect-1.0")
+                .arg(el)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        // gst-inspect-1.0 本身不存在（连基础 gstreamer 都没装）时三个探测全部失败，一并提示
+        let missing: Vec<Value> = REQUIRED
+            .iter()
+            .filter(|(el, _)| !probe(el))
+            .map(|(el, why)| json!({ "element": el, "why": why }))
+            .collect();
+        if !missing.is_empty() {
+            log::warn!("[gst] 系统缺少 GStreamer 元素: {}", missing.iter().map(|m| m["element"].as_str().unwrap_or("?")).collect::<Vec<_>>().join(", "));
+            let _ = app.emit(
+                "gst:missing",
+                json!({
+                    "missing": missing,
+                    "hint": "Arch: sudo pacman -S --needed gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav；Debian/Ubuntu: sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav；安装后需重启本应用"
+                }),
+            );
+        }
+    });
 }
 
 /// cover:// 协议请求处理：由 app 壳注册的异步 URI scheme 调用。
