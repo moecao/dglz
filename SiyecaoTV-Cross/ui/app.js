@@ -482,12 +482,14 @@ function makeCard(item, opts = {}) {
       markLoaded();
       if (coverEntry && !coverEntry.dataURL) {
         coverEntry.img = image;
-        setTimeout(() => {
+        const scheduleEncode = () => {
           if (image.complete && image.naturalWidth > 0 && !coverEntry.dataURL) {
             storeCoverData(coverSrc, image);
             if (coverEntry.dataURL) coverEntry.img = null;
           }
-        }, 60);
+        };
+        if (typeof requestIdleCallback === 'function') requestIdleCallback(scheduleEncode, { timeout: 600 });
+        else setTimeout(scheduleEncode, 120);
       }
     });
     image.addEventListener('error', () => {
@@ -578,37 +580,41 @@ function aggregateCardOptions() {
 function bindAutoLoadMore(wrapId, btnId) {
   const wrap = document.getElementById(wrapId);
   const btn = document.getElementById(btnId);
-  if (!wrap || !btn || typeof IntersectionObserver === 'undefined') return;
-  // 去抖：滚动中连续触发只保留一次请求，避免滚动卡顿与重复请求
-  let pending = false;
+  const mainEl = document.querySelector('main');
+  if (!wrap || !btn || !mainEl) return;
+  // 每次最多自动续载 5 页；滚完 5 页到底后再向下滚轮或点击按钮才继续下一批 5 页，严禁无上限狂刷
+  let autoBatch = 0;
   let lastKickAt = 0;
+  const distToBottom = () => mainEl.scrollHeight - mainEl.scrollTop - mainEl.clientHeight;
+  const isVisible = () => !wrap.classList.contains('hidden') && wrap.offsetParent !== null;
   const kick = () => {
-    if (pending) return;
-    if (Date.now() - lastKickAt < 350) return;
-    if (wrap.classList.contains('hidden') || btn.disabled) return;
-    pending = true;
-    requestAnimationFrame(() => {
-      pending = false;
-      if (wrap.classList.contains('hidden') || btn.disabled) return;
-      lastKickAt = Date.now();
-      btn.click();
-    });
+    if (Date.now() - lastKickAt < 450) return false;
+    if (!isVisible() || btn.disabled) return false;
+    lastKickAt = Date.now();
+    btn.dataset.autoKick = '1';
+    btn.click();
+    return true;
   };
-  const io = new IntersectionObserver(entries => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      kick();
-    }
-  }, { rootMargin: '220px 0px' });
-  io.observe(wrap);
-  const mo = new MutationObserver(() => {
-    if (!btn.disabled && !wrap.classList.contains('hidden')) {
-      const r = btn.getBoundingClientRect();
-      if (r.top < window.innerHeight + 220) kick();
+  btn.addEventListener('click', () => {
+    if (btn.dataset.autoKick === '1') {
+      delete btn.dataset.autoKick;
+    } else {
+      autoBatch = 0;
     }
   });
-  mo.observe(btn, { attributes: true, attributeFilter: ['disabled'] });
-  mo.observe(wrap, { attributes: true, attributeFilter: ['class'] });
+  mainEl.addEventListener('scroll', () => {
+    if (mainEl.scrollTop <= 40 || !isVisible() || btn.disabled) return;
+    if (distToBottom() < 260 && autoBatch < 5) {
+      if (kick()) autoBatch++;
+    }
+  }, { passive: true });
+  mainEl.addEventListener('wheel', e => {
+    if (e.deltaY <= 0 || !isVisible() || btn.disabled) return;
+    if (autoBatch >= 5 && distToBottom() < 140) {
+      autoBatch = 0;
+      if (kick()) autoBatch = 1;
+    }
+  }, { passive: true });
 }
 
 function renderAggregateCards() {

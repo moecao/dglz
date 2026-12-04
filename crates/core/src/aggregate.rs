@@ -290,7 +290,12 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let hk_section = names::is_hk_text(&section.type_name);
     let (mut list, mut loose): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
-    let limited: Vec<&(String, String)> = section.sources.iter().take(24).collect();
+    let mut active_srcs: Vec<(String, String)> = section.sources.iter().filter(|src| !config::is_site_in_cooldown(&src.0)).cloned().collect();
+    if active_srcs.is_empty() {
+        active_srcs = section.sources.clone();
+    }
+    active_srcs.sort_by_key(|src| config::site_latency_score(&src.0));
+    let limited: Vec<&(String, String)> = active_srcs.iter().take(24).collect();
     for chunk in limited.chunks(8) {
         if Instant::now() >= deadline { break; }
         let found = join_all(chunk.iter().map(|src| {
@@ -299,7 +304,10 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
             let name = section.type_name.clone();
             async move {
                 let site = match site { Some(s) => s, None => return (vec![], vec![]) };
-                match cms::list(&site, &tid, page_num, 7).await {
+                let t0 = Instant::now();
+                let res = cms::list(&site, &tid, page_num, 4).await;
+                config::record_site_health(&site.key, res.is_ok(), t0.elapsed().as_millis() as u64);
+                match res {
                     Ok(r) => {
                         let valid: Vec<Value> = r.list.into_iter().filter(valid_aggregate_video).collect();
                         let strict = valid.iter().filter(|v| names::matches_aggregate_category(v, &name)).cloned().collect::<Vec<_>>();
