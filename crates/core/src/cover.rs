@@ -17,8 +17,9 @@ use url::Url;
 
 const MEM_BYTES: usize = 48 * 1024 * 1024;
 const ONE_MAX: usize = 8 * 1024 * 1024;
-const DISK_BYTES: u64 = 256 * 1024 * 1024;
+const DISK_BYTES: u64 = 128 * 1024 * 1024;
 const UPSTREAM_CONCURRENCY: usize = 48;
+const MAX_PREWARM_PER_CALL: usize = 160;
 const ATTEMPTS: u32 = 2;
 const NEG_DEAD_TTL: Duration = Duration::from_secs(600); // 404/403/非图片：10 分钟内不再打上游
 const NEG_TRANSIENT_TTL: Duration = Duration::from_secs(30); // 超时/5xx：短负缓存防雪崩
@@ -459,30 +460,46 @@ pub async fn serve(req: Request<Vec<u8>>) -> Response<Vec<u8>> {
     }
 }
 
-/// 后台批量预热封面到本地磁盘缓存（不阻塞前端请求）
+static PREWARM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 后台分批限流预热封面到本地磁盘缓存（上限 160 张/次，防卡顿并自动修剪 128MB 磁盘上限）
 pub async fn prewarm_urls(urls: Vec<String>) {
-    let mut futs = Vec::new();
-    for raw in urls.into_iter().take(48) {
-        let raw_t = raw.trim().to_string();
-        if raw_t.is_empty() {
-            continue;
-        }
-        let mut parts = raw_t.splitn(2, "@Referer=");
-        let target = parts.next().unwrap_or("").trim().to_string();
-        let referer = parts.next().unwrap_or("").trim().to_string();
-        if !target.starts_with("http://") && !target.starts_with("https://") {
-            continue;
-        }
-        let referer_eff = if referer.is_empty() && target.contains("douban") {
-            "https://movie.douban.com/".to_string()
-        } else {
-            referer
-        };
-        futs.push(tokio::spawn(async move {
-            let _ = load(target, referer_eff).await;
-        }));
+    if PREWARM_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
     }
-    let _ = futures_util::future::join_all(futs).await;
+    let cleaned: Vec<(String, String)> = urls
+        .into_iter()
+        .take(MAX_PREWARM_PER_CALL)
+        .filter_map(|raw| {
+            let raw_t = raw.trim().to_string();
+            if raw_t.is_empty() { return None; }
+            let mut parts = raw_t.splitn(2, "@Referer=");
+            let target = parts.next().unwrap_or("").trim().to_string();
+            let referer = parts.next().unwrap_or("").trim().to_string();
+            if !target.starts_with("http://") && !target.starts_with("https://") {
+                return None;
+            }
+            let referer_eff = if referer.is_empty() && target.contains("douban") {
+                "https://movie.douban.com/".to_string()
+            } else {
+                referer
+            };
+            Some((target, referer_eff))
+        })
+        .collect();
+
+    for chunk in cleaned.chunks(16) {
+        let futs = chunk.iter().cloned().map(|(target, referer_eff)| {
+            tokio::spawn(async move {
+                let _ = load(target, referer_eff).await;
+            })
+        });
+        let _ = futures_util::future::join_all(futs).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let dir = current_cover_dir();
+    let _ = tokio::task::spawn_blocking(move || prune(&dir)).await;
+    PREWARM_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 pub fn ipc_prewarm(args: &serde_json::Value) -> serde_json::Value {

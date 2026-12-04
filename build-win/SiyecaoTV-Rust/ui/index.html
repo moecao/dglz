@@ -233,8 +233,11 @@
               <span>全局封面并发预缓存（48 并发磁盘直出）</span>
               <input id="set-preload-covers" type="checkbox" class="switch" checked />
             </label>
-            <div class="btn-row" style="margin-top:10px">
+            <div class="btn-row" style="margin-top:10px;align-items:center;gap:8px;flex-wrap:wrap">
+              <label class="muted small" for="prewarm-pages-input">预热页数（默认10页，上限20页）：</label>
+              <input id="prewarm-pages-input" class="text-input" type="number" min="1" max="20" value="10" style="width:76px;text-align:center" />
               <button id="prewarm-all-covers-btn" class="btn primary small-btn" type="button">立即预热首页与网盘封面</button>
+              <span id="prewarm-status-text" class="muted small"></span>
             </div>
           </div>
 
@@ -518,6 +521,7 @@
           <div class="detail-actions">
             <button id="detail-play" class="btn primary">立即播放</button>
             <button id="detail-fav" class="btn ghost">收藏</button>
+            <button id="detail-vod-btn" class="btn ghost" title="切回在线点播线路">点播线路</button>
             <button id="detail-pan-btn" class="btn ghost" title="搜索各大网盘资源并切换网盘线路">网盘</button>
             <button id="detail-magnet-btn" class="btn ghost" title="搜索磁力链接并通过 P2P 边下边播">磁力/P2P</button>
           </div>
@@ -665,6 +669,15 @@
     </div>
   </div>
 
+  <div id="photo-lightbox" class="photo-lightbox hidden" aria-hidden="true">
+    <div class="photo-lightbox-card">
+      <button id="photo-lb-close" class="photo-lb-close" type="button" title="关闭 (ESC)">×</button>
+      <button id="photo-lb-prev" class="photo-lb-nav prev" type="button" title="上一张 (← / 滚轮)">‹</button>
+      <img id="photo-lb-img" alt="剧照大图预览" referrerpolicy="no-referrer" />
+      <button id="photo-lb-next" class="photo-lb-nav next" type="button" title="下一张 (→ / 滚轮)">›</button>
+      <div id="photo-lb-counter" class="photo-lb-counter">1 / 1</div>
+    </div>
+  </div>
   <div id="toast" class="toast"></div>
   <button id="back-top" class="back-top hidden" title="返回顶部" aria-label="返回顶部">↑</button>
 

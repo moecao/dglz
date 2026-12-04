@@ -522,12 +522,18 @@ function makeCard(item, opts = {}) {
   return card;
 }
 
+const PREWARMED_COVER_URLS = new Set();
+
 function renderGrid(container, items, opts = {}) {
   container.innerHTML = '';
   const frag = document.createDocumentFragment();
   const prewarm = [];
   for (const item of items) {
-    if (item && item.pic && prewarm.length < 48) prewarm.push(item.pic);
+    if (item && item.pic && prewarm.length < 24 && !PREWARMED_COVER_URLS.has(item.pic)) {
+      if (PREWARMED_COVER_URLS.size >= 500) PREWARMED_COVER_URLS.clear();
+      PREWARMED_COVER_URLS.add(item.pic);
+      prewarm.push(item.pic);
+    }
     frag.appendChild(makeCard(item, {
       title: opts.titleOf ? opts.titleOf(item) : item.name,
       sub: opts.subOf ? opts.subOf(item) : undefined,
@@ -751,7 +757,9 @@ async function loadAggregateHome() {
     S.aggregateItems = [];
   }
   renderAggregateChips();
-  renderAggregateCards();
+  if (!selectedExists || !S.aggregateItems.length) {
+    renderAggregateCards();
+  }
   if (!S.aggregateItems.length && !S.aggregateLoading && S.aggregateTid) {
     const fullList = outcome.value.tid === S.aggregateTid && Array.isArray(outcome.value.list) ? outcome.value.list : [];
     if (fullList.length) {
@@ -2266,6 +2274,64 @@ async function loadDetailActors(video, token) {
   } catch (_) {}
 }
 
+let photoLightboxState = { list: [], index: 0, title: '', pinned: false };
+
+function showPhotoLightbox(list, index, title, pinned = false) {
+  const lb = $('#photo-lightbox');
+  const img = $('#photo-lb-img');
+  const counter = $('#photo-lb-counter');
+  if (!lb || !img || !Array.isArray(list) || !list.length) return;
+  const n = list.length;
+  const idx = ((index % n) + n) % n;
+  photoLightboxState = { list, index: idx, title, pinned: photoLightboxState.pinned || pinned };
+  img.src = coverUrl(list[idx], '', title || '');
+  if (counter) counter.textContent = `${idx + 1} / ${n}（滚轮或左右方向键切换）`;
+  lb.classList.remove('hidden');
+  lb.setAttribute('aria-hidden', 'false');
+}
+
+function closePhotoLightbox() {
+  const lb = $('#photo-lightbox');
+  if (!lb) return;
+  lb.classList.add('hidden');
+  lb.setAttribute('aria-hidden', 'true');
+  photoLightboxState.pinned = false;
+}
+
+function stepPhotoLightbox(delta) {
+  if (!photoLightboxState.list.length) return;
+  showPhotoLightbox(photoLightboxState.list, photoLightboxState.index + delta, photoLightboxState.title, photoLightboxState.pinned);
+}
+
+(function bindPhotoLightbox() {
+  const lb = $('#photo-lightbox');
+  if (!lb) return;
+  const card = lb.querySelector('.photo-lightbox-card');
+  const closeBtn = $('#photo-lb-close');
+  const prevBtn = $('#photo-lb-prev');
+  const nextBtn = $('#photo-lb-next');
+  if (closeBtn) closeBtn.addEventListener('click', closePhotoLightbox);
+  if (prevBtn) prevBtn.addEventListener('click', e => { e.stopPropagation(); stepPhotoLightbox(-1); });
+  if (nextBtn) nextBtn.addEventListener('click', e => { e.stopPropagation(); stepPhotoLightbox(1); });
+  lb.addEventListener('click', e => { if (e.target === lb) closePhotoLightbox(); });
+  lb.addEventListener('wheel', e => {
+    if (lb.classList.contains('hidden')) return;
+    e.preventDefault();
+    stepPhotoLightbox(e.deltaY > 0 ? 1 : -1);
+  }, { passive: false });
+  if (card) {
+    card.addEventListener('pointerleave', () => {
+      if (!photoLightboxState.pinned) closePhotoLightbox();
+    });
+  }
+  document.addEventListener('keydown', e => {
+    if (lb.classList.contains('hidden')) return;
+    if (e.key === 'Escape') closePhotoLightbox();
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); stepPhotoLightbox(-1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); stepPhotoLightbox(1); }
+  });
+})();
+
 async function loadDetailPhotos(video, token) {
   const box = $('#detail-photos');
   if (!box || !API.detailPhotos) return;
@@ -2274,22 +2340,35 @@ async function loadDetailPhotos(video, token) {
   try {
     const r = await API.detailPhotos({ title: video.name || '', doubanId: video.doubanId || '' });
     if (!S.detail || S.detail.token !== token || !r || !r.ok || !Array.isArray(r.photos) || !r.photos.length) return;
+    const photos = r.photos.slice(0, 8);
     if (S.prefs.preloadCovers !== false && API.prewarmCovers) {
-      API.prewarmCovers(r.photos).catch(() => {});
+      API.prewarmCovers(photos).catch(() => {});
     }
     const frag = document.createDocumentFragment();
-    for (const url of r.photos.slice(0, 8)) {
+    photos.forEach((url, idx) => {
       const img = document.createElement('img');
       img.className = 'detail-photo-thumb';
       img.src = coverUrl(url, '', video.name || '');
       img.alt = video.name || '剧照预览';
+      img.title = '悬停或点击放大预览 · 支持滚轮/左右方向键切换';
       img.referrerPolicy = 'no-referrer';
       img.addEventListener('error', () => { img.style.display = 'none'; });
-      img.addEventListener('click', () => {
-        if (API.openExternal) API.openExternal(url.split('@Referer=')[0]);
+      let hoverTimer = null;
+      img.addEventListener('pointerenter', () => {
+        hoverTimer = setTimeout(() => {
+          showPhotoLightbox(photos, idx, video.name || '', false);
+        }, 120);
+      });
+      img.addEventListener('pointerleave', () => {
+        if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
+      });
+      img.addEventListener('click', e => {
+        e.stopPropagation();
+        if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
+        showPhotoLightbox(photos, idx, video.name || '', true);
       });
       frag.appendChild(img);
-    }
+    });
     box.appendChild(frag);
     box.classList.remove('hidden');
   } catch (_) {}
@@ -4067,19 +4146,44 @@ function bindPreloadSettings() {
   const btn = $('#prewarm-all-covers-btn');
   if (btn) {
     btn.addEventListener('click', async () => {
-      toast('正在后台并发预热首页、网盘与封面磁盘缓存…');
+      const pages = Math.max(1, Math.min(20, parseInt($('#prewarm-pages-input')?.value || '10', 10) || 10));
+      const MAX_COVERS = 160;
+      const statusEl = $('#prewarm-status-text');
+      if ($('#prewarm-pages-input')) $('#prewarm-pages-input').value = String(pages);
+      btn.disabled = true;
+      if (statusEl) statusEl.textContent = `正在限流预热第 1~${pages} 页与网盘（上限 ${MAX_COVERS} 张）…`;
+      toast(`正在后台限流预热前 ${pages} 页与网盘封面…`);
       try {
+        const tid = S.aggregateTid || '电影';
+        const urlSet = new Set();
         const [qh, pan] = await Promise.all([
           API.aggregateQuickHome ? API.aggregateQuickHome() : Promise.resolve(null),
           API.panList ? API.panList({ provider: 'all' }) : Promise.resolve(null)
         ]);
-        const urls = [];
-        for (const it of (qh && qh.list) || []) if (it && it.pic) urls.push(it.pic);
-        for (const it of (pan && pan.items) || []) if (it && it.pic) urls.push(it.pic);
+        for (const it of (qh && qh.list) || []) if (it && it.pic && urlSet.size < MAX_COVERS) urlSet.add(it.pic);
+        for (const it of (pan && pan.items) || []) if (it && it.pic && urlSet.size < MAX_COVERS) urlSet.add(it.pic);
+        for (let start = 1; start <= pages && urlSet.size < MAX_COVERS; start += 2) {
+          const batch = [];
+          for (let p = start; p < start + 2 && p <= pages; p++) {
+            if (API.aggregateList) batch.push(API.aggregateList({ tid, page: p }).catch(() => null));
+          }
+          const results = await Promise.all(batch);
+          for (const r of results) {
+            for (const it of (r && r.list) || []) {
+              if (it && it.pic && urlSet.size < MAX_COVERS) urlSet.add(it.pic);
+            }
+          }
+          if (statusEl) statusEl.textContent = `已扫描至第 ${Math.min(start + 1, pages)}/${pages} 页 · 已收集 ${urlSet.size}/${MAX_COVERS} 张封面…`;
+        }
+        const urls = Array.from(urlSet).slice(0, MAX_COVERS);
         if (urls.length && API.prewarmCovers) await API.prewarmCovers(urls);
-        toast(`预热完成：已将 ${urls.length} 张封面写入本地缓存`);
+        if (statusEl) statusEl.textContent = `已完成预热（${urls.length} 张封面，磁盘上限 128MB 自动清理）`;
+        toast(`预热完成：已写入 ${urls.length} 张封面（已限制上限防卡顿与爆盘）`);
       } catch (_) {
+        if (statusEl) statusEl.textContent = '预热已触发';
         toast('预热已触发');
+      } finally {
+        btn.disabled = false;
       }
     });
   }
@@ -5023,6 +5127,22 @@ function bindNav() {
   $('#nav-back-btn').addEventListener('click', () => { goBack(); });
   const magBtn = $('#magnet-search-btn');
   if (magBtn) magBtn.addEventListener('click', () => doMagnetSearch($('#search-input')?.value));
+  const detailVodBtn = $('#detail-vod-btn');
+  if (detailVodBtn) detailVodBtn.addEventListener('click', () => {
+    if (!S.detail || !Array.isArray(S.detail.lines)) return;
+    const vodIdx = S.detail.lines.findIndex(l => !l.isPanLine);
+    if (vodIdx < 0) {
+      toast('当前影片暂无在线点播线路');
+      return;
+    }
+    if (S.detail.lines[S.detail.lineIndex]?.isPanLine || !$('#detail-episodes .ep')) {
+      S.detail.lineIndex = vodIdx;
+      S.detail.epIndex = 0;
+    }
+    renderDetailLines();
+    renderDetailEpisodes();
+    toast('已切回在线点播线路');
+  });
   const detailMagBtn = $('#detail-magnet-btn');
   if (detailMagBtn) detailMagBtn.addEventListener('click', () => {
     const title = S.detail?.video?.name || $('#detail-title')?.textContent || '';
