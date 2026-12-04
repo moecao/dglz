@@ -81,6 +81,7 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
         "cover:prewarm" => Ok(cover::ipc_prewarm(&args)),
         "resolve:parse" => Ok(parse::ipc_resolve(&args).await),
         "live:load" => Ok(live::ipc_load(&args).await),
+        "live:probe-channels" => Ok(live::ipc_probe_channels(&app, &args).await),
         "danmaku:fetch" => Ok(danmaku::ipc_fetch(&args).await),
         "update:check" => Ok(update::check().await),
         "update:download" => Ok(update::download(&args).await),

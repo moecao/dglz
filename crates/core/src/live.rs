@@ -452,6 +452,67 @@ pub async fn ipc_load(args: &Value) -> Value {
     load_live(args["force"].as_bool().unwrap_or(false)).await
 }
 
+/// 并发自动检测一批直播频道的可用性：每个频道依次/并发测试前几条线路，发现可用即标绿并记录最低延迟
+pub async fn ipc_probe_channels(app: &tauri::AppHandle, args: &Value) -> Value {
+    use tauri::Emitter;
+    let Some(channels) = args["channels"].as_array() else {
+        return json!({ "ok": true, "results": [] });
+    };
+    let probe_id = args["probeId"].as_u64().unwrap_or(0);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(24));
+    let mut futs = Vec::new();
+    for ch in channels.iter().take(120) {
+        let title = ch["title"].as_str().unwrap_or("").to_string();
+        let links: Vec<String> = ch["links"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        if title.is_empty() || links.is_empty() {
+            continue;
+        }
+        let sem = sem.clone();
+        let app = app.clone();
+        futs.push(async move {
+            let _permit = sem.acquire().await.ok()?;
+            let mut best: Option<(usize, bool, u64)> = None;
+            // 最多测前 3 条线路，取延迟最低的可用线路
+            for (idx, u) in links.iter().take(3).enumerate() {
+                let (ok, is_m3u8, ms) = crate::proxy::probe_single_url(u, "", 3).await;
+                if ok {
+                    if best.map(|b| ms < b.2).unwrap_or(true) {
+                        best = Some((idx, is_m3u8, ms));
+                    }
+                    if ms <= 600 {
+                        break; // 足够快，无需再测备用线
+                    }
+                }
+            }
+            let res = match best {
+                Some((idx, is_m3u8, ms)) => json!({
+                    "probeId": probe_id,
+                    "title": title,
+                    "playable": true,
+                    "bestIndex": idx,
+                    "isM3u8": is_m3u8,
+                    "ms": ms
+                }),
+                None => json!({
+                    "probeId": probe_id,
+                    "title": title,
+                    "playable": false,
+                    "bestIndex": 0,
+                    "isM3u8": false,
+                    "ms": 9999
+                }),
+            };
+            let _ = app.emit("live:probe-progress", &res);
+            Some(res)
+        });
+    }
+    let results: Vec<Value> = futures_util::future::join_all(futs).await.into_iter().flatten().collect();
+    json!({ "ok": true, "probeId": probe_id, "results": results })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

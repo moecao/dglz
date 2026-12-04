@@ -713,6 +713,63 @@ async fn handle_subtitle(method: Method, Path((token, id)): Path<(String, String
         .unwrap_or_default()
 }
 
+/// 单条流媒体地址探测：返回 (playable, is_m3u8, ms)
+pub async fn probe_single_url(raw_url: &str, referer: &str, timeout_secs: u64) -> (bool, bool, u64) {
+    let raw_url = raw_url.trim();
+    if raw_url.is_empty() {
+        return (false, false, 9999);
+    }
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return (false, false, 9999);
+    };
+    if blocked(&parsed).await {
+        return (false, false, 9999);
+    }
+    let ref_hdr = if referer.trim().is_empty() {
+        parsed.origin().ascii_serialization()
+    } else {
+        referer.trim().to_string()
+    };
+    let t0 = std::time::Instant::now();
+    let is_m3u8 = IS_M3U8_URL.is_match(raw_url) || raw_url.to_lowercase().contains("m3u8");
+    let mut req = CLIENT
+        .get(parsed.as_str())
+        .header("Accept", "*/*")
+        .header("Referer", ref_hdr)
+        .timeout(Duration::from_secs(timeout_secs.max(1)));
+    if !is_m3u8 {
+        req = req.header("Range", "bytes=0-1023");
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let ms = t0.elapsed().as_millis().max(1) as u64;
+            if code >= 400 {
+                return (false, false, ms);
+            }
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_lowercase();
+            if ct.contains("text/html") {
+                return (false, false, ms);
+            }
+            if is_m3u8 || IS_M3U8_TYPE.is_match(&ct) {
+                if let Ok(bytes) = resp.bytes().await {
+                    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+                    let ok = head.contains("#EXTM3U");
+                    return (ok, ok, ms);
+                }
+                return (false, false, ms);
+            }
+            (true, false, ms)
+        }
+        Err(_) => (false, false, 9999),
+    }
+}
+
 /// 并发探测候选线路的真实可播性（HTTP 状态 + m3u8/视频格式校验 + 延迟测速）
 pub async fn probe_lines(args: &serde_json::Value) -> serde_json::Value {
     let Some(items) = args["items"].as_array() else {

@@ -44,7 +44,7 @@ const S = {
   searchToken: 0,
   searchKeyword: '',
   searchItems: [],
-  live: { groups: [], group: '', filter: '' },
+  live: { groups: [], group: '', filter: '', health: {}, probeToken: 0, probing: false },
   libTab: 'favorites',
   detail: null,
   detailToken: 0,
@@ -3732,6 +3732,7 @@ async function loadLive(force) {
   $('#live-sub').textContent = S.live.groups.length + ' 个分组 · ' + S.live.groups.reduce((n, g) => n + g.items.length, 0) + ' 个频道';
   renderLiveGroups();
   renderLiveChannels();
+  probeCurrentLiveGroup(false);
 }
 
 function renderLiveGroups() {
@@ -3745,6 +3746,7 @@ function renderLiveGroups() {
       S.live.group = g.id;
       renderLiveGroups();
       renderLiveChannels();
+      probeCurrentLiveGroup(false);
     });
     box.appendChild(b);
   });
@@ -3756,17 +3758,77 @@ function renderLiveChannels() {
   box.innerHTML = '';
   if (!group) return;
   const filter = S.live.filter.trim().toLowerCase();
-  const items = group.items.filter(c => !filter || c.title.toLowerCase().includes(filter));
+  const items = group.items
+    .filter(c => !filter || c.title.toLowerCase().includes(filter))
+    .slice()
+    .sort((a, b) => {
+      const ha = S.live.health[a.title];
+      const hb = S.live.health[b.title];
+      const ra = ha ? (ha.playable ? 0 : 2) : 1;
+      const rb = hb ? (hb.playable ? 0 : 2) : 1;
+      if (ra !== rb) return ra - rb;
+      if (ra === 0 && ha.ms !== hb.ms) return (ha.ms || 9999) - (hb.ms || 9999);
+      return 0;
+    });
   if (!items.length) {
     box.innerHTML = '<div class="empty" style="grid-column:1/-1"><p>没有匹配的频道</p></div>';
     return;
   }
   for (const c of items) {
+    const h = S.live.health[c.title];
     const div = document.createElement('div');
-    div.className = 'channel';
-    div.innerHTML = `<div class="ico">直播</div><div><strong>${escapeHtml(c.title)}</strong><span>${c.links.length} 条线路</span></div>`;
+    div.className = 'channel' + (h && !h.playable ? ' dead' : '');
+    let statusHtml = `${c.links.length} 条线路`;
+    if (h) {
+      statusHtml = h.playable
+        ? `<span class="live-badge ok">可播 · ${Math.round(h.ms)}ms</span> · ${c.links.length}条`
+        : `<span class="live-badge dead">不可用</span> · ${c.links.length}条`;
+    }
+    div.innerHTML = `<div class="ico">直播</div><div><strong>${escapeHtml(c.title)}</strong><span>${statusHtml}</span></div>`;
     div.addEventListener('click', () => playChannel(c));
     box.appendChild(div);
+  }
+}
+
+let liveProbeListenerBound = false;
+async function probeCurrentLiveGroup(force = false) {
+  const group = S.live.groups.find(g => g.id === S.live.group);
+  if (!group || !group.items || !group.items.length || !API.probeLiveChannels) return;
+  if (!liveProbeListenerBound && window.__TAURI__?.event?.listen) {
+    liveProbeListenerBound = true;
+    window.__TAURI__.event.listen('live:probe-progress', ev => {
+      const d = ev && ev.payload;
+      if (!d || !d.title) return;
+      S.live.health[d.title] = { playable: !!d.playable, ms: d.ms || 9999, bestIndex: d.bestIndex || 0, isM3u8: !!d.isM3u8 };
+      if (d.probeId === S.live.probeToken) {
+        renderLiveChannels();
+      }
+    });
+  }
+  const todo = force ? group.items : group.items.filter(c => !S.live.health[c.title]);
+  if (!todo.length) {
+    renderLiveChannels();
+    return;
+  }
+  const token = ++S.live.probeToken;
+  S.live.probing = true;
+  const btn = $('#live-probe-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '检测中…'; }
+  try {
+    const r = await API.probeLiveChannels(todo.map(c => ({ title: c.title, links: c.links })), token);
+    if (r && r.ok && Array.isArray(r.results)) {
+      for (const d of r.results) {
+        S.live.health[d.title] = { playable: !!d.playable, ms: d.ms || 9999, bestIndex: d.bestIndex || 0, isM3u8: !!d.isM3u8 };
+      }
+      if (token === S.live.probeToken) {
+        const okCount = group.items.filter(c => S.live.health[c.title]?.playable).length;
+        renderLiveChannels();
+        if (force) toast(`检测完成：${okCount} / ${group.items.length} 个频道可播`);
+      }
+    }
+  } finally {
+    if (token === S.live.probeToken) S.live.probing = false;
+    if (btn) { btn.disabled = false; btn.textContent = '自动检测可用性'; }
   }
 }
 
@@ -5411,7 +5473,8 @@ function bindNav() {
   $('#douban-more').addEventListener('click', () => {
     if (!S.doubanLoading && S.doubanHasMore) loadDoubanCategory(S.doubanTid, S.doubanPage + 1, true);
   });
-  $('#live-refresh').addEventListener('click', () => loadLive(true));
+  if ($('#live-probe-btn')) $('#live-probe-btn').addEventListener('click', () => probeCurrentLiveGroup(true));
+  $('#live-refresh').addEventListener('click', () => { S.live.health = {}; loadLive(true); });
   $('#live-filter').addEventListener('input', debounce(e => {
     S.live.filter = e.target.value;
     renderLiveChannels();

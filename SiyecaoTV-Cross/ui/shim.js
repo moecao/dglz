@@ -48,6 +48,7 @@
     prewarmCovers: urls => call('cover:prewarm', { urls }),
     resolveParse: url => call('resolve:parse', { url }),
     loadLive: force => call('live:load', { force }),
+    probeLiveChannels: (channels, probeId) => call('live:probe-channels', { channels, probeId }),
     fetchDanmaku: payload => call('danmaku:fetch', payload),
     proxyBase: () => call('proxy:base'),
     openExternal: url => call('open:external', { url }),
