@@ -2601,10 +2601,22 @@ function updateCacheUI(st) {
   }
   if (st.status === 'ready') {
     btn.textContent = '已缓存·另存';
-    if (textEl) textEl.textContent = '缓存完成 (100%' + sizeStr + ')，可另存到本地';
+    if (textEl) textEl.textContent = '缓存完成 (100%' + sizeStr + ')，已切换本地缓存播放';
     if (saveBtn) saveBtn.disabled = false;
     if (retryBtn) retryBtn.classList.add('hidden');
     stopCachePoll();
+    if (P.active && !P.live && !P.p2pStreamId && !P.playingLocalCache && st.id && API.cachePlay && !P.switching) {
+      const cacheId = st.id;
+      API.cachePlay(cacheId).then(pr => {
+        if (!P.active || P.live || P.p2pStreamId || P.playingLocalCache || P.switching) return;
+        if (!pr || !pr.ok || !pr.streamUrl) return;
+        const v = $('#video');
+        const resumeAt = (v && isFinite(v.currentTime) && v.currentTime > 0) ? v.currentTime : 0;
+        const curLine = (P.lines && P.lines[P.lineIndex]) || {};
+        loadMedia(pr.streamUrl, resumeAt, { ...curLine, isM3u8: !!pr.isM3u8, isLocalCache: true });
+        toast('影片已缓存完成，已自动切换本地播放', 2500);
+      }).catch(() => {});
+    }
   } else if (st.status === 'caching') {
     btn.textContent = `缓存 ${pct}%${spdStr}`;
     const segInfo = st.total > 0 && st.ext === 'ts' ? ` (${st.done}/${st.total} 分片)` : '';
@@ -2814,8 +2826,11 @@ function loadMedia(url, startAt, line) {
   destroyHls();
   stopWatchdog();
   P.mediaErrorRetries = 0;
+  const isLocalCache = !!(line && line.isLocalCache) || url.includes('/local-cache/');
+  P.playingLocalCache = isLocalCache;
+  if (!isLocalCache) P.cacheSourceUrl = url;
   P.currentUrl = url;
-  startMediaCache(url);
+  if (!isLocalCache) startMediaCache(url);
   const v = $('#video');
   attachSubtitlesToVideo(v, line && line.subtitles);
   // 切线/切集恢复：load 会把倍速重置，先记下来，就绪后还原
@@ -2831,7 +2846,7 @@ function loadMedia(url, startAt, line) {
       })
       .catch(() => {});
   }
-  const proxied = isP2p ? url : proxyUrl(url, P.referer || originOf(url));
+  const proxied = (isP2p || isLocalCache) ? url : proxyUrl(url, P.referer || originOf(url));
   const isM3U8 = !isP2p && (!!(line && line.isM3u8) || /\.m3u8(?:$|\?)/i.test(url) || url.toLowerCase().includes('m3u8'));
 
   if (P.startFuse) { clearTimeout(P.startFuse); P.startFuse = null; }
@@ -2966,7 +2981,7 @@ function startWatchdog() {
     }
     if (v.currentTime === lastTime) stale++;
     else { stale = 0; lastTime = v.currentTime; }
-    if (stale >= 6 && P.lines.length > 1) {
+    if (stale >= 6 && P.lines.length > 1 && !P.playingLocalCache) {
       stale = 0;
       autoSwitchLine('播放卡住');
     }
@@ -3206,7 +3221,7 @@ function checkStutterRules() {
 
 /** 抖动换线：避开刚卡过的线路，30 秒内不再连续切换，全池都试过才判定片源问题 */
 function requestStutterSwitch() {
-  if (!P.active || P.live || P.switching || P.stutterGaveUp) return;
+  if (!P.active || P.live || P.switching || P.stutterGaveUp || P.playingLocalCache) return;
   if (!P.playbackReady || isSeekWindowActive() || isNearPlaybackEnd()) return;
   const now = Date.now();
   if (P.sessionReadyAt && now - P.sessionReadyAt < READY_GRACE_MS) return;
@@ -3654,11 +3669,12 @@ function bindPlayerControls() {
     }
   });
   $('#cache-save-btn').addEventListener('click', async () => {
-    if (!P.currentUrl || !API.cacheSave) return;
+    const targetUrl = P.cacheSourceUrl || P.currentUrl;
+    if (!targetUrl || !API.cacheSave) return;
     const btn = $('#cache-save-btn');
     btn.disabled = true;
     try {
-      const r = await API.cacheSave({ url: P.currentUrl, title: currentCacheTitle() });
+      const r = await API.cacheSave({ url: targetUrl, title: currentCacheTitle() });
       if (r && r.ok) toast('已保存到：' + r.path, 3500);
       else if (r && !r.canceled) toast(r.error || '保存失败');
     } catch (e) {
@@ -5215,7 +5231,7 @@ async function refreshDownloadsPage() {
         $('#player-title-text').textContent = P.title;
         $('#player-sub').textContent = '边看边缓存 · 本地离线播放';
         $('#player-line-name').textContent = '本地缓存';
-        loadMedia(pr.streamUrl, 0, { sourceName: '本地缓存', flag: '离线', episodes: [{ name: '缓存文件', url: pr.streamUrl }] });
+        loadMedia(pr.streamUrl, 0, { sourceName: '本地缓存', flag: '离线', isM3u8: !!pr.isM3u8, isLocalCache: true, episodes: [{ name: '缓存文件', url: pr.streamUrl }] });
       });
       const saveBtn = card.querySelector('.mc-save-btn');
       if (saveBtn) saveBtn.addEventListener('click', async () => {

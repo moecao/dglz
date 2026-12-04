@@ -161,18 +161,28 @@ fn parse_master_best(text: &str, base: &Url) -> Option<Url> {
     best_url
 }
 
-fn parse_segments(text: &str, base: &Url) -> Vec<Url> {
+fn parse_segments(text: &str, base: &Url) -> Vec<(Url, f64)> {
     let mut segs = Vec::new();
+    let mut pending_dur = 10.0_f64;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let num_str = rest.split(',').next().unwrap_or("").trim();
+            if let Ok(d) = num_str.parse::<f64>() {
+                if d > 0.0 && d.is_finite() {
+                    pending_dur = d;
+                }
+            }
             continue;
         }
         if line.starts_with("#EXT-X-MAP:") {
             if let Some(rest) = line.split("URI=\"").nth(1) {
                 if let Some(uri) = rest.split('"').next() {
                     if let Ok(u) = base.join(uri) {
-                        segs.push(u);
+                        segs.push((u, 0.0));
                     }
                 }
             }
@@ -182,7 +192,8 @@ fn parse_segments(text: &str, base: &Url) -> Vec<Url> {
             continue;
         }
         if let Ok(u) = base.join(line) {
-            segs.push(u);
+            segs.push((u, pending_dur));
+            pending_dur = 10.0;
         }
     }
     segs
@@ -218,6 +229,7 @@ async fn run_hls(key: String, gen: u64, url: Url, referer: String, out_path: Pat
     let mut file = std::fs::File::create(&part_path).map_err(|e| format!("创建缓存文件失败: {}", e))?;
     let mut done = 0u64;
     let mut total_bytes = 0u64;
+    let mut seg_meta: Vec<Value> = Vec::with_capacity(segs.len());
     let concurrency = state::snapshot()["preferences"]["cacheConcurrency"]
         .as_u64()
         .unwrap_or(8)
@@ -231,15 +243,18 @@ async fn run_hls(key: String, gen: u64, url: Url, referer: String, out_path: Pat
             return Ok(());
         }
         let mut futs = Vec::with_capacity(chunk.len());
-        for seg_url in chunk {
+        for (seg_url, _) in chunk {
             let r = referer.clone();
             futs.push(async move { fetch_bytes(seg_url, &r).await });
         }
         let results = futures_util::future::join_all(futs).await;
-        for res in results {
+        for (idx, res) in results.into_iter().enumerate() {
             if let Ok((data, _)) = res {
+                let offset = total_bytes;
                 file.write_all(&data).map_err(|e| format!("写入缓存失败: {}", e))?;
                 let blen = data.len() as u64;
+                let dur = chunk[idx].1;
+                seg_meta.push(json!([offset, blen, dur]));
                 total_bytes += blen;
                 chunk_bytes += blen;
                 done += 1;
@@ -265,6 +280,10 @@ async fn run_hls(key: String, gen: u64, url: Url, referer: String, out_path: Pat
     file.flush().map_err(|e| format!("刷新缓存失败: {}", e))?;
     drop(file);
     std::fs::rename(&part_path, &out_path).map_err(|e| format!("保存缓存文件失败: {}", e))?;
+    let segs_path = cache_dir().join(format!("{}.segs.json", key));
+    if let Ok(s) = serde_json::to_string(&seg_meta) {
+        let _ = std::fs::write(&segs_path, s);
+    }
     Ok(())
 }
 
@@ -376,6 +395,7 @@ fn evict_if_over_quota() {
             used = used.saturating_sub(len);
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                 let _ = std::fs::remove_file(meta_path_for(stem));
+                let _ = std::fs::remove_file(dir.join(format!("{}.segs.json", stem)));
             }
         }
     }
@@ -485,7 +505,7 @@ pub fn start(args: &Value) -> Value {
         }
     });
 
-    json!({ "ok": true, "status": "caching", "progress": 0, "done": 0, "total": 0, "bytes": 0, "ext": ext, "url": sv(&args["url"]), "cacheDir": cache_dir().to_string_lossy() })
+    json!({ "ok": true, "id": key, "status": "caching", "progress": 0, "done": 0, "total": 0, "bytes": 0, "ext": ext, "url": sv(&args["url"]), "cacheDir": cache_dir().to_string_lossy() })
 }
 
 fn status_json(e: &CacheEntry) -> Value {
@@ -498,6 +518,7 @@ fn status_json(e: &CacheEntry) -> Value {
     };
     json!({
         "ok": true,
+        "id": key_of(&e.url),
         "status": e.status,
         "progress": progress,
         "done": e.done,
@@ -639,7 +660,7 @@ pub fn remove(args: &Value) -> Value {
     }
     JOBS.lock().remove(&id);
     let dir = cache_dir();
-    for ext in ["ts", "mp4", "mkv", "mov", "part", "meta.json"] {
+    for ext in ["ts", "mp4", "mkv", "mov", "part", "meta.json", "segs.json"] {
         let _ = std::fs::remove_file(dir.join(format!("{}.{}", id, ext)));
     }
     json!({ "ok": true })
@@ -655,8 +676,13 @@ pub fn play_url(args: &Value) -> Value {
         let fname = format!("{}.{}", id, ext);
         let p = dir.join(&fname);
         if p.exists() {
+            if ext == "ts" && dir.join(format!("{}.segs.json", id)).exists() {
+                if let Some(stream_url) = proxy::local_cache_url(&format!("{}.m3u8", id)) {
+                    return json!({ "ok": true, "streamUrl": stream_url, "ext": ext, "isM3u8": true, "fileName": fname });
+                }
+            }
             if let Some(stream_url) = proxy::local_cache_url(&fname) {
-                return json!({ "ok": true, "streamUrl": stream_url, "ext": ext, "fileName": fname });
+                return json!({ "ok": true, "streamUrl": stream_url, "ext": ext, "isM3u8": false, "fileName": fname });
             }
         }
     }

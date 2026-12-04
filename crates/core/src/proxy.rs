@@ -710,7 +710,56 @@ async fn handle_local_cache(
     if name.contains('/') || name.contains('\\') || name.contains("..") {
         return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap_or_default();
     }
-    let path = crate::state::cache_root_dir().join("media_cache").join(&name);
+    let media_dir = crate::state::cache_root_dir().join("media_cache");
+    if let Some(stem) = name.strip_suffix(".m3u8") {
+        let segs_path = media_dir.join(format!("{}.segs.json", stem));
+        let ts_name = format!("{}.ts", stem);
+        let ts_path = media_dir.join(&ts_name);
+        let Ok(raw_segs) = tokio::fs::read_to_string(&segs_path).await else {
+            return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+        };
+        if !ts_path.exists() {
+            return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+        }
+        let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw_segs) else {
+            return cors(Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR)).body(Body::empty()).unwrap_or_default();
+        };
+        let ts_url = local_cache_url(&ts_name).unwrap_or(ts_name);
+        let mut max_dur = 1.0_f64;
+        for it in &items {
+            if let Some(d) = it.get(2).and_then(|v| v.as_f64()) {
+                if d > max_dur { max_dur = d; }
+            }
+        }
+        let target_dur = max_dur.ceil().max(1.0) as u64;
+        let mut m3u8 = format!(
+            "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n",
+            target_dur
+        );
+        for it in &items {
+            let offset = it.get(0).and_then(|v| v.as_u64()).unwrap_or(0);
+            let blen = it.get(1).and_then(|v| v.as_u64()).unwrap_or(0);
+            let dur = it.get(2).and_then(|v| v.as_f64()).unwrap_or(10.0);
+            if blen == 0 {
+                continue;
+            }
+            if dur <= 0.0 {
+                m3u8.push_str(&format!("#EXT-X-MAP:URI=\"{}\",BYTERANGE=\"{}@{}\"\n", ts_url, blen, offset));
+            } else {
+                m3u8.push_str(&format!("#EXTINF:{:.3},\n#EXT-X-BYTERANGE:{}@{}\n{}\n", dur, blen, offset, ts_url));
+            }
+        }
+        m3u8.push_str("#EXT-X-ENDLIST\n");
+        let b = cors(Response::builder().status(StatusCode::OK))
+            .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+            .header(header::CONTENT_LENGTH, m3u8.len().to_string())
+            .header(header::CACHE_CONTROL, "no-store");
+        if method == Method::HEAD {
+            return b.body(Body::empty()).unwrap_or_default();
+        }
+        return b.body(Body::from(m3u8)).unwrap_or_default();
+    }
+    let path = media_dir.join(&name);
     let Ok(meta) = tokio::fs::metadata(&path).await else {
         return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
     };
