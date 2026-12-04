@@ -265,6 +265,21 @@ async function boot() {
     API.onRemoteCommand(handleRemoteCommand);
     API.onSyncUpdated(onSyncUpdated);
     if (API.onGstMissing) API.onGstMissing(onGstMissing);
+  if (API.onMiniSync) API.onMiniSync(data => {
+    if (!data) return;
+    P.externalMini = false;
+    if (data.restore && P.active && P.currentUrl) {
+      showPlayer();
+      const curLine = (P.lines && P.lines[P.lineIndex]) || {};
+      loadMedia(P.currentUrl, Number(data.currentTime) || 0, { ...curLine, isLocalCache: !!P.playingLocalCache });
+      if (data.paused) {
+        const v = $('#video');
+        if (v) v.addEventListener('playing', () => { try { v.pause(); } catch (_) {} }, { once: true });
+      }
+    } else if (data.closed) {
+      hidePlayer();
+    }
+  });
     await refreshSyncUI();
     if (syncInfo.loggedIn) pullHistory(true);
     checkForUpdate(false);
@@ -2605,7 +2620,7 @@ function updateCacheUI(st) {
     if (saveBtn) saveBtn.disabled = false;
     if (retryBtn) retryBtn.classList.add('hidden');
     stopCachePoll();
-    if (P.active && !P.live && !P.p2pStreamId && !P.playingLocalCache && st.id && API.cachePlay && !P.switching) {
+    if (P.active && !P.live && !P.p2pStreamId && !P.playingLocalCache && !P.externalMini && st.id && API.cachePlay && !P.switching) {
       const cacheId = st.id;
       API.cachePlay(cacheId).then(pr => {
         if (!P.active || P.live || P.p2pStreamId || P.playingLocalCache || P.switching) return;
@@ -2671,6 +2686,42 @@ function startMediaCache(url) {
   }).catch(() => {});
 }
 
+async function openExternalMiniPlayer() {
+  if (!API.miniOpen || !P.active || !P.currentUrl) return false;
+  const v = $('#video');
+  const curLine = (P.lines && P.lines[P.lineIndex]) || {};
+  const isP2p = !!(curLine.isP2P) || P.currentUrl.includes('/p2p/');
+  const isLocalCache = !!P.playingLocalCache || P.currentUrl.includes('/local-cache/');
+  const isM3u8 = !isP2p && (!!(curLine.isM3u8) || /\.m3u8(?:$|\?)/i.test(P.currentUrl) || P.currentUrl.toLowerCase().includes('m3u8'));
+  const streamUrl = (isP2p || isLocalCache) ? P.currentUrl : proxyUrl(P.currentUrl, P.referer || originOf(P.currentUrl));
+  try {
+    const r = await API.miniOpen({
+      streamUrl,
+      title: P.title || '四叶草TV',
+      sub: ($('#player-sub') && $('#player-sub').textContent) || '',
+      currentTime: (v && isFinite(v.currentTime)) ? v.currentTime : 0,
+      paused: v ? v.paused : false,
+      volume: v ? v.volume : 1,
+      playbackRate: v ? v.playbackRate : 1,
+      isM3u8,
+      isP2P: isP2p,
+      isLocalCache
+    });
+    if (r && r.ok) {
+      P.externalMini = true;
+      destroyHls();
+      stopWatchdog();
+      if (v) { try { v.pause(); } catch (_) {} }
+      const pl = $('#player');
+      if (pl) pl.classList.add('hidden');
+      document.body.style.overflow = '';
+      toast('已弹出独立系统悬浮小窗，可拖出主窗口到屏幕任意位置', 3000);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
 function setMiniPlayer(mini) {
   const pl = $('#player');
   const btn = $('#player-mini-btn');
@@ -2691,6 +2742,10 @@ function setMiniPlayer(mini) {
 }
 
 function showPlayer() {
+  if (P.externalMini) {
+    P.externalMini = false;
+    if (API.miniClose) API.miniClose().catch(() => {});
+  }
   const pl = $('#player');
   pl.classList.remove('hidden');
   P.active = true;
@@ -2698,6 +2753,10 @@ function showPlayer() {
 }
 
 function hidePlayer() {
+  if (P.externalMini) {
+    P.externalMini = false;
+    if (API.miniClose) API.miniClose().catch(() => {});
+  }
   setMiniPlayer(false);
   saveHistoryNow(true);
   S.quick = null;
@@ -4484,7 +4543,12 @@ function bindSettings() {
   if ($('#set-cache-threads')) $('#set-cache-threads').addEventListener('change', e => syncCacheThreads(e.target.value));
   if ($('#player-cache-threads')) $('#player-cache-threads').addEventListener('change', e => syncCacheThreads(e.target.value));
   const miniBtn = $('#player-mini-btn');
-  if (miniBtn) miniBtn.addEventListener('click', () => {
+  if (miniBtn) miniBtn.addEventListener('click', async () => {
+    const isDesktop = !/Android|iPhone|iPad/i.test(navigator.userAgent || '');
+    if (isDesktop && API.miniOpen && !$('#player').classList.contains('mini')) {
+      const ok = await openExternalMiniPlayer();
+      if (ok) return;
+    }
     const isMini = !$('#player').classList.contains('mini');
     setMiniPlayer(isMini);
     toast(isMini ? '已切换为独立悬浮小窗，可拖动位置并继续浏览原界面' : '已还原全窗播放');

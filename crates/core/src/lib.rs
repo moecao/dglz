@@ -34,8 +34,12 @@ mod update;
 #[cfg(test)]
 mod immunity_tests;
 
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+
+static MINI_STATE: Lazy<Mutex<Option<Value>>> = Lazy::new(|| Mutex::new(None));
 
 /// 统一 IPC 分派：channel 名与旧版 Electron ipcMain 保持一致。
 /// 由 app 壳的 #[tauri::command] ipc 调用；未实现的 channel 返回 {ok:false}。
@@ -129,6 +133,10 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
         }
         "search:cancel" => Ok(search::cancel()),
         "search:all" => Ok(search::ipc_search_all(&app, &args).await),
+        "player:mini-open" => Ok(mini_open(&app, &args)),
+        "player:mini-state" => Ok(MINI_STATE.lock().clone().unwrap_or(Value::Null)),
+        "player:mini-sync" => Ok(mini_sync(&app, &args)),
+        "player:mini-close" => Ok(mini_close(&app)),
         other => match sync::ipc(other, &args).await {
             Some(v) => Ok(v),
             None => Ok(json!({ "ok": false, "error": format!("未实现: {}", other) })),
@@ -200,4 +208,67 @@ pub async fn serve_cover(req: tauri::http::Request<Vec<u8>>) -> tauri::http::Res
 /// 应用退出清理：由 app 壳的 RunEvent::Exit 调用。
 pub fn shutdown() {
     power::shutdown();
+}
+
+fn mini_open(app: &tauri::AppHandle, args: &Value) -> Value {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::{Emitter, Manager};
+        *MINI_STATE.lock() = Some(args.clone());
+        if let Some(w) = app.get_webview_window("mini-player") {
+            let _ = w.show();
+            let _ = w.set_focus();
+            let _ = w.emit("mini:load", args);
+            return json!({ "ok": true });
+        }
+        match tauri::WebviewWindowBuilder::new(
+            app,
+            "mini-player",
+            tauri::WebviewUrl::App("mini.html".into()),
+        )
+        .title("四叶草TV 小窗")
+        .inner_size(440.0, 268.0)
+        .min_inner_size(280.0, 170.0)
+        .decorations(false)
+        .always_on_top(true)
+        .resizable(true)
+        .skip_taskbar(true)
+        .focused(true)
+        .build()
+        {
+            Ok(_) => json!({ "ok": true }),
+            Err(e) => json!({ "ok": false, "error": format!("创建小窗失败: {}", e) }),
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, args);
+        json!({ "ok": false, "error": "移动端不支持桌面独立小窗" })
+    }
+}
+
+fn mini_sync(app: &tauri::AppHandle, args: &Value) -> Value {
+    use tauri::{Emitter, Manager};
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.emit("mini:sync", args);
+        if args["restore"].as_bool() == Some(true) {
+            let _ = main.unminimize();
+            let _ = main.show();
+            let _ = main.set_focus();
+        }
+    }
+    if args["restore"].as_bool() == Some(true) || args["closed"].as_bool() == Some(true) {
+        if let Some(w) = app.get_webview_window("mini-player") {
+            let _ = w.close();
+        }
+    }
+    json!({ "ok": true })
+}
+
+fn mini_close(app: &tauri::AppHandle) -> Value {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("mini-player") {
+        let _ = w.close();
+    }
+    json!({ "ok": true })
 }

@@ -89,12 +89,17 @@
     magnetResumeDownload: id => call('magnet:resume-download', { id }),
     magnetRemoveDownload: (id, deleteFiles = true) => call('magnet:remove-download', { id, deleteFiles }),
     magnetPlayDownload: id => call('magnet:play-download', { id }),
+    miniOpen: payload => call('player:mini-open', payload),
+    miniState: () => call('player:mini-state'),
+    miniSync: payload => call('player:mini-sync', payload),
+    miniClose: () => call('player:mini-close'),
     onSearchProgress: cb => on('search:progress', cb),
     onMagnetSearchProgress: cb => on('magnet:search-progress', cb),
     onDetailPartial: cb => on('detail:partial', cb),
     onRemoteCommand: cb => on('remote:command', cb),
     onSyncUpdated: cb => on('sync:updated', cb),
     onPanCookieCaptured: cb => on('pan:cookie-captured', cb),
-    onGstMissing: cb => on('gst:missing', cb)
+    onGstMissing: cb => on('gst:missing', cb),
+    onMiniSync: cb => on('mini:sync', cb)
   };
 })();
