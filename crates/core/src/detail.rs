@@ -181,7 +181,7 @@ impl<'a> State<'a> {
         }
         let mut pending = FuturesUnordered::new();
         let mut it = cands.iter();
-        for c in it.by_ref().take(12) {
+        for c in it.by_ref().take(16) {
             pending.push(fetch_one(c));
         }
         let dl = tokio::time::Instant::from_std(self.detail_deadline);
@@ -225,9 +225,9 @@ pub async fn aggregate(app: &AppHandle, video: &Value, sources: &Value, token: V
     if sv(&video["name"]).is_empty() {
         return vec![];
     }
-    let search_deadline = Instant::now() + Duration::from_millis(2500);
+    let search_deadline = Instant::now() + Duration::from_millis(4000);
     let mut st = State { app, token, lines: vec![], reported: 0, detail_deadline: Instant::now() + Duration::from_millis(6000) };
-    let max_candidates = 16;
+    let max_candidates = 28;
     let mut reference = video.clone();
     let mut pending: Vec<Cand> = vec![];
     let (mut strict, mut fuzzy): (Vec<Cand>, Vec<Cand>) = (vec![], vec![]);
@@ -288,7 +288,7 @@ pub async fn aggregate(app: &AppHandle, video: &Value, sources: &Value, token: V
     let mut last: Vec<Cand> = pending;
     last.extend(if !strict.is_empty() { strict } else { fuzzy });
     // 确保搜索完成后仍有充足窗口拉取候选线路详情
-    st.detail_deadline = Instant::now() + Duration::from_millis(3500);
+    st.detail_deadline = Instant::now() + Duration::from_millis(4500);
     st.fetch_details(&last).await;
     st.lines
 }

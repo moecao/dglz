@@ -226,15 +226,25 @@ pub async fn search_all_sources(name: &str, deadline: Option<Instant>) -> Vec<Va
         .into_iter()
         .filter(|s| s.searchable != 0 && !config::is_site_in_cooldown(&s.key))
         .collect();
-    sites.sort_by_key(|s| config::site_latency_score(&s.key));
-    if sites.len() > 48 {
-        sites.truncate(48);
+    sites.sort_by_key(|s| {
+        let low = format!("{} {}", s.name, s.key).to_lowercase();
+        let deprioritize = if low.contains("建安") || low.contains("jinenge") || low.contains("u酷") || low.contains("ukuzy") || low.contains("ukuapi") || s.name.starts_with("影视·") || s.name.starts_with("影视┃") {
+            2u8
+        } else if low.contains("网盘") || low.contains("玩偶") || low.contains("wogg") || low.contains("夸克") || low.contains("阿里") {
+            1u8
+        } else {
+            0u8
+        };
+        (deprioritize, config::site_latency_score(&s.key))
+    });
+    if sites.len() > 96 {
+        sites.truncate(96);
     }
     let mut found: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
     let mut pending = futures_util::stream::FuturesUnordered::new();
     let mut it = sites.iter();
-    for site in it.by_ref().take(24) {
+    for site in it.by_ref().take(32) {
         pending.push(search_one_for_detail(site, name));
     }
     loop {

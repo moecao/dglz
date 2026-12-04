@@ -271,8 +271,7 @@ pub async fn resolve(reference: &Value) -> Value {
         "remarks": flex(&reference["remarks"]), "pic": poster(&flex(&reference["pic"])), "content": flex(&reference["content"])
     });
     let did = { let a = flex(&reference["doubanId"]); if a.is_empty() { flex(&reference["vodId"]) } else { a } };
-    let tn = flex(&rf["typeName"]);
-    if name.is_empty() || !TYPES.iter().any(|t| t.1 == tn || t.2 == tn) {
+    if name.is_empty() {
         return json!({ "ok": false, "error": NOT_FOUND });
     }
     if !did.is_empty() {
@@ -280,7 +279,19 @@ pub async fn resolve(reference: &Value) -> Value {
             return json!({ "ok": true, "video": v, "sources": s });
         }
     }
-    let items = search::search_quiet(&name).await;
+    let mut items = search::search_quiet(&name).await;
+    if items.is_empty() {
+        let stripped = name
+            .trim_matches(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
+            .split(['：', ':'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !stripped.is_empty() && stripped != name {
+            items = search::search_quiet(&stripped).await;
+        }
+    }
     let mut cands: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
     for strict in [true, false] {
