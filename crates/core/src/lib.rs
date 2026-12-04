@@ -57,9 +57,16 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
         "sources:probe" => Ok(config::ipc_sources_probe(&args).await),
         "sources:cache-all" => Ok(config::ipc_sources_cache_all(&args).await),
         "sources:pick-dir" => {
-            use tauri_plugin_dialog::DialogExt;
-            let p = app.dialog().file().set_title("选择本地 TVBox 源目录").blocking_pick_folder();
-            Ok(p.map(|f| json!(f.to_string())).unwrap_or(Value::Null))
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                use tauri_plugin_dialog::DialogExt;
+                let p = app.dialog().file().set_title("选择本地 TVBox 源目录").blocking_pick_folder();
+                Ok(p.map(|f| json!(f.to_string())).unwrap_or(Value::Null))
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                Ok(Value::Null)
+            }
         }
         "pan:cookies-get" => Ok(config::ipc_pan_cookies_get()),
         "pan:cookies-set" => Ok(config::ipc_pan_cookies_set(&args)),
@@ -248,27 +255,37 @@ fn mini_open(app: &tauri::AppHandle, args: &Value) -> Value {
 }
 
 fn mini_sync(app: &tauri::AppHandle, args: &Value) -> Value {
-    use tauri::{Emitter, Manager};
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.emit("mini:sync", args);
-        if args["restore"].as_bool() == Some(true) {
-            let _ = main.unminimize();
-            let _ = main.show();
-            let _ = main.set_focus();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::{Emitter, Manager};
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.emit("mini:sync", args);
+            if args["restore"].as_bool() == Some(true) {
+                let _ = main.unminimize();
+                let _ = main.show();
+                let _ = main.set_focus();
+            }
+        }
+        if args["restore"].as_bool() == Some(true) || args["closed"].as_bool() == Some(true) {
+            if let Some(w) = app.get_webview_window("mini-player") {
+                let _ = w.close();
+            }
         }
     }
-    if args["restore"].as_bool() == Some(true) || args["closed"].as_bool() == Some(true) {
-        if let Some(w) = app.get_webview_window("mini-player") {
-            let _ = w.close();
-        }
-    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = (app, args);
     json!({ "ok": true })
 }
 
 fn mini_close(app: &tauri::AppHandle) -> Value {
-    use tauri::Manager;
-    if let Some(w) = app.get_webview_window("mini-player") {
-        let _ = w.close();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::Manager;
+        if let Some(w) = app.get_webview_window("mini-player") {
+            let _ = w.close();
+        }
     }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = app;
     json!({ "ok": true })
 }
