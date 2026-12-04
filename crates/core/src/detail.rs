@@ -2,6 +2,7 @@
 
 use crate::{cms, config, douban, http, matching, names, search};
 use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -167,38 +168,41 @@ impl<'a> State<'a> {
     }
 
     async fn fetch_details(&mut self, cands: &[Cand]) {
-        for chunk in cands.chunks(8) {
-            if Instant::now() >= self.detail_deadline {
-                break;
-            }
-            let results = join_all(chunk.iter().map(|c| async move {
-                let site = match config::site_for_key(&sv(&c.video["siteKey"])) {
-                    Some(s) => s,
-                    None => {
-                        log::warn!("[detail] 候选站点 key 未配置，跳过该候选: {}", sv(&c.video["siteKey"]));
-                        return None;
-                    }
-                };
-                let t0 = Instant::now();
-                let res = cms::detail(&site, &sv(&c.video["vodId"]), 4).await;
-                let ms = t0.elapsed().as_millis().max(1) as i64;
-                config::record_site_health(&site.key, res.is_ok(), ms as u64);
-                let d = match res {
-                    Ok(d) => d,
-                    Err(e) => {
-                        log::warn!("[detail] 获取详情失败，跳过该候选: {}", e);
-                        return None;
-                    }
-                };
-                if sv(&d["playUrl"]).is_empty() { return None; }
-                let measured = if c.speed > 0 { c.speed } else { ms };
-                Some((d, measured, c.order))
-            })).await;
-            for (d, speed, order) in results.into_iter().flatten() {
-                merge_line(&mut self.lines, &d, speed, order);
-            }
-            self.report();
+        async fn fetch_one(c: &Cand) -> Option<(Value, i64, i64)> {
+            let site = config::site_for_key(&sv(&c.video["siteKey"]))?;
+            let t0 = Instant::now();
+            let res = cms::detail(&site, &sv(&c.video["vodId"]), 3).await;
+            let ms = t0.elapsed().as_millis().max(1) as i64;
+            config::record_site_health(&site.key, res.is_ok(), ms as u64);
+            let d = res.ok()?;
+            if sv(&d["playUrl"]).is_empty() { return None; }
+            let measured = if c.speed > 0 { c.speed } else { ms };
+            Some((d, measured, c.order))
         }
+        let mut pending = FuturesUnordered::new();
+        let mut it = cands.iter();
+        for c in it.by_ref().take(12) {
+            pending.push(fetch_one(c));
+        }
+        let dl = tokio::time::Instant::from_std(self.detail_deadline);
+        let mut batch_hits = 0usize;
+        loop {
+            let item = match tokio::time::timeout_at(dl, pending.next()).await {
+                Ok(Some(res)) => res,
+                _ => break,
+            };
+            if let Some(c) = it.next() {
+                pending.push(fetch_one(c));
+            }
+            if let Some((d, speed, order)) = item {
+                merge_line(&mut self.lines, &d, speed, order);
+                batch_hits += 1;
+                if batch_hits % 2 == 1 {
+                    self.report();
+                }
+            }
+        }
+        self.report();
     }
 }
 
@@ -221,8 +225,8 @@ pub async fn aggregate(app: &AppHandle, video: &Value, sources: &Value, token: V
     if sv(&video["name"]).is_empty() {
         return vec![];
     }
-    let search_deadline = Instant::now() + Duration::from_secs(5);
-    let mut st = State { app, token, lines: vec![], reported: 0, detail_deadline: Instant::now() + Duration::from_secs(10) };
+    let search_deadline = Instant::now() + Duration::from_millis(2500);
+    let mut st = State { app, token, lines: vec![], reported: 0, detail_deadline: Instant::now() + Duration::from_millis(6000) };
     let max_candidates = 16;
     let mut reference = video.clone();
     let mut pending: Vec<Cand> = vec![];
@@ -284,7 +288,7 @@ pub async fn aggregate(app: &AppHandle, video: &Value, sources: &Value, token: V
     let mut last: Vec<Cand> = pending;
     last.extend(if !strict.is_empty() { strict } else { fuzzy });
     // 确保搜索完成后仍有充足窗口拉取候选线路详情
-    st.detail_deadline = Instant::now() + Duration::from_secs(6);
+    st.detail_deadline = Instant::now() + Duration::from_millis(3500);
     st.fetch_details(&last).await;
     st.lines
 }

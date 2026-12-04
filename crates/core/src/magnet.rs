@@ -1495,7 +1495,7 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
         target_year.as_deref(),
         &media_info,
         &mut all_raw,
-        3500,
+        2000,
     )
     .await;
 
@@ -1512,7 +1512,7 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
             .iter()
             .copied()
             .filter(|s| s.wave >= 2)
-            .take(48)
+            .take(32)
             .collect();
         run_wave_queries(
             &wave23_sites,
@@ -1525,7 +1525,7 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
             target_year.as_deref(),
             &media_info,
             &mut all_raw,
-            3500,
+            2000,
         )
         .await;
         items = filter_and_rank(all_raw, &query_variants, target_year.as_deref(), &media_info);

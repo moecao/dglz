@@ -1682,10 +1682,11 @@ async function openDetail(video, sources) {
   syncFavoriteButton();
   loadDetailActors(video, token);
   loadDetailPhotos(video, token);
-  if (S.prefs.preloadDetail !== false && API.panSearch && video.name) {
-    const cleanPanKw = String(video.name).replace(/[\[\(（【][^\]\)）】]*[\]\)）】]/g, '').trim();
-    if (cleanPanKw) {
-      API.panSearch({ keyword: cleanPanKw, provider: 'all' }).catch(() => {});
+  if (S.prefs.preloadDetail !== false && video.name) {
+    const cleanKw = String(video.name).replace(/[\[\(（【][^\]\)）】]*[\]\)）】]/g, '').trim();
+    if (cleanKw) {
+      if (API.panSearch) API.panSearch({ keyword: cleanKw, provider: 'all' }).catch(() => {});
+      if (API.magnetSearch) API.magnetSearch({ keyword: cleanKw, enTitle: video.vodEn || video.enName || '', year: video.year || '' }).catch(() => {});
     }
   }
 
@@ -2463,7 +2464,7 @@ async function openActorWorks(actorName, celebrityId = '') {
 }
 
 async function searchAndAttachPanLines(title) {
-  const kw = String(title || '').trim();
+  const kw = String(title || '').replace(/[\[\(（【][^\]\)）】]*[\]\)）】]/g, '').trim() || String(title || '').trim();
   if (!kw || !API.panSearch) return;
   toast('正在并发检索各大网盘资源…');
   const r = await API.panSearch({ keyword: kw, provider: 'all' });
@@ -2501,9 +2502,12 @@ async function searchAndAttachPanLines(title) {
 }
 
 async function searchAndAttachMagnets(title) {
-  const kw = String(title || '').trim();
+  const kw = String(title || '').replace(/[\[\(（【][^\]\)）】]*[\]\)）】]/g, '').trim() || String(title || '').trim();
   if (!kw || !API.magnetSearch) return;
   const v = (S.detail && S.detail.video) || {};
+  const statusEl0 = $('#detail-ep-status');
+  if (statusEl0) statusEl0.textContent = '正在搜索磁力/P2P资源…';
+  toast('正在并发检索磁力/P2P资源…');
   const r = await API.magnetSearch({
     keyword: kw,
     enTitle: v.vodEn || v.enName || '',
@@ -2725,11 +2729,12 @@ async function playEpisode(line, epIndex, startAt) {
   renderLineDrawer();
   renderEpisodeDrawer(line);
 
+  const myPlayToken = (P.playToken = (P.playToken || 0) + 1);
   setPlayerStatus('正在解析播放地址…');
   let mediaURL = ep.url;
   if (!isPlayableUrl(mediaURL)) {
     const r = await API.resolveParse(mediaURL);
-    if (!P.active) return;
+    if (!P.active || myPlayToken !== P.playToken) return;
     if (!r || !r.ok) {
       P.switching = false;
       if (!P.live && P.lines && P.lines.length > 1) {
@@ -2878,6 +2883,8 @@ function loadMedia(url, startAt, line) {
     });
     P.hls = hls;
     hls.on(Hls.Events.MANIFEST_PARSED, onReady);
+    v.addEventListener('canplay', onReady, { once: true });
+    v.addEventListener('playing', onReady, { once: true });
     const MEDIA_ERROR_MAX_RETRY = 3;
     hls.on(Hls.Events.ERROR, (_evt, data) => {
       if (!data || !data.fatal) return;
@@ -2900,9 +2907,13 @@ function loadMedia(url, startAt, line) {
   } else if (isM3U8 && v.canPlayType('application/vnd.apple.mpegurl')) {
     v.src = proxied;
     v.addEventListener('loadedmetadata', onReady, { once: true });
+    v.addEventListener('canplay', onReady, { once: true });
+    v.addEventListener('playing', onReady, { once: true });
   } else {
     v.src = proxied;
     v.addEventListener('loadedmetadata', onReady, { once: true });
+    v.addEventListener('canplay', onReady, { once: true });
+    v.addEventListener('playing', onReady, { once: true });
   }
 
   v.addEventListener('error', () => {
@@ -2923,6 +2934,10 @@ function startWatchdog() {
     if (!P.active || P.switching) return;
     const v = $('#video');
     if (v.paused || v.ended) { stale = 0; return; }
+    if (v.readyState >= 2 && !$('#player-status').classList.contains('hidden')) {
+      P.playbackStarted = true;
+      setPlayerStatus(null);
+    }
     if (v.currentTime === lastTime) stale++;
     else { stale = 0; lastTime = v.currentTime; }
     if (stale >= 6 && P.lines.length > 1) {
@@ -3514,7 +3529,7 @@ function bindPlayerControls() {
   v.addEventListener('pause', () => { $('#btn-play').textContent = '▶'; pl.classList.remove('idle'); });
   // 卡顿统计：waiting/playing 成对统计缓冲时长，seeking 标记快进快退窗口
   v.addEventListener('waiting', () => handleBufferState(true));
-  v.addEventListener('playing', () => handleBufferState(false));
+  v.addEventListener('playing', () => { P.playbackStarted = true; setPlayerStatus(null); handleBufferState(false); });
   v.addEventListener('seeking', () => { P.lastSeekAt = Date.now(); });
   v.addEventListener('seeked', () => { P.lastSeekAt = Date.now(); });
   v.addEventListener('timeupdate', () => {

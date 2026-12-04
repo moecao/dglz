@@ -650,11 +650,14 @@ pub async fn ipc_search(args: &Value) -> Value {
             Err(_) => vec![],
         }
     }));
-    let (wogg_list, ps_list, cms_batches) = tokio::join!(
-        query_wogg_pan(Some(kw), &provider),
-        query_pansou(kw),
-        cms_fut
+    let (wogg_res, ps_res, cms_res) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(2600), query_wogg_pan(Some(kw), &provider)),
+        tokio::time::timeout(Duration::from_millis(2600), query_pansou(kw)),
+        tokio::time::timeout(Duration::from_millis(2600), cms_fut)
     );
+    let wogg_list = wogg_res.unwrap_or_default();
+    let ps_list = ps_res.unwrap_or_default();
+    let cms_batches = cms_res.unwrap_or_default();
 
     let mut items: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
