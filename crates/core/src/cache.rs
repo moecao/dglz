@@ -5,16 +5,317 @@ use crate::{proxy, state};
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use url::Url;
 
 static GEN: AtomicU64 = AtomicU64::new(1);
 const MEDIA_CACHE_MAX: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB 磁盘配额
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HlsSeg {
+    url: String,
+    dur: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HlsManifest {
+    referer: String,
+    target_duration: u64,
+    segs: Vec<HlsSeg>,
+}
+
+struct HlsSession {
+    key: String,
+    dir: PathBuf,
+    manifest: HlsManifest,
+    focus_idx: AtomicUsize,
+    cached_mask: Mutex<Vec<bool>>,
+    inflight: Mutex<HashMap<usize, Arc<tokio::sync::Notify>>>,
+}
+
+static HLS_SESSIONS: Lazy<Mutex<HashMap<String, Arc<HlsSession>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn hls_dir_for(key: &str) -> PathBuf {
+    cache_dir().join(key)
+}
+
+fn hls_manifest_path(key: &str) -> PathBuf {
+    hls_dir_for(key).join("manifest.json")
+}
+
+fn hls_seg_path(dir: &std::path::Path, idx: usize) -> PathBuf {
+    dir.join(format!("seg_{:06}.ts", idx))
+}
+
+fn scan_hls_dir_state(dir: &std::path::Path, total: usize) -> (Vec<bool>, u64, u64) {
+    let mut mask = vec![false; total];
+    let mut done = 0u64;
+    let mut bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if let Some(rest) = s.strip_prefix("seg_").and_then(|x| x.strip_suffix(".ts")) {
+                if let Ok(idx) = rest.parse::<usize>() {
+                    if idx < total {
+                        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        if len > 0 {
+                            mask[idx] = true;
+                            done += 1;
+                            bytes += len;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (mask, done, bytes)
+}
+
+fn load_or_init_hls_session(key: &str) -> Option<(Arc<HlsSession>, u64, u64)> {
+    if let Some(sess) = HLS_SESSIONS.lock().get(key).cloned() {
+        let done = sess.cached_mask.lock().iter().filter(|b| **b).count() as u64;
+        let bytes = JOBS.lock().get(key).map(|e| e.bytes).unwrap_or_else(|| dir_bytes(&sess.dir));
+        return Some((sess, done, bytes));
+    }
+    let mp = hls_manifest_path(key);
+    let raw = std::fs::read_to_string(&mp).ok()?;
+    let manifest: HlsManifest = serde_json::from_str(&raw).ok()?;
+    if manifest.segs.is_empty() {
+        return None;
+    }
+    let dir = hls_dir_for(key);
+    let (mask, done, bytes) = scan_hls_dir_state(&dir, manifest.segs.len());
+    let sess = Arc::new(HlsSession {
+        key: key.to_string(),
+        dir,
+        manifest,
+        focus_idx: AtomicUsize::new(0),
+        cached_mask: Mutex::new(mask),
+        inflight: Mutex::new(HashMap::new()),
+    });
+    HLS_SESSIONS.lock().insert(key.to_string(), sess.clone());
+    Some((sess, done, bytes))
+}
+
+fn cached_ranges_for(key: &str) -> Vec<[f64; 2]> {
+    let sess = match HLS_SESSIONS.lock().get(key).cloned() {
+        Some(s) => s,
+        None => return vec![],
+    };
+    let mask = sess.cached_mask.lock();
+    let total = mask.len();
+    if total == 0 {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < total {
+        if !mask[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < total && mask[i] {
+            i += 1;
+        }
+        let s_pct = ((start as f64) * 1000.0 / (total as f64)).round() / 10.0;
+        let e_pct = ((i as f64) * 1000.0 / (total as f64)).round() / 10.0;
+        out.push([s_pct, e_pct.min(100.0)]);
+    }
+    out
+}
+
+pub async fn serve_hls_playlist(id: &str) -> Option<String> {
+    let (sess, _, _) = load_or_init_hls_session(id)?;
+    let target_dur = sess.manifest.target_duration.max(1);
+    let mut m3u8 = format!(
+        "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n",
+        target_dur
+    );
+    for (idx, seg) in sess.manifest.segs.iter().enumerate() {
+        let seg_url = proxy::hls_cache_seg_url(id, idx)?;
+        if seg.dur <= 0.0 {
+            m3u8.push_str(&format!("#EXT-X-MAP:URI=\"{}\"\n", seg_url));
+        } else {
+            m3u8.push_str(&format!("#EXTINF:{:.3},\n{}\n", seg.dur, seg_url));
+        }
+    }
+    m3u8.push_str("#EXT-X-ENDLIST\n");
+    Some(m3u8)
+}
+
+async fn ensure_segment_cached(sess: &Arc<HlsSession>, idx: usize) -> Result<Vec<u8>, String> {
+    let seg = sess.manifest.segs.get(idx).ok_or_else(|| "分片越界".to_string())?;
+    let seg_path = hls_seg_path(&sess.dir, idx);
+
+    // 1. 磁盘已有：直接读取，0 流量秒回
+    if let Ok(bytes) = tokio::fs::read(&seg_path).await {
+        if !bytes.is_empty() {
+            let mut mask = sess.cached_mask.lock();
+            if idx < mask.len() {
+                mask[idx] = true;
+            }
+            return Ok(bytes);
+        }
+    }
+
+    // 2. Singleflight 去重：若后台预取或另一请求正在拉同一分片，等待其落盘后直接读
+    let waiter = {
+        let mut inflight = sess.inflight.lock();
+        if let Some(n) = inflight.get(&idx) {
+            Some(n.clone())
+        } else {
+            inflight.insert(idx, Arc::new(tokio::sync::Notify::new()));
+            None
+        }
+    };
+    if let Some(notify) = waiter {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), notify.notified()).await;
+        if let Ok(bytes) = tokio::fs::read(&seg_path).await {
+            if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+        }
+        // 若前驱失败，继续自己拉取
+        sess.inflight.lock().entry(idx).or_insert_with(|| Arc::new(tokio::sync::Notify::new()));
+    }
+
+    // 3. 下载并原子写入分片
+    let parsed_url = Url::parse(&seg.url).map_err(|e| format!("分片地址无效: {}", e));
+    let fetch_res = match parsed_url {
+        Ok(u) => fetch_bytes(&u, &sess.manifest.referer).await.map(|(b, _)| b),
+        Err(e) => Err(e),
+    };
+
+    let result = match fetch_res {
+        Ok(bytes) if !bytes.is_empty() => {
+            let _ = std::fs::create_dir_all(&sess.dir);
+            let tmp_path = sess.dir.join(format!("seg_{:06}.tmp", idx));
+            let write_ok = tokio::fs::write(&tmp_path, &bytes).await.is_ok()
+                && tokio::fs::rename(&tmp_path, &seg_path).await.is_ok();
+            if write_ok {
+                let (done_now, total_now) = {
+                    let mut mask = sess.cached_mask.lock();
+                    if idx < mask.len() {
+                        mask[idx] = true;
+                    }
+                    (mask.iter().filter(|b| **b).count() as u64, mask.len() as u64)
+                };
+                let mut jobs = JOBS.lock();
+                if let Some(e) = jobs.get_mut(&sess.key) {
+                    e.done = done_now;
+                    e.total = total_now;
+                    e.bytes = e.bytes.saturating_add(bytes.len() as u64);
+                    if total_now > 0 && done_now >= total_now {
+                        e.status = "ready".into();
+                        e.speed_bps = 0;
+                        e.error.clear();
+                    }
+                }
+            }
+            Ok(bytes)
+        }
+        Ok(_) => Err("分片内容为空".into()),
+        Err(e) => Err(e),
+    };
+
+    if let Some(notify) = sess.inflight.lock().remove(&idx) {
+        notify.notify_waiters();
+    }
+    result
+}
+
+pub async fn serve_hls_segment(id: &str, idx: usize) -> Result<Vec<u8>, String> {
+    let (sess, _, _) = load_or_init_hls_session(id).ok_or_else(|| "缓存会话不存在".to_string())?;
+    // 记录播放器当前读取位置，后台预取协程立刻切换为从 idx 往后优先下载！
+    sess.focus_idx.store(idx, Ordering::Relaxed);
+    ensure_segment_cached(&sess, idx).await
+}
+
+async fn run_hls_shared(key: String, gen: u64, sess: Arc<HlsSession>) {
+    let total = sess.manifest.segs.len();
+    if total == 0 {
+        return;
+    }
+    let concurrency = state::snapshot()["preferences"]["cacheConcurrency"]
+        .as_u64()
+        .unwrap_or(8)
+        .clamp(1, 32) as usize;
+    let mut failed_counts: HashMap<usize, u8> = HashMap::new();
+
+    loop {
+        if JOBS.lock().get(&key).map(|e| e.gen != gen).unwrap_or(true) {
+            return;
+        }
+        let focus = sess.focus_idx.load(Ordering::Relaxed).min(total.saturating_sub(1));
+        let batch: Vec<usize> = {
+            let mask = sess.cached_mask.lock();
+            let inflight = sess.inflight.lock();
+            let mut picks = Vec::with_capacity(concurrency);
+            // 优先从播放器当前位置（含拖拽后的新位置）向后顺序预取，尾段完成后再回头补齐前段
+            for idx in (focus..total).chain(0..focus) {
+                if !mask[idx] && !inflight.contains_key(&idx) && failed_counts.get(&idx).copied().unwrap_or(0) < 2 {
+                    picks.push(idx);
+                    if picks.len() >= concurrency {
+                        break;
+                    }
+                }
+            }
+            picks
+        };
+
+        if batch.is_empty() {
+            let all_done = sess.cached_mask.lock().iter().all(|b| *b);
+            let mut jobs = JOBS.lock();
+            if let Some(e) = jobs.get_mut(&key) {
+                if e.gen == gen {
+                    if all_done || e.done > 0 {
+                        e.status = "ready".into();
+                        e.done = e.total.max(e.done);
+                        e.speed_bps = 0;
+                        e.error.clear();
+                    } else {
+                        e.status = "error".into();
+                        e.error = "所有视频分片下载失败".into();
+                    }
+                }
+            }
+            return;
+        }
+
+        let t_batch = std::time::Instant::now();
+        let futs = batch.iter().map(|&idx| {
+            let s = sess.clone();
+            async move { (idx, ensure_segment_cached(&s, idx).await) }
+        });
+        let results = futures_util::future::join_all(futs).await;
+        let mut batch_bytes = 0u64;
+        for (idx, res) in results {
+            match res {
+                Ok(b) => { batch_bytes += b.len() as u64; }
+                Err(_) => { *failed_counts.entry(idx).or_insert(0) += 1; }
+            }
+        }
+        let secs = t_batch.elapsed().as_secs_f64().max(0.05);
+        let inst_bps = (batch_bytes as f64 / secs) as u64;
+        let mut jobs = JOBS.lock();
+        if let Some(e) = jobs.get_mut(&key) {
+            if e.gen != gen {
+                return;
+            }
+            e.speed_bps = if e.speed_bps == 0 { inst_bps } else { (e.speed_bps * 6 + inst_bps * 4) / 10 };
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct CacheEntry {
@@ -199,6 +500,7 @@ fn parse_segments(text: &str, base: &Url) -> Vec<(Url, f64)> {
     segs
 }
 
+#[allow(dead_code)]
 async fn run_hls(key: String, gen: u64, url: Url, referer: String, out_path: PathBuf) -> Result<(), String> {
     let (raw, _) = fetch_bytes(&url, &referer).await?;
     let mut text = String::from_utf8_lossy(&raw).into_owned();
@@ -401,7 +703,7 @@ fn evict_if_over_quota() {
     }
 }
 
-pub fn start(args: &Value) -> Value {
+pub async fn start(args: &Value) -> Value {
     let raw_url = sv(&args["url"]).trim().to_string();
     let referer = sv(&args["referer"]).trim().to_string();
     let title = sv(&args["title"]).trim().to_string();
@@ -414,8 +716,9 @@ pub fn start(args: &Value) -> Value {
     };
 
     let key = key_of(&raw_url);
-    let ext = if is_m3u8_url(&raw_url) { "ts" } else { infer_ext(&raw_url) };
-    let out_path = cache_dir().join(format!("{}.{}", key, ext));
+    let is_hls = is_m3u8_url(&raw_url);
+    let ext = if is_hls { "ts" } else { infer_ext(&raw_url) };
+    let out_path = if is_hls { hls_dir_for(&key) } else { cache_dir().join(format!("{}.{}", key, ext)) };
     if !title.is_empty() {
         write_meta(&key, &title, &raw_url, ext);
     }
@@ -426,14 +729,16 @@ pub fn start(args: &Value) -> Value {
             if !title.is_empty() && cur.title.is_empty() {
                 cur.title = title.clone();
             }
-            if cur.status == "caching" || (cur.status == "ready" && cur.file_path.exists()) {
+            if cur.status == "caching" || (cur.status == "ready" && (cur.file_path.exists() || hls_manifest_path(&key).exists())) {
                 return status_json(cur);
             }
         }
     }
 
-    if out_path.exists() {
-        if let Ok(meta) = std::fs::metadata(&out_path) {
+    // 兼容旧版整片缓存文件命中
+    let legacy_file = cache_dir().join(format!("{}.{}", key, ext));
+    if legacy_file.is_file() {
+        if let Ok(meta) = std::fs::metadata(&legacy_file) {
             if meta.len() > 0 {
                 let entry = CacheEntry {
                     url: raw_url.clone(),
@@ -444,7 +749,7 @@ pub fn start(args: &Value) -> Value {
                     bytes: meta.len(),
                     speed_bps: 0,
                     ext: ext.into(),
-                    file_path: out_path,
+                    file_path: legacy_file,
                     error: String::new(),
                     gen: 0,
                 };
@@ -455,11 +760,144 @@ pub fn start(args: &Value) -> Value {
         }
     }
 
+    // 同片同集若已通过其它线路/动态地址完整缓存（或有未完成的共享 HLS 目录缓存），直接复用/断点续传
+    if !title.is_empty() {
+        if let Some((hit_id, hit_ext, hit_bytes)) = find_ready_by_title(&title) {
+            let stream_url = if hls_manifest_path(&hit_id).exists() {
+                proxy::hls_cache_playlist_url(&hit_id).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            return json!({
+                "ok": true,
+                "id": hit_id,
+                "status": "ready",
+                "progress": 100,
+                "done": 1,
+                "total": 1,
+                "bytes": hit_bytes,
+                "speedBps": 0,
+                "ext": hit_ext,
+                "url": raw_url,
+                "streamUrl": stream_url,
+                "isM3u8": !stream_url.is_empty(),
+                "cachedRanges": [[0.0, 100.0]],
+                "error": "",
+                "cacheDir": cache_dir().to_string_lossy()
+            });
+        }
+        // 同一部影片同一集若切换了线路（新 URL），立刻取消旧线路正在进行的缓存任务，杜绝同时缓存两份
+        let want_canon = canonical_media_key(&title);
+        if !want_canon.is_empty() {
+            let mut jobs = JOBS.lock();
+            let dup_keys: Vec<String> = jobs
+                .iter()
+                .filter(|(k, e)| *k != &key && e.status == "caching" && canonical_media_key(&e.title) == want_canon)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for dk in dup_keys {
+                jobs.remove(&dk);
+            }
+        }
+    }
+
     evict_if_over_quota();
 
     let gen = GEN.fetch_add(1, Ordering::SeqCst);
     let disp_title = if title.is_empty() { "在线缓存影片".into() } else { title.clone() };
     write_meta(&key, &disp_title, &raw_url, ext);
+
+    // HLS 共享分片缓存引擎：先解析或加载已有 manifest.json（支持断点续传），立刻返回本地代理 m3u8 地址
+    if is_hls {
+        let session_opt = if let Some((sess, done, bytes)) = load_or_init_hls_session(&key) {
+            Some((sess, done, bytes))
+        } else {
+            // 拉取并解析 m3u8 播放列表（6 秒超时，失败则前端优雅回退普通在线播放）
+            let fetch_res = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                async {
+                    let (raw, _) = fetch_bytes(&parsed, &referer).await?;
+                    let mut text = String::from_utf8_lossy(&raw).into_owned();
+                    let mut media_url = parsed.clone();
+                    if text.contains("#EXT-X-STREAM-INF") {
+                        if let Some(next_url) = parse_master_best(&text, &parsed) {
+                            let (sub_raw, _) = fetch_bytes(&next_url, &referer).await?;
+                            text = String::from_utf8_lossy(&sub_raw).into_owned();
+                            media_url = next_url;
+                        }
+                    }
+                    let parsed_segs = parse_segments(&text, &media_url);
+                    if parsed_segs.is_empty() {
+                        return Err("未在播放列表中找到视频分片".to_string());
+                    }
+                    let mut max_dur = 1.0_f64;
+                    let segs: Vec<HlsSeg> = parsed_segs
+                        .into_iter()
+                        .map(|(u, d)| {
+                            if d > max_dur { max_dur = d; }
+                            HlsSeg { url: u.to_string(), dur: d }
+                        })
+                        .collect();
+                    let manifest = HlsManifest {
+                        referer: referer.clone(),
+                        target_duration: max_dur.ceil().max(1.0) as u64,
+                        segs,
+                    };
+                    let dir = hls_dir_for(&key);
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Ok(ms) = serde_json::to_string(&manifest) {
+                        let _ = std::fs::write(hls_manifest_path(&key), ms);
+                    }
+                    let total = manifest.segs.len();
+                    let sess = Arc::new(HlsSession {
+                        key: key.clone(),
+                        dir,
+                        manifest,
+                        focus_idx: AtomicUsize::new(0),
+                        cached_mask: Mutex::new(vec![false; total]),
+                        inflight: Mutex::new(HashMap::new()),
+                    });
+                    HLS_SESSIONS.lock().insert(key.clone(), sess.clone());
+                    Ok((sess, 0u64, 0u64))
+                },
+            )
+            .await;
+            match fetch_res {
+                Ok(Ok(tuple)) => Some(tuple),
+                Ok(Err(e)) => return json!({ "ok": false, "error": e }),
+                Err(_) => return json!({ "ok": false, "error": "解析播放列表超时" }),
+            }
+        };
+
+        if let Some((sess, done, bytes)) = session_opt {
+            let total = sess.manifest.segs.len() as u64;
+            let is_ready = total > 0 && done >= total;
+            let entry = CacheEntry {
+                url: raw_url.clone(),
+                title: disp_title,
+                status: if is_ready { "ready".into() } else { "caching".into() },
+                done,
+                total,
+                bytes,
+                speed_bps: 0,
+                ext: "ts".into(),
+                file_path: sess.dir.clone(),
+                error: String::new(),
+                gen,
+            };
+            let res = status_json(&entry);
+            JOBS.lock().insert(key.clone(), entry);
+            if !is_ready {
+                let key_c = key.clone();
+                tauri::async_runtime::spawn(async move {
+                    run_hls_shared(key_c, gen, sess).await;
+                });
+            }
+            return res;
+        }
+    }
+
+    // 非 m3u8 直链（mp4/mkv 等）继续走直链缓存
     let entry = CacheEntry {
         url: raw_url.clone(),
         title: disp_title,
@@ -477,11 +915,7 @@ pub fn start(args: &Value) -> Value {
 
     let key_c = key.clone();
     tauri::async_runtime::spawn(async move {
-        let res = if is_m3u8_url(&raw_url) {
-            run_hls(key_c.clone(), gen, parsed, referer, out_path).await
-        } else {
-            run_direct(key_c.clone(), gen, parsed, referer, out_path).await
-        };
+        let res = run_direct(key_c.clone(), gen, parsed, referer, out_path).await;
         let mut jobs = JOBS.lock();
         if let Some(e) = jobs.get_mut(&key_c) {
             if e.gen != gen {
@@ -509,6 +943,7 @@ pub fn start(args: &Value) -> Value {
 }
 
 fn status_json(e: &CacheEntry) -> Value {
+    let key = key_of(&e.url);
     let progress = if e.status == "ready" {
         100
     } else if e.total > 0 {
@@ -516,9 +951,24 @@ fn status_json(e: &CacheEntry) -> Value {
     } else {
         0
     };
+    let is_hls_dir = hls_manifest_path(&key).exists();
+    let stream_url = if is_hls_dir {
+        proxy::hls_cache_playlist_url(&key).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let ranges = if is_hls_dir {
+        cached_ranges_for(&key)
+    } else if e.status == "ready" {
+        vec![[0.0, 100.0]]
+    } else if progress > 0 {
+        vec![[0.0, progress as f64]]
+    } else {
+        vec![]
+    };
     json!({
         "ok": true,
-        "id": key_of(&e.url),
+        "id": key,
         "status": e.status,
         "progress": progress,
         "done": e.done,
@@ -527,6 +977,10 @@ fn status_json(e: &CacheEntry) -> Value {
         "speedBps": e.speed_bps,
         "ext": e.ext,
         "url": e.url,
+        "streamUrl": stream_url,
+        "isM3u8": is_hls_dir,
+        "sharedCache": is_hls_dir,
+        "cachedRanges": ranges,
         "error": e.error,
         "cacheDir": cache_dir().to_string_lossy()
     })
@@ -608,6 +1062,41 @@ pub fn list() -> Value {
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for entry in rd.flatten() {
             let p = entry.path();
+            if p.is_dir() {
+                let stem = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                if stem.is_empty() || seen_keys.contains(&stem) || !hls_manifest_path(&stem).exists() {
+                    continue;
+                }
+                if let Some((sess, done, bytes)) = load_or_init_hls_session(&stem) {
+                    let total = sess.manifest.segs.len() as u64;
+                    let is_ready = total > 0 && done >= total;
+                    let progress = if is_ready { 100 } else if total > 0 { ((done.saturating_mul(100)) / total).min(99) } else { 0 };
+                    let (mut title, mut url) = ("在线缓存影片".to_string(), String::new());
+                    if let Ok(raw_m) = std::fs::read_to_string(meta_path_for(&stem)) {
+                        if let Ok(mv) = serde_json::from_str::<Value>(&raw_m) {
+                            if let Some(t) = mv["title"].as_str() { if !t.is_empty() { title = t.to_string(); } }
+                            if let Some(u) = mv["url"].as_str() { url = u.to_string(); }
+                        }
+                    }
+                    items.push(json!({
+                        "ok": true,
+                        "id": stem,
+                        "kind": "media",
+                        "title": title,
+                        "url": url,
+                        "status": if is_ready { "ready" } else { "caching" },
+                        "progress": progress,
+                        "done": done,
+                        "total": total,
+                        "bytes": bytes,
+                        "ext": "ts",
+                        "fileName": format!("{} ({}/{} 分片)", stem, done, total),
+                        "error": "",
+                        "cacheDir": dir.to_string_lossy()
+                    }));
+                }
+                continue;
+            }
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
             if !matches!(ext.as_str(), "ts" | "mp4" | "mkv" | "mov") {
                 continue;
@@ -659,17 +1148,232 @@ pub fn remove(args: &Value) -> Value {
         return json!({ "ok": false, "error": "缺少缓存 ID" });
     }
     JOBS.lock().remove(&id);
+    HLS_SESSIONS.lock().remove(&id);
     let dir = cache_dir();
+    let _ = std::fs::remove_dir_all(dir.join(&id));
     for ext in ["ts", "mp4", "mkv", "mov", "part", "meta.json", "segs.json"] {
         let _ = std::fs::remove_file(dir.join(format!("{}.{}", id, ext)));
     }
     json!({ "ok": true })
 }
 
+fn normalize_cache_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '·' | '-' | '_' | '|' | '/' | '\\' | '•' | ':' | '：'))
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 将「片名 · 集名」归并为稳定的同片同集标识：
+/// - 单集电影不同线路的集名（如「正片」「HD中字」「蓝光」「1080P」「超清」）统一归为同一部电影，避免重复缓存两份
+/// - 多集剧集保留明确集数（如「第161集」「E05」），不同集互不冲突
+fn canonical_media_key(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (film_raw, ep_raw) = match trimmed.rsplit_once('·') {
+        Some((a, b)) => (a.trim(), b.trim()),
+        None => (trimmed, ""),
+    };
+    let film = normalize_cache_title(film_raw);
+    if film.is_empty() {
+        return normalize_cache_title(trimmed);
+    }
+    if ep_raw.is_empty() {
+        return format!("movie:{}", film);
+    }
+    let ep_low = ep_raw.to_lowercase();
+    let is_generic_movie_ep = [
+        "正片", "完整版", "hd", "bd", "tc", "ts", "4k", "2160p", "1080p", "720p",
+        "高清", "超清", "蓝光", "抢先版", "未删减", "中字", "国语", "粤语", "双语", "全集",
+    ]
+    .iter()
+    .any(|w| ep_low.contains(w))
+        && !ep_low.contains('集')
+        && !ep_low.contains('话')
+        && !ep_low.contains('期')
+        && !ep_low.starts_with("ep")
+        && !ep_low.starts_with('e');
+    if is_generic_movie_ep {
+        return format!("movie:{}", film);
+    }
+    let ep_num: String = ep_raw
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if !ep_num.is_empty() {
+        let num_val = ep_num.parse::<u64>().unwrap_or(0);
+        return format!("ep:{}#{}", film, num_val);
+    }
+    format!("raw:{}:{}", film, normalize_cache_title(ep_raw))
+}
+
+fn find_ready_file_for_id(id: &str) -> Option<(String, u64)> {
+    if hls_manifest_path(id).exists() {
+        if let Some((sess, done, bytes)) = load_or_init_hls_session(id) {
+            let total = sess.manifest.segs.len() as u64;
+            if total > 0 && done >= total && bytes > 0 {
+                return Some(("ts".to_string(), bytes));
+            }
+        }
+    }
+    let dir = cache_dir();
+    for ext in ["ts", "mp4", "mkv", "mov"] {
+        let p = dir.join(format!("{}.{}", id, ext));
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.len() > 0 {
+                return Some((ext.to_string(), meta.len()));
+            }
+        }
+    }
+    None
+}
+
+fn find_partial_hls_for_id(id: &str) -> Option<(u64, u64, u64)> {
+    if !hls_manifest_path(id).exists() {
+        return None;
+    }
+    let (sess, done, bytes) = load_or_init_hls_session(id)?;
+    let total = sess.manifest.segs.len() as u64;
+    if total > 0 && done > 0 {
+        Some((done, total, bytes))
+    } else {
+        None
+    }
+}
+
+fn find_partial_hls_by_title(title: &str) -> Option<(String, String, u64, u64, u64)> {
+    let want = canonical_media_key(title);
+    if want.is_empty() {
+        return None;
+    }
+    let dir = cache_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else { return None; };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let Some(stem) = fname.strip_suffix(".meta.json") else { continue; };
+        let Ok(raw) = std::fs::read_to_string(&p) else { continue; };
+        let Ok(mv) = serde_json::from_str::<Value>(&raw) else { continue; };
+        let t = mv["title"].as_str().unwrap_or("");
+        if canonical_media_key(t) == want {
+            if let Some((done, total, bytes)) = find_partial_hls_for_id(stem) {
+                let orig_url = mv["url"].as_str().unwrap_or("").to_string();
+                return Some((stem.to_string(), orig_url, done, total, bytes));
+            }
+        }
+    }
+    None
+}
+
+fn find_ready_by_title(title: &str) -> Option<(String, String, u64)> {
+    let want = canonical_media_key(title);
+    if want.is_empty() {
+        return None;
+    }
+    // 1. 先查内存 JOBS
+    {
+        let jobs = JOBS.lock();
+        for (id, e) in jobs.iter() {
+            if e.status == "ready" && canonical_media_key(&e.title) == want {
+                if let Some((ext, bytes)) = find_ready_file_for_id(id) {
+                    return Some((id.clone(), ext, bytes));
+                }
+            }
+        }
+    }
+    // 2. 再扫磁盘 meta.json（重启后同样秒命中）
+    let dir = cache_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else { return None; };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let Some(stem) = fname.strip_suffix(".meta.json") else { continue; };
+        let Ok(raw) = std::fs::read_to_string(&p) else { continue; };
+        let Ok(mv) = serde_json::from_str::<Value>(&raw) else { continue; };
+        let t = mv["title"].as_str().unwrap_or("");
+        if canonical_media_key(t) == want {
+            if let Some((ext, bytes)) = find_ready_file_for_id(stem) {
+                return Some((stem.to_string(), ext, bytes));
+            }
+        }
+    }
+    None
+}
+
+/// 按播放地址或「片名 · 集数」快速查找已下载完成的本地缓存文件，命中直接返回本地代理播放地址
+pub fn find_ready(args: &Value) -> Value {
+    let raw_url = sv(&args["url"]).trim().to_string();
+    let title = sv(&args["title"]).trim().to_string();
+    let dir_str = cache_dir().to_string_lossy().to_string();
+
+    if !raw_url.is_empty() {
+        let key = key_of(&raw_url);
+        if let Some((_, bytes)) = find_ready_file_for_id(&key) {
+            let mut res = play_url(&json!({ "id": key }));
+            if res["ok"].as_bool() == Some(true) {
+                res["id"] = json!(key);
+                res["bytes"] = json!(bytes);
+                res["matchedBy"] = json!("url");
+                res["cacheDir"] = json!(dir_str);
+                return res;
+            }
+        }
+    }
+
+    if !title.is_empty() {
+        if let Some((id, _, bytes)) = find_ready_by_title(&title) {
+            let mut res = play_url(&json!({ "id": id }));
+            if res["ok"].as_bool() == Some(true) {
+                res["id"] = json!(id);
+                res["bytes"] = json!(bytes);
+                res["status"] = json!("ready");
+                res["progress"] = json!(100);
+                res["cachedRanges"] = json!([[0.0, 100.0]]);
+                res["matchedBy"] = json!("title");
+                res["cacheDir"] = json!(dir_str);
+                return res;
+            }
+        }
+        // 未完整缓存完的共享分片 HLS 同样直接复用并断点续传！
+        if let Some((id, orig_url, done, total, bytes)) = find_partial_hls_by_title(&title) {
+            if let Some(stream_url) = proxy::hls_cache_playlist_url(&id) {
+                let progress = ((done.saturating_mul(100)) / total.max(1)).min(99);
+                return json!({
+                    "ok": true,
+                    "id": id,
+                    "url": orig_url,
+                    "streamUrl": stream_url,
+                    "ext": "ts",
+                    "isM3u8": true,
+                    "sharedCache": true,
+                    "status": "caching",
+                    "progress": progress,
+                    "done": done,
+                    "total": total,
+                    "bytes": bytes,
+                    "cachedRanges": cached_ranges_for(&id),
+                    "matchedBy": "partial_title",
+                    "cacheDir": dir_str
+                });
+            }
+        }
+    }
+
+    json!({ "ok": false })
+}
+
 pub fn play_url(args: &Value) -> Value {
     let id = sv(&args["id"]).trim().to_string();
     if id.is_empty() {
         return json!({ "ok": false, "error": "缺少缓存 ID" });
+    }
+    if hls_manifest_path(&id).exists() {
+        if let Some(stream_url) = proxy::hls_cache_playlist_url(&id) {
+            return json!({ "ok": true, "streamUrl": stream_url, "ext": "ts", "isM3u8": true, "sharedCache": true, "fileName": format!("{}.ts", id) });
+        }
     }
     let dir = cache_dir();
     for ext in ["ts", "mp4", "mkv", "mov"] {
@@ -715,6 +1419,7 @@ pub fn info() -> Value {
 pub async fn clear() -> Value {
     GEN.fetch_add(1, Ordering::SeqCst);
     JOBS.lock().clear();
+    HLS_SESSIONS.lock().clear();
     crate::magnet::clear_all().await;
 
     let media_dir = cache_dir();
@@ -801,6 +1506,22 @@ pub async fn pick_dir(app: &tauri::AppHandle) -> Value {
     }
 }
 
+fn export_cache_to_path(key: &str, src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    if hls_manifest_path(key).exists() {
+        let (sess, _, _) = load_or_init_hls_session(key).ok_or_else(|| "无法读取缓存清单".to_string())?;
+        let mut out = std::fs::File::create(dest).map_err(|e| format!("创建目标文件失败: {}", e))?;
+        for idx in 0..sess.manifest.segs.len() {
+            let sp = hls_seg_path(&sess.dir, idx);
+            if let Ok(bytes) = std::fs::read(&sp) {
+                out.write_all(&bytes).map_err(|e| format!("写入失败: {}", e))?;
+            }
+        }
+        out.flush().map_err(|e| format!("刷新失败: {}", e))?;
+        return Ok(());
+    }
+    std::fs::copy(src, dest).map(|_| ()).map_err(|e| format!("保存失败: {}", e))
+}
+
 pub async fn save(app: &tauri::AppHandle, args: &Value) -> Value {
     let raw_url = sv(&args["url"]).trim().to_string();
     let title = sv(&args["title"]);
@@ -812,7 +1533,7 @@ pub async fn save(app: &tauri::AppHandle, args: &Value) -> Value {
         Some(e) => e,
         None => return json!({ "ok": false, "error": "当前影片尚未开始缓存" }),
     };
-    if entry.status != "ready" || !entry.file_path.exists() {
+    if entry.status != "ready" || (!entry.file_path.exists() && !hls_manifest_path(&key).exists()) {
         return json!({ "ok": false, "error": "影片尚未缓存完成，请等待缓存到 100%" });
     }
 
@@ -823,6 +1544,7 @@ pub async fn save(app: &tauri::AppHandle, args: &Value) -> Value {
         use tauri_plugin_dialog::DialogExt;
         let app_c = app.clone();
         let src = entry.file_path.clone();
+        let key_c = key.clone();
         let ext = entry.ext.clone();
         let fname = filename.clone();
         return tokio::task::spawn_blocking(move || {
@@ -840,9 +1562,9 @@ pub async fn save(app: &tauri::AppHandle, args: &Value) -> Value {
                 Ok(p) => p,
                 Err(e) => return json!({ "ok": false, "error": format!("保存路径无效: {}", e) }),
             };
-            match std::fs::copy(&src, &dest_path) {
-                Ok(_) => json!({ "ok": true, "path": dest_path.to_string_lossy() }),
-                Err(e) => json!({ "ok": false, "error": format!("保存失败: {}", e) }),
+            match export_cache_to_path(&key_c, &src, &dest_path) {
+                Ok(()) => json!({ "ok": true, "path": dest_path.to_string_lossy() }),
+                Err(e) => json!({ "ok": false, "error": e }),
             }
         })
         .await
@@ -860,7 +1582,7 @@ pub async fn save(app: &tauri::AppHandle, args: &Value) -> Value {
             if let Some(p) = dest.parent() {
                 let _ = std::fs::create_dir_all(p);
             }
-            if std::fs::copy(&entry.file_path, &dest).is_ok() {
+            if export_cache_to_path(&key, &entry.file_path, &dest).is_ok() {
                 return json!({ "ok": true, "path": dest.to_string_lossy() });
             }
         }

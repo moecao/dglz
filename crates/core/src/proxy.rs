@@ -580,6 +580,12 @@ fn p2p_content_type(name: &str) -> &'static str {
         "video/quicktime"
     } else if low.ends_with(".ts") {
         "video/mp2t"
+    } else if low.ends_with(".avi") {
+        "video/x-msvideo"
+    } else if low.ends_with(".flv") {
+        "video/x-flv"
+    } else if low.ends_with(".wmv") {
+        "video/x-ms-wmv"
     } else {
         "application/octet-stream"
     }
@@ -622,9 +628,17 @@ async fn handle_p2p(
     };
     let total = entry.file_len;
     let ct = p2p_content_type(&entry.file_name);
-    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|r| parse_range_hdr(r, total));
-    let (status, start, end) = match range {
-        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+    let raw_range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let (status, start, end) = match raw_range {
+        Some(r) => match parse_range_hdr(r, total) {
+            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+            None => {
+                return cors(Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE))
+                    .header(header::CONTENT_RANGE, format!("bytes */{}", total))
+                    .body(Body::empty())
+                    .unwrap_or_default();
+            }
+        },
         None => (StatusCode::OK, 0, total.saturating_sub(1)),
     };
     let len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
@@ -650,7 +664,7 @@ async fn handle_p2p(
         if rem == 0 {
             return None;
         }
-        let want = (rem as usize).min(64 * 1024);
+        let want = (rem as usize).min(256 * 1024);
         let mut buf = vec![0u8; want];
         match st.read(&mut buf).await {
             Ok(0) => None,
@@ -662,6 +676,93 @@ async fn handle_p2p(
         }
     });
     b.body(Body::from_stream(body_stream)).unwrap_or_default()
+}
+
+#[derive(Clone)]
+struct AuthedStreamEntry {
+    url: String,
+    headers: Vec<(String, String)>,
+    file_name: String,
+}
+
+static AUTHED_STREAMS: Lazy<Mutex<(HashMap<String, AuthedStreamEntry>, VecDeque<String>)>> =
+    Lazy::new(|| Mutex::new((HashMap::new(), VecDeque::new())));
+
+/// 注册需要携带 Cookie/Referer/UA 的网盘直链流，返回本地安全代理 URL（不向 URL 暴露凭据）
+pub fn register_authed_stream(url: String, headers: Vec<(String, String)>, file_name: String) -> String {
+    let base = base();
+    if base.is_empty() || url.trim().is_empty() {
+        return String::new();
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    {
+        let mut guard = AUTHED_STREAMS.lock();
+        if guard.1.len() >= 48 {
+            if let Some(old) = guard.1.pop_front() {
+                guard.0.remove(&old);
+            }
+        }
+        guard.1.push_back(id.clone());
+        guard.0.insert(id.clone(), AuthedStreamEntry { url, headers, file_name });
+    }
+    format!("{}/authed/{}", base, id)
+}
+
+async fn handle_authed(
+    method: Method,
+    Path((token, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if method == Method::OPTIONS {
+        return cors(Response::builder().status(StatusCode::NO_CONTENT)).body(Body::empty()).unwrap_or_default();
+    }
+    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
+        return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
+    }
+    let entry = { AUTHED_STREAMS.lock().0.get(&id).cloned() };
+    let Some(entry) = entry else {
+        return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+    };
+    let Ok(url) = Url::parse(&entry.url) else {
+        return plain(StatusCode::BAD_REQUEST, "bad url");
+    };
+    if blocked(&url).await {
+        return plain(StatusCode::FORBIDDEN, "target not allowed");
+    }
+    let is_head = method == Method::HEAD;
+    let mut rb = if is_head { CLIENT.head(url.as_str()) } else { CLIENT.get(url.as_str()) };
+    rb = rb.header("Accept", "*/*");
+    for (k, v) in &entry.headers {
+        rb = rb.header(k.as_str(), v.as_str());
+    }
+    if let Some(r) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        rb = rb.header("Range", r);
+    }
+    let up = match rb.send().await {
+        Ok(r) => r,
+        Err(e) => return plain(StatusCode::BAD_GATEWAY, format!("upstream error: {}", e)),
+    };
+    let status = up.status().as_u16();
+    let raw_ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let ct = if raw_ct.is_empty() || raw_ct.eq_ignore_ascii_case("application/octet-stream") {
+        p2p_content_type(&entry.file_name).to_string()
+    } else {
+        raw_ct.to_string()
+    };
+    let mut b = cors(Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY)))
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::ACCEPT_RANGES, up.headers().get(header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()).unwrap_or("bytes"))
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(cr) = up.headers().get(header::CONTENT_RANGE) {
+        b = b.header(header::CONTENT_RANGE, cr.clone());
+    }
+    if let Some(cl) = up.headers().get(header::CONTENT_LENGTH) {
+        b = b.header(header::CONTENT_LENGTH, cl.clone());
+    }
+    if is_head {
+        return b.body(Body::empty()).unwrap_or_default();
+    }
+    b.body(Body::from_stream(up.bytes_stream().map(|r| r.map_err(std::io::Error::other)))).unwrap_or_default()
 }
 
 // ------------------------------------------------------------ 字幕托管与线路探测
@@ -694,6 +795,76 @@ pub fn local_cache_url(filename: &str) -> Option<String> {
         return None;
     }
     Some(format!("{}/local-cache/{}", b, filename))
+}
+
+pub fn hls_cache_playlist_url(id: &str) -> Option<String> {
+    let b = base();
+    if b.is_empty() || id.is_empty() {
+        return None;
+    }
+    Some(format!("{}/hls-cache/{}/index.m3u8", b, id))
+}
+
+pub fn hls_cache_seg_url(id: &str, idx: usize) -> Option<String> {
+    let b = base();
+    if b.is_empty() || id.is_empty() {
+        return None;
+    }
+    Some(format!("{}/hls-cache/{}/seg/{}", b, id, idx))
+}
+
+async fn handle_hls_cache_playlist(
+    method: Method,
+    Path((token, id)): Path<(String, String)>,
+) -> Response {
+    if method == Method::OPTIONS {
+        return cors(Response::builder().status(StatusCode::NO_CONTENT)).body(Body::empty()).unwrap_or_default();
+    }
+    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
+        return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
+    }
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap_or_default();
+    }
+    let Some(m3u8) = crate::cache::serve_hls_playlist(&id).await else {
+        return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+    };
+    let b = cors(Response::builder().status(StatusCode::OK))
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8")
+        .header(header::CONTENT_LENGTH, m3u8.len().to_string())
+        .header(header::CACHE_CONTROL, "no-store");
+    if method == Method::HEAD {
+        return b.body(Body::empty()).unwrap_or_default();
+    }
+    b.body(Body::from(m3u8)).unwrap_or_default()
+}
+
+async fn handle_hls_cache_seg(
+    method: Method,
+    Path((token, id, idx)): Path<(String, String, usize)>,
+) -> Response {
+    if method == Method::OPTIONS {
+        return cors(Response::builder().status(StatusCode::NO_CONTENT)).body(Body::empty()).unwrap_or_default();
+    }
+    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
+        return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
+    }
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap_or_default();
+    }
+    match crate::cache::serve_hls_segment(&id, idx).await {
+        Ok(bytes) => {
+            let b = cors(Response::builder().status(StatusCode::OK))
+                .header(header::CONTENT_TYPE, "video/mp2t")
+                .header(header::CONTENT_LENGTH, bytes.len().to_string())
+                .header(header::CACHE_CONTROL, "public, max-age=3600");
+            if method == Method::HEAD {
+                return b.body(Body::empty()).unwrap_or_default();
+            }
+            b.body(Body::from(bytes)).unwrap_or_default()
+        }
+        Err(e) => plain(StatusCode::BAD_GATEWAY, format!("hls cache seg error: {}", e)),
+    }
 }
 
 async fn handle_local_cache(
@@ -994,8 +1165,11 @@ pub fn start() {
     let app = Router::new()
         .route("/:token/proxy", any(handle))
         .route("/:token/p2p/:id", any(handle_p2p))
+        .route("/:token/authed/:id", any(handle_authed))
         .route("/:token/subtitle/:id", any(handle_subtitle))
         .route("/:token/local-cache/:name", any(handle_local_cache))
+        .route("/:token/hls-cache/:id/index.m3u8", any(handle_hls_cache_playlist))
+        .route("/:token/hls-cache/:id/seg/:idx", any(handle_hls_cache_seg))
         .route("/:token/health", any(health));
     tauri::async_runtime::spawn(async move {
         match tokio::net::TcpListener::from_std(std_l) {

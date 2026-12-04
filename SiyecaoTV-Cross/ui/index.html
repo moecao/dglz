@@ -74,6 +74,23 @@
                 <span id="magnet-search-progress" class="muted"></span>
               </div>
               <div id="magnet-hot-bar" class="magnet-hot-bar hidden"></div>
+              <div id="magnet-filter-bar" class="magnet-filter-bar">
+                <div id="magnet-quality-chips" class="chips">
+                  <button class="chip active" data-mq="all" type="button">全部</button>
+                  <button class="chip" data-mq="4K" type="button">4K</button>
+                  <button class="chip" data-mq="1080P" type="button">1080P</button>
+                  <button class="chip" data-mq="720P" type="button">720P</button>
+                  <button class="chip" data-mq="seeded" type="button">仅看有种</button>
+                </div>
+                <div class="magnet-filter-right">
+                  <select id="magnet-sort-select" class="text-input" style="width:auto;padding:4px 10px;font-size:12px">
+                    <option value="default">综合推荐</option>
+                    <option value="seeders">做种最多</option>
+                    <option value="size_asc">体积从小到大</option>
+                  </select>
+                  <button id="magnet-paste-play-btn" class="btn ghost small-btn" type="button" title="直接粘贴 magnet:? 链接立即边下边播">粘贴磁力秒播</button>
+                </div>
+              </div>
               <div id="magnet-hero" class="magnet-hero hidden"></div>
               <div id="magnet-list" class="magnet-list"></div>
               <div id="magnet-empty" class="empty hidden">
@@ -495,9 +512,10 @@
             </div>
           </div>
           <div class="downloads-add-row">
-            <input id="dl-magnet-input" class="text-input" type="text" placeholder="粘贴磁力链接 (magnet:?xt=urn:btih:...) 添加到离线缓存" />
+            <input id="dl-magnet-input" class="text-input" type="text" placeholder="粘贴磁力链接 (magnet:?xt=urn:btih:...) 添加到离线缓存或直接云播" />
             <input id="dl-title-input" class="text-input dl-title-input" type="text" placeholder="片名备注（可选）" />
-            <button id="dl-add-btn" class="btn primary">添加离线缓存</button>
+            <button id="dl-play-now-btn" class="btn primary" type="button">直接云播</button>
+            <button id="dl-add-btn" class="btn ghost" type="button">添加离线缓存</button>
           </div>
           <div id="downloads-list" class="downloads-list"></div>
           <div id="downloads-empty" class="empty hidden">
@@ -561,8 +579,16 @@
             <button id="mag-prev-play" class="btn primary" type="button">立即毫秒开播</button>
             <button id="mag-prev-dl" class="btn ghost" type="button">+ 离线缓存</button>
             <button id="mag-prev-copy" class="btn ghost" type="button">复制磁力</button>
+            <button id="mag-prev-copy-stream" class="btn ghost hidden" type="button" title="复制本地 HTTP 流地址，可用 PotPlayer/VLC/IINA 外播">复制流地址</button>
           </div>
         </div>
+      </div>
+      <div id="mag-prev-files-wrap" class="mag-prev-files-wrap hidden">
+        <div class="section-head small-head" style="margin-bottom:6px">
+          <h2>种子内视频文件（点击选集播放）</h2>
+          <span id="mag-prev-files-count" class="muted small"></span>
+        </div>
+        <div id="mag-prev-files-list" class="pan-share-files"></div>
       </div>
       <div class="mag-prev-frames-wrap">
         <div class="section-head small-head" style="margin-bottom:6px">
@@ -574,13 +600,38 @@
     </div>
   </div>
 
+  <!-- 网盘分享详情与应用内云播弹窗 -->
+  <div id="pan-share-modal" class="overlay hidden">
+    <div class="detail-card pan-share-card">
+      <button id="pan-share-close" class="close-btn" title="关闭">×</button>
+      <div class="pan-share-head">
+        <h2 id="pan-share-title" style="margin:0 0 8px;font-size:17px;word-break:break-all">网盘分享详情</h2>
+        <div id="pan-share-badges" class="pan-badge-row"></div>
+        <p id="pan-share-status" class="muted small" style="margin:8px 0">正在解析网盘分享目录与链接有效性…</p>
+        <div class="detail-actions" style="margin-top:8px">
+          <button id="pan-share-login-btn" class="btn primary small-btn hidden" type="button">一键扫码 / 登录网盘</button>
+          <button id="pan-share-open-btn" class="btn ghost small-btn" type="button">外部浏览器打开</button>
+          <button id="pan-share-copy-btn" class="btn ghost small-btn" type="button">复制链接与提取码</button>
+          <button id="pan-share-refresh-btn" class="btn ghost small-btn" type="button">重新解析</button>
+        </div>
+      </div>
+      <div id="pan-share-files-wrap" class="mag-prev-files-wrap">
+        <div class="section-head small-head" style="margin-bottom:6px">
+          <h2>分享内可云播视频</h2>
+          <span id="pan-share-files-tip" class="muted small"></span>
+        </div>
+        <div id="pan-share-files" class="pan-share-files"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- 播放器 -->
   <div id="player" class="player hidden">
     <video id="video" playsinline></video>
     <canvas id="danmaku-canvas"></canvas>
     <div id="player-top" class="player-top">
       <button id="player-back" class="icon-btn big" title="返回">←</button>
-      <div class="player-title">
+      <div class="player-title clickable" id="player-title-btn" title="点击返回影片详情页">
         <strong id="player-title-text"></strong>
         <span id="player-sub" class="muted"></span>
       </div>
@@ -603,7 +654,15 @@
     <div id="player-controls" class="player-controls">
       <div class="progress-row">
         <span id="time-current" class="time">00:00</span>
-        <input id="seek" type="range" min="0" max="1000" value="0" step="1" />
+        <div id="seek-wrap" class="seek-wrap">
+          <div class="seek-track">
+            <div id="seek-cache-layer" class="seek-cache-layer"></div>
+            <div id="seek-buffered-layer" class="seek-buffered-layer"></div>
+            <div id="seek-played-bar" class="seek-played-bar" style="width:0%"></div>
+          </div>
+          <div id="seek-tooltip" class="seek-tooltip hidden">00:00</div>
+          <input id="seek" type="range" min="0" max="1000" value="0" step="1" />
+        </div>
         <span id="time-total" class="time">00:00</span>
       </div>
       <div class="control-row">

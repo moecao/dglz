@@ -125,8 +125,73 @@ fn opts_for(site: &Site, timeout: u64) -> http::Opts {
     }
 }
 
+use once_cell::sync::Lazy;
+use regex::Regex;
+
+static RE_XML_VIDEO: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"(?is)<video>(.*?)</video>"));
+static RE_XML_DD: Lazy<Regex> = Lazy::new(|| crate::logx::re(r#"(?is)<dd[^>]*flag="([^"]*)"[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</dd>"#));
+
+fn xml_tag(block: &str, tag: &str) -> String {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let Some(s) = block.find(&open) else { return String::new(); };
+    let rest = &block[s + open.len()..];
+    let Some(e) = rest.find(&close) else { return String::new(); };
+    let inner = rest[..e].trim();
+    inner
+        .strip_prefix("<![CDATA[")
+        .and_then(|x| x.strip_suffix("]]>"))
+        .unwrap_or(inner)
+        .trim()
+        .to_string()
+}
+
+fn parse_xml_root(xml: &str, site: &Site) -> Parsed {
+    let mut list = Vec::new();
+    for cap in RE_XML_VIDEO.captures_iter(xml) {
+        let blk = &cap[1];
+        let vod_id = xml_tag(blk, "id");
+        let name = xml_tag(blk, "name");
+        if vod_id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let mut froms = Vec::new();
+        let mut urls = Vec::new();
+        for dcap in RE_XML_DD.captures_iter(blk) {
+            let f = dcap[1].trim().to_string();
+            let u = dcap[2].trim().to_string();
+            if !u.is_empty() {
+                froms.push(if f.is_empty() { "默认".to_string() } else { f });
+                urls.push(u);
+            }
+        }
+        list.push(json!({
+            "vodId": vod_id,
+            "name": name,
+            "pic": xml_tag(blk, "pic"),
+            "remarks": xml_tag(blk, "note"),
+            "year": xml_tag(blk, "year"),
+            "area": xml_tag(blk, "area"),
+            "typeName": xml_tag(blk, "type"),
+            "content": xml_tag(blk, "des"),
+            "playFrom": froms.join("$$$"),
+            "playUrl": urls.join("$$$"),
+            "vodScore": "",
+            "siteKey": site.key,
+            "siteName": site.name,
+            "speedMs": 0
+        }));
+    }
+    Parsed { list, classes: Vec::new() }
+}
+
 async fn get(site: &Site, url: &str, timeout: u64) -> Result<Parsed, String> {
-    let v = http::fetch_json(url, &opts_for(site, timeout)).await?;
+    let text = http::fetch_text(url, &opts_for(site, timeout)).await?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with('<') {
+        return Ok(parse_xml_root(trimmed, site));
+    }
+    let v: Value = serde_json::from_str(trimmed).map_err(|e| format!("JSON 解析失败: {}", e))?;
     Ok(parse_root(&v, site))
 }
 
@@ -163,6 +228,14 @@ pub async fn detail(site: &Site, vod_id: &str, timeout: u64) -> Result<Value, St
 }
 
 pub async fn search(site: &Site, keyword: &str, page: i64, timeout: u64) -> Result<Vec<Value>, String> {
+    // 优先用 ac=detail 搜索：支持 MacCMS V10 直接返回 playFrom/playUrl，省去二次详情请求并提高召回
+    if let Some(ud) = build_url(&site.api, &[("ac", "detail".into()), ("wd", keyword.into()), ("pg", page.to_string())]) {
+        if let Ok(r) = get(site, &ud, timeout).await {
+            if !r.list.is_empty() {
+                return Ok(r.list);
+            }
+        }
+    }
     let u = build_url(&site.api, &[("wd", keyword.into()), ("pg", page.to_string())]).ok_or("地址无效")?;
     Ok(get(site, &u, timeout).await?.list)
 }

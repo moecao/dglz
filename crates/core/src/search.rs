@@ -212,20 +212,51 @@ async fn run_search(app: Option<&AppHandle>, keyword: &str, track: bool) -> Vec<
     build_items_for(&found, kw)
 }
 
-async fn search_one_for_detail(site: &config::Site, name: &str) -> Option<Value> {
-    let list = search_site(site, name, 3).await;
+async fn search_one_for_detail(site: &config::Site, query: &str, match_titles: &[String]) -> Option<Value> {
+    let list = search_site(site, query, 5).await;
     list.iter()
-        .find(|v| matching::same_title(&sv(&v["name"]), name))
-        .or_else(|| list.iter().find(|v| matching::name_matches(&sv(&v["name"]), name)))
+        .find(|v| {
+            let vn = sv(&v["name"]);
+            match_titles.iter().any(|t| matching::same_title(&vn, t))
+        })
+        .or_else(|| {
+            list.iter().find(|v| {
+                let vn = sv(&v["name"]);
+                match_titles.iter().any(|t| matching::name_matches(&vn, t))
+            })
+        })
         .cloned()
 }
 
 /// 详情聚合用：按健康度与延迟优先并发搜全源，每个站点取严格同名，其次模糊同名的一条
+#[allow(dead_code)]
 pub async fn search_all_sources(name: &str, deadline: Option<Instant>) -> Vec<Value> {
-    let mut sites: Vec<_> = config::current_sites()
+    search_all_sources_with_aliases(name, &[name.to_string()], deadline, false).await
+}
+
+/// 支持别名匹配与冷却兜底的全源搜索
+pub async fn search_all_sources_with_aliases(
+    query: &str,
+    match_titles: &[String],
+    deadline: Option<Instant>,
+    include_cooldown: bool,
+) -> Vec<Value> {
+    let q = query.trim();
+    if q.is_empty() {
+        return vec![];
+    }
+    let all_searchable: Vec<_> = config::current_sites()
         .into_iter()
-        .filter(|s| s.searchable != 0 && !config::is_site_in_cooldown(&s.key))
+        .filter(|s| s.searchable != 0)
         .collect();
+    let mut sites: Vec<_> = all_searchable
+        .iter()
+        .filter(|s| include_cooldown || !config::is_site_in_cooldown(&s.key))
+        .cloned()
+        .collect();
+    if sites.is_empty() {
+        sites = all_searchable;
+    }
     sites.sort_by_key(|s| {
         let low = format!("{} {}", s.name, s.key).to_lowercase();
         let deprioritize = if low.contains("建安") || low.contains("jinenge") || low.contains("u酷") || low.contains("ukuzy") || low.contains("ukuapi") || s.name.starts_with("影视·") || s.name.starts_with("影视┃") {
@@ -237,15 +268,15 @@ pub async fn search_all_sources(name: &str, deadline: Option<Instant>) -> Vec<Va
         };
         (deprioritize, config::site_latency_score(&s.key))
     });
-    if sites.len() > 96 {
-        sites.truncate(96);
+    if sites.len() > 128 {
+        sites.truncate(128);
     }
     let mut found: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
     let mut pending = futures_util::stream::FuturesUnordered::new();
     let mut it = sites.iter();
-    for site in it.by_ref().take(32) {
-        pending.push(search_one_for_detail(site, name));
+    for site in it.by_ref().take(36) {
+        pending.push(search_one_for_detail(site, q, match_titles));
     }
     loop {
         if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
@@ -265,7 +296,7 @@ pub async fn search_all_sources(name: &str, deadline: Option<Instant>) -> Vec<Va
             }
         };
         if let Some(site) = it.next() {
-            pending.push(search_one_for_detail(site, name));
+            pending.push(search_one_for_detail(site, q, match_titles));
         }
         if let Some(v) = item {
             if sv(&v["vodId"]).is_empty() || config::is_adult_video(&v) {

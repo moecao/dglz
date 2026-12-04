@@ -171,7 +171,7 @@ impl<'a> State<'a> {
         async fn fetch_one(c: &Cand) -> Option<(Value, i64, i64)> {
             let site = config::site_for_key(&sv(&c.video["siteKey"]))?;
             let t0 = Instant::now();
-            let res = cms::detail(&site, &sv(&c.video["vodId"]), 3).await;
+            let res = cms::detail(&site, &sv(&c.video["vodId"]), 5).await;
             let ms = t0.elapsed().as_millis().max(1) as i64;
             config::record_site_health(&site.key, res.is_ok(), ms as u64);
             let d = res.ok()?;
@@ -207,28 +207,42 @@ impl<'a> State<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_candidate(v: &Value, speed: i64, order: i64, video: &Value, reference: &Value, seen: &mut HashSet<String>, strict: &mut Vec<Cand>, fuzzy: &mut Vec<Cand>) {
+fn add_candidate_ex(
+    v: &Value,
+    speed: i64,
+    order: i64,
+    video: &Value,
+    reference: &Value,
+    match_titles: &[String],
+    relaxed: bool,
+    seen: &mut HashSet<String>,
+    strict: &mut Vec<Cand>,
+    fuzzy: &mut Vec<Cand>,
+) {
     if sv(&v["vodId"]).is_empty() { return; }
-    if v["siteKey"] == video["siteKey"] && sv(&v["vodId"]) == sv(&video["vodId"]) { return; }
-    if is_hk_context(reference) && names::is_mandarin_only(v) { return; }
+    if is_excluded_source(&sv(&v["siteName"]), &sv(&v["siteKey"])) { return; }
+    if !sv(&video["siteKey"]).is_empty() && v["siteKey"] == video["siteKey"] && sv(&v["vodId"]) == sv(&video["vodId"]) { return; }
+    if !relaxed && is_hk_context(reference) && names::is_mandarin_only(v) { return; }
     let name = sv(&v["name"]);
-    let rname = sv(&reference["name"]);
-    let is_strict = matching::same_title(&name, &rname);
-    if !is_strict && !matching::name_matches(&name, &rname) { return; }
-    if !matching::compatible(v, reference) { return; }
+    let is_strict = match_titles.iter().any(|t| matching::same_title(&name, t));
+    let is_fuzzy = !is_strict && match_titles.iter().any(|t| matching::name_matches(&name, t));
+    if !is_strict && !is_fuzzy { return; }
+    if !relaxed && !matching::compatible(v, reference) { return; }
     if !seen.insert(format!("{}|{}", source_base(&sv(&v["siteName"])), sv(&v["vodId"]))) { return; }
     let c = Cand { video: v.clone(), speed, order };
     if is_strict { strict.push(c) } else { fuzzy.push(c) }
 }
 
 pub async fn aggregate(app: &AppHandle, video: &Value, sources: &Value, token: Value) -> Vec<Value> {
-    if sv(&video["name"]).is_empty() {
+    let raw_name = sv(&video["name"]).trim().to_string();
+    if raw_name.is_empty() {
         return vec![];
     }
-    let search_deadline = Instant::now() + Duration::from_millis(4000);
-    let mut st = State { app, token, lines: vec![], reported: 0, detail_deadline: Instant::now() + Duration::from_millis(6000) };
-    let max_candidates = 28;
+    let search_deadline = Instant::now() + Duration::from_millis(6000);
+    let mut st = State { app, token, lines: vec![], reported: 0, detail_deadline: Instant::now() + Duration::from_millis(7500) };
+    let max_candidates = 42;
     let mut reference = video.clone();
+    let mut match_titles = vec![raw_name.clone()];
     let mut pending: Vec<Cand> = vec![];
     let (mut strict, mut fuzzy): (Vec<Cand>, Vec<Cand>) = (vec![], vec![]);
     let mut seen: HashSet<String> = HashSet::new();
@@ -240,10 +254,10 @@ pub async fn aggregate(app: &AppHandle, video: &Value, sources: &Value, token: V
             .filter(|n| *n > 0)
             .unwrap_or_else(|| config::site_latency_score(&sv(&video["siteKey"])) as i64);
         merge_line(&mut st.lines, video, sp, 0);
-    } else {
+    } else if !sv(&video["siteKey"]).is_empty() && !sv(&video["vodId"]).is_empty() {
         if let Some(site) = config::site_for_key(&sv(&video["siteKey"])) {
             let t0 = Instant::now();
-            let res = cms::detail(&site, &sv(&video["vodId"]), 3).await;
+            let res = cms::detail(&site, &sv(&video["vodId"]), 5).await;
             let ms = t0.elapsed().as_millis().max(1) as i64;
             config::record_site_health(&site.key, res.is_ok(), ms as u64);
             if let Ok(d) = res {
@@ -263,33 +277,123 @@ pub async fn aggregate(app: &AppHandle, video: &Value, sources: &Value, token: V
         if let Some(me) = srcs.iter().find(|s| s["siteKey"] == video["siteKey"] && sv(&s["vodId"]) == sv(&video["vodId"])) {
             enrich(&mut reference, me);
         }
-        for (i, s) in srcs.iter().take(max_candidates).enumerate() {
+        for (i, s) in srcs.iter().enumerate() {
             let sp = s["speedMs"].as_i64().filter(|n| *n > 0).unwrap_or(i as i64 + 1);
-            add_candidate(s, sp, i as i64 + 1, video, &reference, &mut seen, &mut strict, &mut fuzzy);
+            add_candidate_ex(s, sp, i as i64 + 1, video, &reference, &match_titles, false, &mut seen, &mut strict, &mut fuzzy);
         }
-        if srcs.len() > 1 {
+        if srcs.len() > 1 || !strict.is_empty() || !fuzzy.is_empty() {
             let mut first: Vec<Cand> = std::mem::take(&mut pending);
-            first.extend(if !strict.is_empty() { std::mem::take(&mut strict) } else { std::mem::take(&mut fuzzy) });
-            strict.clear();
-            fuzzy.clear();
+            first.extend(std::mem::take(&mut strict));
+            first.extend(std::mem::take(&mut fuzzy));
+            first.truncate(max_candidates);
             st.fetch_details(&first).await;
         }
     }
 
-    // 全源搜索补线路
-    let mut found = search::search_all_sources(&sv(&video["name"]), Some(search_deadline)).await;
-    if let Some(me) = found.iter().find(|v| v["siteKey"] == video["siteKey"] && sv(&v["vodId"]) == sv(&video["vodId"])) {
+    // 第一轮全源搜索补线路
+    let mut found = search::search_all_sources_with_aliases(&raw_name, &match_titles, Some(search_deadline), false).await;
+    if let Some(me) = found.iter().find(|v| !sv(&video["siteKey"]).is_empty() && v["siteKey"] == video["siteKey"] && sv(&v["vodId"]) == sv(&video["vodId"])) {
         enrich(&mut reference, me);
     }
     found.sort_by_key(|v| v["speedMs"].as_i64().unwrap_or(0));
-    for (i, v) in found.iter().take(max_candidates).enumerate() {
-        add_candidate(v, v["speedMs"].as_i64().unwrap_or(0), i as i64 + 1, video, &reference, &mut seen, &mut strict, &mut fuzzy);
+    for (i, v) in found.iter().enumerate() {
+        let sp = v["speedMs"].as_i64().unwrap_or(0);
+        // 若 ac=detail 搜索已直接携带 playUrl，直接合并线路并立即推送，免去二次详情请求
+        if !sv(&v["playUrl"]).is_empty()
+            && !is_excluded_source(&sv(&v["siteName"]), &sv(&v["siteKey"]))
+            && match_titles.iter().any(|t| matching::same_title(&sv(&v["name"]), t) || matching::name_matches(&sv(&v["name"]), t))
+            && matching::compatible(v, &reference)
+        {
+            merge_line(&mut st.lines, v, sp, i as i64 + 1);
+            continue;
+        }
+        add_candidate_ex(v, sp, i as i64 + 1, video, &reference, &match_titles, false, &mut seen, &mut strict, &mut fuzzy);
     }
+    st.report();
     let mut last: Vec<Cand> = pending;
-    last.extend(if !strict.is_empty() { strict } else { fuzzy });
-    // 确保搜索完成后仍有充足窗口拉取候选线路详情
-    st.detail_deadline = Instant::now() + Duration::from_millis(4500);
+    last.extend(std::mem::take(&mut strict));
+    last.extend(std::mem::take(&mut fuzzy));
+    last.truncate(max_candidates);
+    st.detail_deadline = Instant::now() + Duration::from_millis(5500);
     st.fetch_details(&last).await;
+
+    // 第二轮兜底召回：若首轮仍无可用线路，放宽年份/分类过滤 + 尝试主标题、豆瓣港台别名/原名与冷却源兜底
+    if st.lines.is_empty() {
+        let mut rescue_strict = Vec::new();
+        let mut rescue_fuzzy = Vec::new();
+        for (i, v) in found.iter().enumerate() {
+            let sp = v["speedMs"].as_i64().unwrap_or(0);
+            if !sv(&v["playUrl"]).is_empty()
+                && !is_excluded_source(&sv(&v["siteName"]), &sv(&v["siteKey"]))
+                && match_titles.iter().any(|t| matching::same_title(&sv(&v["name"]), t) || matching::name_matches(&sv(&v["name"]), t))
+            {
+                merge_line(&mut st.lines, v, sp, i as i64 + 1);
+                continue;
+            }
+            add_candidate_ex(v, sp, i as i64 + 1, video, &reference, &match_titles, true, &mut seen, &mut rescue_strict, &mut rescue_fuzzy);
+        }
+        st.report();
+        let mut rescue: Vec<Cand> = rescue_strict;
+        rescue.extend(rescue_fuzzy);
+        rescue.truncate(24);
+        if !rescue.is_empty() {
+            st.detail_deadline = Instant::now() + Duration::from_millis(4500);
+            st.fetch_details(&rescue).await;
+        }
+    }
+
+    if st.lines.is_empty() {
+        let mut alt_queries: Vec<String> = Vec::new();
+        let stripped = raw_name
+            .split(['：', ':', '(', '（'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if stripped.chars().count() >= 2 && stripped != raw_name {
+            alt_queries.push(stripped);
+        }
+        let aliases = douban::fetch_title_aliases(&raw_name).await;
+        for al in aliases {
+            if !match_titles.iter().any(|x| x.eq_ignore_ascii_case(&al)) {
+                match_titles.push(al.clone());
+                alt_queries.push(al);
+            }
+        }
+        // 如果没有任何别名，也要用原名放开冷却站再捞一次
+        if alt_queries.is_empty() {
+            alt_queries.push(raw_name.clone());
+        }
+        for aq in alt_queries.into_iter().take(3) {
+            if !st.lines.is_empty() {
+                break;
+            }
+            let dl = Instant::now() + Duration::from_millis(4500);
+            let mut alt_found = search::search_all_sources_with_aliases(&aq, &match_titles, Some(dl), true).await;
+            alt_found.sort_by_key(|v| v["speedMs"].as_i64().unwrap_or(0));
+            let (mut s2, mut f2) = (Vec::new(), Vec::new());
+            for (i, v) in alt_found.iter().enumerate() {
+                let sp = v["speedMs"].as_i64().unwrap_or(0);
+                if !sv(&v["playUrl"]).is_empty()
+                    && !is_excluded_source(&sv(&v["siteName"]), &sv(&v["siteKey"]))
+                    && match_titles.iter().any(|t| matching::same_title(&sv(&v["name"]), t) || matching::name_matches(&sv(&v["name"]), t))
+                {
+                    merge_line(&mut st.lines, v, sp, i as i64 + 1);
+                    continue;
+                }
+                add_candidate_ex(v, sp, i as i64 + 1, video, &reference, &match_titles, true, &mut seen, &mut s2, &mut f2);
+            }
+            st.report();
+            let mut batch = s2;
+            batch.extend(f2);
+            batch.truncate(24);
+            if !batch.is_empty() {
+                st.detail_deadline = Instant::now() + Duration::from_millis(4500);
+                st.fetch_details(&batch).await;
+            }
+        }
+    }
+
     st.lines
 }
 
@@ -297,18 +401,30 @@ pub async fn ipc_aggregate(app: &AppHandle, args: &Value) -> Value {
     if !config::ensure_config_loaded() {
         return json!({ "ok": false, "error": "配置未加载" });
     }
-    let video = &args["video"];
-    if video["catalog"].as_bool() == Some(true) || !sv(&video["doubanId"]).is_empty() {
-        return json!({ "ok": false, "error": crate::douban::NOT_FOUND });
+    let mut video = args["video"].clone();
+    let mut sources = args["sources"].clone();
+    // 豆瓣/目录影片不再直接一刀切拒绝：自动先解析源，解析不到也继续走别名与全源兜底
+    if (video["catalog"].as_bool() == Some(true) || !sv(&video["doubanId"]).is_empty())
+        && sv(&video["siteKey"]).is_empty()
+    {
+        let resolved = douban::resolve(&video).await;
+        if resolved["ok"].as_bool() == Some(true) {
+            if resolved["video"].is_object() {
+                video = resolved["video"].clone();
+            }
+            if resolved["sources"].is_array() {
+                sources = resolved["sources"].clone();
+            }
+        }
     }
-    let key = cache_key(video);
+    let key = cache_key(&video);
     if let Some((lines, fresh)) = cache_get(&CACHE.lock(), &key, Instant::now()) {
         if !fresh {
-            spawn_refresh(app, video, &args["sources"], key);
+            spawn_refresh(app, &video, &sources, key);
         }
         return json!({ "ok": true, "video": video, "lines": lines, "cached": true });
     }
-    let lines = aggregate(app, video, &args["sources"], args["token"].clone()).await;
+    let lines = aggregate(app, &video, &sources, args["token"].clone()).await;
     if lines.is_empty() {
         return json!({ "ok": false, "error": "没有可用播放源", "lines": [] });
     }
@@ -328,7 +444,13 @@ static INFLIGHT: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet:
 static PREFETCH_SLOTS: Lazy<tokio::sync::Semaphore> = Lazy::new(|| tokio::sync::Semaphore::new(2));
 
 fn cache_key(video: &Value) -> String {
-    format!("{}|{}", sv(&video["siteKey"]), sv(&video["vodId"]))
+    let sk = sv(&video["siteKey"]);
+    let vid = sv(&video["vodId"]);
+    if !sk.is_empty() && !vid.is_empty() {
+        format!("{}|{}", sk, vid)
+    } else {
+        format!("name|{}", names::normalize_name(&sv(&video["name"]), false))
+    }
 }
 
 /// 返回 (线路, 是否新鲜)；超过 STALE_OK 视为未命中

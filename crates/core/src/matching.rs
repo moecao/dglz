@@ -66,7 +66,7 @@ pub fn name_matches(a: &str, b: &str) -> bool {
     }
     let (la, lb) = (sa.chars().count(), sb.chars().count());
     let (min, max) = (la.min(lb), la.max(lb));
-    if min < 4 || max - min > 2 {
+    if min < 2 || max - min > 4 {
         return false;
     }
     sa.contains(&sb) || sb.contains(&sa)
@@ -117,7 +117,7 @@ pub fn year_compatible(a: &str, b: &str) -> bool {
     if ya == 0 || yb == 0 {
         return true;
     }
-    (ya - yb).abs() <= 2
+    (ya - yb).abs() <= 3
 }
 
 pub fn compatible(candidate: &Value, reference: &Value) -> bool {

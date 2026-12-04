@@ -264,6 +264,87 @@ pub fn schedule_prefetch(list: &[Value]) {
     }
 }
 
+static ALIAS_CACHE: Lazy<Mutex<HashMap<String, Vec<String>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 从豆瓣 Rexxar 拉取影片别名（港台译名/又名）与外文原名，供线路聚合与豆瓣解析兜底搜索
+pub async fn fetch_title_aliases(title: &str) -> Vec<String> {
+    let q = title.trim();
+    if q.is_empty() {
+        return vec![];
+    }
+    let cache_k = q.to_lowercase();
+    if let Some(hit) = ALIAS_CACHE.lock().get(&cache_k).cloned() {
+        return hit;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(names::normalize_name(q, false));
+
+    let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+    let s_url = format!("https://m.douban.com/rexxar/api/v2/search?q={}&type=movie", enc);
+    let opts = http::Opts {
+        headers: vec![
+            ("Referer".into(), "https://m.douban.com/".into()),
+            ("User-Agent".into(), "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into()),
+        ],
+        timeout_secs: 3,
+        ..Default::default()
+    };
+    if let Ok(v) = http::fetch_json(&s_url, &opts).await {
+        let items = v["subjects"]["items"].as_array().or_else(|| v["contents"]["items"].as_array());
+        let qn = names::normalize_name(q, false);
+        let picked = items.and_then(|arr| {
+            arr.iter()
+                .find(|it| names::normalize_name(&flex(&it["target"]["title"]), false) == qn)
+                .or_else(|| arr.first())
+        });
+        if let Some(p) = picked {
+            let sid = flex(&p["target"]["id"]);
+            let stype = {
+                let t = flex(&p["target_type"]);
+                if t == "tv" { "tv" } else { "movie" }
+            };
+            if !sid.is_empty() {
+                let d_url = format!("https://m.douban.com/rexxar/api/v2/{}/{}", stype, sid);
+                if let Ok(dv) = http::fetch_json(&d_url, &opts).await {
+                    let mut push_alias = |raw: &str| {
+                        let s = raw
+                            .split('(').next().unwrap_or("")
+                            .split('（').next().unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if s.chars().count() >= 2 {
+                            let nk = names::normalize_name(&s, false);
+                            if !nk.is_empty() && seen.insert(nk) {
+                                out.push(s);
+                            }
+                        }
+                    };
+                    if let Some(arr) = dv["aka"].as_array() {
+                        for a in arr {
+                            if let Some(s) = a.as_str() {
+                                push_alias(s);
+                            }
+                        }
+                    }
+                    if let Some(ot) = dv["original_title"].as_str() {
+                        push_alias(ot);
+                    }
+                }
+            }
+        }
+    }
+    out.truncate(4);
+    {
+        let mut c = ALIAS_CACHE.lock();
+        if c.len() >= 128 {
+            c.clear();
+        }
+        c.insert(cache_k, out.clone());
+    }
+    out
+}
+
 pub async fn resolve(reference: &Value) -> Value {
     let name = flex(&reference["name"]).trim().to_string();
     let rf = json!({
@@ -279,6 +360,7 @@ pub async fn resolve(reference: &Value) -> Value {
             return json!({ "ok": true, "video": v, "sources": s });
         }
     }
+    let mut match_titles = vec![name.clone()];
     let mut items = search::search_quiet(&name).await;
     if items.is_empty() {
         let stripped = name
@@ -289,7 +371,19 @@ pub async fn resolve(reference: &Value) -> Value {
             .trim()
             .to_string();
         if !stripped.is_empty() && stripped != name {
+            match_titles.push(stripped.clone());
             items = search::search_quiet(&stripped).await;
+        }
+    }
+    if items.is_empty() {
+        let aliases = fetch_title_aliases(&name).await;
+        for al in aliases {
+            match_titles.push(al.clone());
+            let batch = search::search_quiet(&al).await;
+            if !batch.is_empty() {
+                items.extend(batch);
+                break;
+            }
         }
     }
     let mut cands: Vec<Value> = Vec::new();
@@ -301,7 +395,11 @@ pub async fn resolve(reference: &Value) -> Value {
             for s in srcs {
                 let sname = flex(&s["name"]);
                 if flex(&s["vodId"]).is_empty() || config::site_for_key(&flex(&s["siteKey"])).is_none() { continue; }
-                let ok = if strict { matching::same_title(&sname, &name) && matching::compatible(&s, &rf) } else { matching::name_matches(&sname, &name) };
+                let ok = if strict {
+                    match_titles.iter().any(|t| matching::same_title(&sname, t)) && matching::compatible(&s, &rf)
+                } else {
+                    match_titles.iter().any(|t| matching::name_matches(&sname, t))
+                };
                 if !ok || config::is_adult_video(&s) || names::is_commentary(&sname) { continue; }
                 if seen.insert(format!("{}|{}", flex(&s["siteKey"]), flex(&s["vodId"]))) { cands.push(s); }
             }

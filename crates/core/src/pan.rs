@@ -2,7 +2,7 @@
 //! - 从已启用的 TVBox 多源配置中自动识别网盘站点（夸克 / 阿里云盘 / UC / 百度 / 115 / 迅雷 / 天翼 / PikPak / 移动）
 //! - 并发检索 CMS 站点中的网盘资源并按网盘类型分类筛选，支持设置页自定义各大网盘 Cookie。
 
-use crate::{cms, config, douban, http, state};
+use crate::{cms, config, douban, http, proxy, state};
 use futures_util::future::join_all;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -42,6 +42,49 @@ fn map_pansou_type(t: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn evict_pan_cache(c: &mut HashMap<String, (Instant, Vec<Value>)>, max: usize) {
+    if c.len() < max {
+        return;
+    }
+    c.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(600));
+    if c.len() >= max {
+        let mut entries: Vec<(String, Instant)> = c.iter().map(|(k, (ts, _))| (k.clone(), *ts)).collect();
+        entries.sort_by_key(|(_, ts)| *ts);
+        let drop_n = c.len() - max / 2;
+        for (k, _) in entries.into_iter().take(drop_n) {
+            c.remove(&k);
+        }
+    }
+}
+
+fn pan_quality_score(title: &str) -> u8 {
+    let low = title.to_lowercase();
+    if low.contains("4k") || low.contains("2160p") || low.contains("杜比") || low.contains("remux") || low.contains("原盘") {
+        3
+    } else if low.contains("1080p") || low.contains("蓝光") || low.contains("hdr") || low.contains("高码") {
+        2
+    } else if low.contains("720p") || low.contains("hd") || low.contains("高清") {
+        1
+    } else {
+        0
+    }
+}
+
+fn rank_pan_items(items: &mut [Value], kw: &str, configured_set: &HashSet<String>) {
+    let kw_low = kw.trim().to_lowercase();
+    items.sort_by_key(|it| {
+        let pk = it["panProvider"].as_str().unwrap_or("other");
+        let name = it["name"].as_str().unwrap_or("");
+        let name_low = name.to_lowercase();
+        let has_cookie: u8 = if configured_set.contains(pk) { 0 } else { 1 };
+        let exact_match: u8 = if !kw_low.is_empty() && name_low.contains(&kw_low) { 0 } else { 1 };
+        let has_direct_link: u8 = if !it["panUrl"].as_str().unwrap_or("").is_empty() { 0 } else { 1 };
+        let has_cover: u8 = if !is_bad_cover(it["pic"].as_str().unwrap_or("")) { 0 } else { 1 };
+        let q = pan_quality_score(name);
+        (has_cookie, exact_match, has_direct_link, std::cmp::Reverse(q), has_cover)
+    });
+}
+
 async fn query_pansou(kw: &str) -> Vec<Value> {
     let q = kw.trim();
     if q.is_empty() {
@@ -55,13 +98,11 @@ async fn query_pansou(kw: &str) -> Vec<Value> {
                 return list.clone();
             }
         }
-        if c.len() >= 64 {
-            c.clear();
-        }
+        evict_pan_cache(&mut c, 96);
     }
     let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
     let url = format!("https://so.252035.xyz/api/search?kw={}", enc);
-    let opts = http::Opts { timeout_secs: 2, ..Default::default() };
+    let opts = http::Opts { timeout_secs: 4, ..Default::default() };
     let Ok(v) = http::fetch_json(&url, &opts).await else {
         return vec![];
     };
@@ -334,29 +375,55 @@ pub async fn ipc_match_cover(args: &Value) -> Value {
     json!({ "ok": !pic.is_empty(), "pic": pic })
 }
 
+static RE_SHARE_PWD: Lazy<Regex> = Lazy::new(|| {
+    crate::logx::re(r"(?:提取码|密码|访问码|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4})\b")
+});
+
+fn extract_pwd_from_context(ctx: &str) -> String {
+    RE_SHARE_PWD
+        .captures(ctx)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
 async fn query_wogg_pan(kw_opt: Option<&str>, provider_filter: &str) -> Vec<Value> {
     let opts = http::Opts {
         headers: vec![("User-Agent".into(), "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".into())],
         timeout_secs: 3,
         ..Default::default()
     };
-    let page_urls: Vec<String> = match kw_opt {
-        Some(kw) if !kw.trim().is_empty() => {
-            let enc: String = url::form_urlencoded::byte_serialize(kw.trim().as_bytes()).collect();
-            vec![format!("https://www.wogg.net/vodsearch/-------------.html?wd={}", enc)]
+    let bases = ["https://www.wogg.net", "https://wogg.xxooo.cf"];
+    let mut chosen_base = bases[0];
+    let mut pages_html: Vec<String> = Vec::new();
+    for base in bases {
+        let page_urls: Vec<String> = match kw_opt {
+            Some(kw) if !kw.trim().is_empty() => {
+                let enc: String = url::form_urlencoded::byte_serialize(kw.trim().as_bytes()).collect();
+                vec![format!("{}/vodsearch/-------------.html?wd={}", base, enc)]
+            }
+            _ => vec![
+                format!("{}/vodtype/1.html", base),
+                format!("{}/vodtype/2.html", base),
+                format!("{}/vodtype/1-2.html", base),
+                format!("{}/vodtype/2-2.html", base),
+            ],
+        };
+        let fetched: Vec<String> = join_all(page_urls.iter().map(|u| http::fetch_text(u, &opts)))
+            .await
+            .into_iter()
+            .filter_map(|r| r.ok())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if !fetched.is_empty() {
+            chosen_base = base;
+            pages_html = fetched;
+            break;
         }
-        _ => vec![
-            "https://www.wogg.net/vodtype/1.html".into(),
-            "https://www.wogg.net/vodtype/2.html".into(),
-            "https://www.wogg.net/vodtype/1-2.html".into(),
-            "https://www.wogg.net/vodtype/2-2.html".into(),
-        ],
-    };
-    let pages = join_all(page_urls.iter().map(|u| http::fetch_text(u, &opts))).await;
+    }
     let mut cards: Vec<(String, String, String)> = Vec::new();
     let mut seen_href = HashSet::new();
-    for res in pages {
-        let Ok(html) = res else { continue; };
+    for html in pages_html {
         let compact = html.replace('\n', " ").replace('\r', " ");
         for cap in RE_WOGG_CARD.captures_iter(&compact) {
             let href = cap[1].to_string();
@@ -381,26 +448,32 @@ async fn query_wogg_pan(kw_opt: Option<&str>, provider_filter: &str) -> Vec<Valu
     }
     let detail_futs = cards.into_iter().map(|(href, title, pic)| {
         let opts_c = opts.clone();
+        let base_c = chosen_base;
         async move {
-            let detail_url = format!("https://www.wogg.net{}", href);
+            let detail_url = format!("{}{}", base_c, href);
             let Ok(html) = http::fetch_text(&detail_url, &opts_c).await else { return vec![]; };
             let mut out = Vec::new();
             let mut seen_u = HashSet::new();
             for m in RE_PAN_URL.find_iter(&html) {
                 let u = m.as_str().trim_end_matches(|c: char| matches!(c, '\\' | '"' | '\'' | '<' | '>')).to_string();
                 if !seen_u.insert(u.clone()) { continue; }
+                let mut ctx_end = (m.end() + 120).min(html.len());
+                while ctx_end < html.len() && !html.is_char_boundary(ctx_end) {
+                    ctx_end += 1;
+                }
+                let pwd = extract_pwd_from_context(&html[m.end()..ctx_end]);
                 let (pk, pl) = detect_pan_provider(&u);
                 out.push(json!({
                     "vodId": u,
                     "name": title,
                     "pic": pic,
-                    "remarks": format!("玩偶直链 · {}", pl),
+                    "remarks": if pwd.is_empty() { format!("玩偶直链 · {}", pl) } else { format!("玩偶直链 · {} · 码:{}", pl, pwd) },
                     "siteKey": format!("wogg_{}", pk),
                     "siteName": "玩偶网盘",
                     "panProvider": pk,
                     "panLabel": pl,
                     "panUrl": u,
-                    "panPwd": "",
+                    "panPwd": pwd,
                     "isPanLink": true,
                 }));
             }
@@ -425,7 +498,11 @@ pub async fn ipc_list(args: &Value) -> Value {
     let provider = args["provider"].as_str().unwrap_or("all").trim().to_lowercase();
     let force = args["force"].as_bool().unwrap_or(false);
     if !force {
-        if let Some(cached) = read_pan_disk_cache(&provider) {
+        if let Some(mut cached) = read_pan_disk_cache(&provider) {
+            // 立即应用已落盘的豆瓣封面缓存，不阻塞首屏
+            if let Some(arr) = cached["items"].as_array_mut() {
+                enrich_covers_fast(arr);
+            }
             let p_clone = provider.clone();
             if let Ok(h) = tokio::runtime::Handle::try_current() {
                 h.spawn(async move {
@@ -568,6 +645,8 @@ async fn ipc_list_live(provider_in: &str) -> Value {
         .filter(|(_, val)| !val.as_str().unwrap_or("").trim().is_empty())
         .map(|(k, _)| k.clone())
         .collect();
+    let configured_set: HashSet<String> = configured_cookies.iter().cloned().collect();
+    rank_pan_items(&mut items, "", &configured_set);
 
     json!({
         "ok": true,
@@ -651,9 +730,9 @@ pub async fn ipc_search(args: &Value) -> Value {
         }
     }));
     let (wogg_res, ps_res, cms_res) = tokio::join!(
-        tokio::time::timeout(Duration::from_millis(2600), query_wogg_pan(Some(kw), &provider)),
-        tokio::time::timeout(Duration::from_millis(2600), query_pansou(kw)),
-        tokio::time::timeout(Duration::from_millis(2600), cms_fut)
+        tokio::time::timeout(Duration::from_millis(4500), query_wogg_pan(Some(kw), &provider)),
+        tokio::time::timeout(Duration::from_millis(4500), query_pansou(kw)),
+        tokio::time::timeout(Duration::from_millis(4500), cms_fut)
     );
     let wogg_list = wogg_res.unwrap_or_default();
     let ps_list = ps_res.unwrap_or_default();
@@ -692,23 +771,34 @@ pub async fn ipc_search(args: &Value) -> Value {
     }
     // 同步只应用已有封面缓存（毫秒级返回），豆瓣封面匹配放后台继续补
     enrich_covers_fast(&mut items);
+    let cookies = state::pan_cookies();
+    let configured_cookies: Vec<String> = cookies
+        .iter()
+        .filter(|(_, val)| !val.as_str().unwrap_or("").trim().is_empty())
+        .map(|(k, _)| k.clone())
+        .collect();
+    let configured_set: HashSet<String> = configured_cookies.iter().cloned().collect();
+    rank_pan_items(&mut items, kw, &configured_set);
+
     let bg_items = items.clone();
     tokio::spawn(async move {
         enrich_covers_bg(bg_items).await;
     });
-    // 每次聚合动作都生成缓存：下次同关键词或详情页切网盘秒回
-    let cache_k = format!("search|{}|{}", provider, kw.to_lowercase());
-    {
+    // 仅缓存非空结果，避免瞬时网络抖动搜空污染缓存 10 分钟
+    if !items.is_empty() {
+        let cache_k = format!("search|{}|{}", provider, kw.to_lowercase());
         let mut c = PAN_CACHE.lock();
-        if c.len() >= 64 {
-            c.clear();
-        }
+        evict_pan_cache(&mut c, 96);
         c.insert(cache_k, (Instant::now(), items.clone()));
     }
-    json!({ "ok": true, "items": items })
+    json!({ "ok": true, "items": items, "configuredCookies": configured_cookies })
 }
 
-/// 携带用户配置的对应网盘 Cookie 探测/访问网盘分享地址
+static RE_HTML_TITLE: Lazy<Regex> = Lazy::new(|| {
+    crate::logx::re(r"(?is)<title[^>]*>(.*?)</title>")
+});
+
+/// 携带用户配置的对应网盘 Cookie 探测/访问网盘分享地址（含失效检测）
 pub async fn ipc_probe_with_cookie(args: &Value) -> Value {
     let url = args["url"].as_str().unwrap_or("").trim();
     if url.is_empty() {
@@ -721,15 +811,32 @@ pub async fn ipc_probe_with_cookie(args: &Value) -> Value {
         headers.push(("Cookie".to_string(), cookie.clone()));
     }
     match http::fetch_text(url, &http::Opts { headers, timeout_secs: 8, ..Default::default() }).await {
-        Ok(body) => json!({
-            "ok": true,
-            "provider": pk,
-            "providerLabel": pl,
-            "usedCookie": !cookie.is_empty(),
-            "bodyLen": body.len(),
-        }),
+        Ok(body) => {
+            let page_title = RE_HTML_TITLE
+                .captures(&body)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim().to_string())
+                .unwrap_or_default();
+            let low = body.to_lowercase();
+            let dead_hints = [
+                "分享已取消", "分享不存在", "分享已过期", "链接不存在", "链接已失效",
+                "文件已删除", "来晚了", "页面不存在", "此链接分享内容可能因为涉及侵权",
+                "share not found", "file does not exist",
+            ];
+            let dead = dead_hints.iter().any(|h| low.contains(h));
+            json!({
+                "ok": true,
+                "alive": !dead,
+                "pageTitle": page_title,
+                "provider": pk,
+                "providerLabel": pl,
+                "usedCookie": !cookie.is_empty(),
+                "bodyLen": body.len(),
+            })
+        }
         Err(e) => json!({
             "ok": false,
+            "alive": false,
             "provider": pk,
             "providerLabel": pl,
             "usedCookie": !cookie.is_empty(),
@@ -754,23 +861,27 @@ pub fn provider_login_info(provider: &str) -> Option<(&'static str, &'static str
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn extract_window_cookies(win: &tauri::WebviewWindow, url_str: &str) -> (String, bool) {
-    let Ok(parsed) = url::Url::parse(url_str) else {
-        return (String::new(), false);
-    };
-    let Ok(cookies) = win.cookies_for_url(parsed) else {
-        return (String::new(), false);
-    };
-    let mut pairs: Vec<String> = Vec::new();
-    for c in &cookies {
-        let n = c.name().trim();
-        let v = c.value().trim();
-        if !n.is_empty() && !v.is_empty() {
-            pairs.push(format!("{}={}", n, v));
+fn extract_merged_window_cookies(win: &tauri::WebviewWindow, urls: &[&str]) -> String {
+    let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for u in urls {
+        let Ok(parsed) = url::Url::parse(u) else { continue; };
+        let Ok(cookies) = win.cookies_for_url(parsed) else { continue; };
+        for c in &cookies {
+            let n = c.name().trim();
+            let v = c.value().trim();
+            if !n.is_empty() && !v.is_empty() {
+                map.insert(n.to_string(), v.to_string());
+            }
         }
     }
-    let joined = pairs.join("; ");
-    (joined, !cookies.is_empty())
+    map.into_iter().map(|(k, v)| format!("{}={}", k, v)).collect::<Vec<_>>().join("; ")
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn extract_window_cookies(win: &tauri::WebviewWindow, url_str: &str) -> (String, bool) {
+    let joined = extract_merged_window_cookies(win, &[url_str]);
+    let has = !joined.is_empty();
+    (joined, has)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -834,10 +945,7 @@ pub async fn ipc_open_login(app: &AppHandle, args: &Value) -> Value {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     let Some(w) = app_c.get_webview_window(&lbl_c) else { break; };
                     let cur_url = w.url().map(|u| u.to_string()).unwrap_or_else(|_| url_c.clone());
-                    let (mut cookie_str, _) = extract_window_cookies(&w, &cur_url);
-                    if cookie_str.is_empty() && cur_url != url_c {
-                        cookie_str = extract_window_cookies(&w, &url_c).0;
-                    }
+                    let cookie_str = extract_merged_window_cookies(&w, &[&url_c, &cur_url]);
                     // 必须真正发生了登录变化（新增了鉴权 Cookie），才自动填入并关闭窗口
                     if !cookie_str.is_empty() && cookie_str != base_cookie && has_auth_cookie(&prov_c, &cookie_str) {
                         save_captured_cookie(&app_c, &prov_c, &cookie_str, true);
@@ -873,11 +981,7 @@ pub async fn ipc_capture_cookies(app: &AppHandle, args: &Value) -> Value {
         return json!({ "ok": false, "error": format!("请先点击打开「{}」登录窗口", label_cn) });
     };
     let cur_url = w.url().map(|u| u.to_string()).unwrap_or_else(|_| login_url.to_string());
-    let (mut cookie_str, _) = extract_window_cookies(&w, &cur_url);
-    if cookie_str.is_empty() && cur_url != login_url {
-        let (c2, _) = extract_window_cookies(&w, login_url);
-        cookie_str = c2;
-    }
+    let cookie_str = extract_merged_window_cookies(&w, &[login_url, &cur_url]);
     if cookie_str.is_empty() {
         return json!({ "ok": false, "error": "暂未读取到登录 Cookie，请确认已在弹窗中完成登录" });
     }
@@ -889,4 +993,460 @@ pub async fn ipc_capture_cookies(app: &AppHandle, args: &Value) -> Value {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub async fn ipc_capture_cookies(_app: &AppHandle, _args: &Value) -> Value {
     json!({ "ok": false, "error": "移动端请手动粘贴 Cookie" })
+}
+
+// ------------------------------------------------------------ 夸克 / UC 原生分享目录解析与应用内云播
+
+static RE_QUARK_UC_SHARE: Lazy<Regex> = Lazy::new(|| {
+    crate::logx::re(r"(?i)https?://(pan\.quark\.cn|drive\.uc\.cn)/s/([A-Za-z0-9_-]+)")
+});
+
+fn extract_share_pwd_id(share_url: &str) -> Option<(bool, String)> {
+    let cap = RE_QUARK_UC_SHARE.captures(share_url.trim())?;
+    let host = cap.get(1)?.as_str().to_lowercase();
+    let pwd_id = cap.get(2)?.as_str().to_string();
+    Some((host.contains("drive.uc.cn"), pwd_id))
+}
+
+fn quark_uc_api_profile(is_uc: bool) -> (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str) {
+    if is_uc {
+        (
+            "uc",
+            "UC网盘",
+            "https://pc-api.uc.cn",
+            "https://drive.uc.cn/",
+            "UCBrowser",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch",
+        )
+    } else {
+        (
+            "quark",
+            "夸克网盘",
+            "https://drive-pc.quark.cn",
+            "https://pan.quark.cn/",
+            "ucpro",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch",
+        )
+    }
+}
+
+fn is_pan_video_name(name: &str) -> bool {
+    let low = name.to_lowercase();
+    [".mp4", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".webm", ".flv", ".wmv"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+}
+
+fn format_pan_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    let b = bytes as f64;
+    if b < 1024.0 * 1024.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else if b < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / 1024.0 / 1024.0)
+    } else {
+        format!("{:.2} GB", b / 1024.0 / 1024.0 / 1024.0)
+    }
+}
+
+fn pan_quality_label(name: &str) -> &'static str {
+    let low = name.to_lowercase();
+    if low.contains("2160p") || low.contains("4k") || low.contains("uhd") {
+        "4K"
+    } else if low.contains("1080p") {
+        "1080P"
+    } else if low.contains("720p") {
+        "720P"
+    } else if low.contains("remux") || low.contains("蓝光") || low.contains("bluray") {
+        "蓝光"
+    } else {
+        ""
+    }
+}
+
+async fn pan_json_post(url: &str, body: &Value, cookie: &str, referer: &str, ua: &str) -> Result<Value, String> {
+    let mut rb = http::CLIENT
+        .post(url)
+        .timeout(Duration::from_secs(10))
+        .header("Referer", referer)
+        .header("User-Agent", ua)
+        .header("Accept", "application/json, text/plain, */*")
+        .header("Content-Type", "application/json");
+    if !cookie.is_empty() {
+        rb = rb.header("Cookie", cookie);
+    }
+    let resp = rb.json(body).send().await.map_err(|e| e.to_string())?;
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+async fn pan_json_get(url: &str, cookie: &str, referer: &str, ua: &str) -> Result<Value, String> {
+    let mut rb = http::CLIENT
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .header("Referer", referer)
+        .header("User-Agent", ua)
+        .header("Accept", "application/json, text/plain, */*");
+    if !cookie.is_empty() {
+        rb = rb.header("Cookie", cookie);
+    }
+    let resp = rb.send().await.map_err(|e| e.to_string())?;
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+async fn fetch_quark_uc_dir(
+    api: &str,
+    pr: &str,
+    pwd_id: &str,
+    stoken: &str,
+    pdir_fid: &str,
+    cookie: &str,
+    referer: &str,
+    ua: &str,
+) -> Result<Vec<Value>, String> {
+    let enc_stoken: String = url::form_urlencoded::byte_serialize(stoken.as_bytes()).collect();
+    let url = format!(
+        "{}/1/clouddrive/share/sharepage/detail?pr={}&fr=pc&pwd_id={}&stoken={}&pdir_fid={}&force=0&_page=1&_size=100&_fetch_banner=0&_fetch_share=1&_fetch_total=1&_sort=file_type:asc,file_name:asc",
+        api, pr, pwd_id, enc_stoken, pdir_fid
+    );
+    let v = pan_json_get(&url, cookie, referer, ua).await?;
+    let list = v["data"]["list"].as_array().cloned().unwrap_or_default();
+    Ok(list)
+}
+
+/// 解析网盘分享内容：夸克/UC 原生拉取分享内全部视频文件清单，其它网盘执行测活与标题提取
+pub async fn ipc_list_share(args: &Value) -> Value {
+    let share_url = args["url"].as_str().unwrap_or("").trim();
+    let pwd = args["pwd"].as_str().unwrap_or("").trim();
+    if share_url.is_empty() {
+        return json!({ "ok": false, "error": "缺少网盘分享链接" });
+    }
+    let (pk, pl) = detect_pan_provider(share_url);
+    let cookie = state::pan_cookie(pk);
+    let has_cookie = !cookie.trim().is_empty();
+
+    let Some((is_uc, pwd_id)) = extract_share_pwd_id(share_url) else {
+        let probe = ipc_probe_with_cookie(&json!({ "url": share_url })).await;
+        return json!({
+            "ok": true,
+            "provider": pk,
+            "providerLabel": pl,
+            "hasCookie": has_cookie,
+            "canCloudPlay": false,
+            "alive": probe["alive"].as_bool().unwrap_or(true),
+            "pageTitle": probe["pageTitle"].as_str().unwrap_or(""),
+            "files": [],
+        });
+    };
+
+    let (prov_key, prov_label, api, referer, pr, ua) = quark_uc_api_profile(is_uc);
+    let tok_url = format!("{}/1/clouddrive/share/sharepage/token?pr={}&fr=pc", api, pr);
+    let tok_res = match pan_json_post(
+        &tok_url,
+        &json!({ "pwd_id": pwd_id, "passcode": pwd }),
+        &cookie,
+        referer,
+        ua,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "provider": prov_key,
+                "providerLabel": prov_label,
+                "hasCookie": has_cookie,
+                "canCloudPlay": true,
+                "error": format!("连接{}失败: {}", prov_label, e),
+            });
+        }
+    };
+    let code = tok_res["code"].as_i64().unwrap_or(-1);
+    let stoken = tok_res["data"]["stoken"].as_str().unwrap_or("").to_string();
+    if code != 0 || stoken.is_empty() {
+        let msg = tok_res["message"].as_str().unwrap_or("分享链接已失效或提取码错误");
+        return json!({
+            "ok": false,
+            "alive": false,
+            "provider": prov_key,
+            "providerLabel": prov_label,
+            "hasCookie": has_cookie,
+            "canCloudPlay": true,
+            "error": msg,
+        });
+    }
+    let share_title = tok_res["data"]["title"].as_str().unwrap_or("").to_string();
+
+    let root_list = fetch_quark_uc_dir(api, pr, &pwd_id, &stoken, "0", &cookie, referer, ua)
+        .await
+        .unwrap_or_default();
+    let mut videos: Vec<Value> = Vec::new();
+    let mut sub_dirs: Vec<String> = Vec::new();
+    for item in &root_list {
+        let is_dir = item["dir"].as_bool().unwrap_or(false) || item["file_type"].as_i64().unwrap_or(1) == 0;
+        let fid = item["fid"].as_str().unwrap_or("").to_string();
+        if is_dir && !fid.is_empty() {
+            sub_dirs.push(fid);
+            continue;
+        }
+        let name = item["file_name"].as_str().unwrap_or("").to_string();
+        let is_vid = is_pan_video_name(&name) || item["category"].as_i64() == Some(1);
+        if is_vid && !fid.is_empty() {
+            let size = item["size"].as_u64().unwrap_or(0);
+            videos.push(json!({
+                "fid": fid,
+                "shareFidToken": item["share_fid_token"].as_str().unwrap_or(""),
+                "name": name,
+                "sizeBytes": size,
+                "size": format_pan_size(size),
+                "quality": pan_quality_label(&name),
+            }));
+        }
+    }
+    // 分享根目录常有一层剧集文件夹，自动并发下钻最多 4 个子目录
+    if !sub_dirs.is_empty() && videos.len() < 80 {
+        let futs = sub_dirs.into_iter().take(4).map(|dfid| {
+            let pwd_c = pwd_id.clone();
+            let stk_c = stoken.clone();
+            let ck_c = cookie.clone();
+            async move {
+                fetch_quark_uc_dir(api, pr, &pwd_c, &stk_c, &dfid, &ck_c, referer, ua)
+                    .await
+                    .unwrap_or_default()
+            }
+        });
+        for batch in join_all(futs).await {
+            for item in batch {
+                let is_dir = item["dir"].as_bool().unwrap_or(false) || item["file_type"].as_i64().unwrap_or(1) == 0;
+                if is_dir { continue; }
+                let fid = item["fid"].as_str().unwrap_or("").to_string();
+                let name = item["file_name"].as_str().unwrap_or("").to_string();
+                let is_vid = is_pan_video_name(&name) || item["category"].as_i64() == Some(1);
+                if is_vid && !fid.is_empty() {
+                    let size = item["size"].as_u64().unwrap_or(0);
+                    videos.push(json!({
+                        "fid": fid,
+                        "shareFidToken": item["share_fid_token"].as_str().unwrap_or(""),
+                        "name": name,
+                        "sizeBytes": size,
+                        "size": format_pan_size(size),
+                        "quality": pan_quality_label(&name),
+                    }));
+                }
+            }
+        }
+    }
+
+    json!({
+        "ok": true,
+        "alive": true,
+        "provider": prov_key,
+        "providerLabel": prov_label,
+        "hasCookie": has_cookie,
+        "canCloudPlay": true,
+        "pwdId": pwd_id,
+        "stoken": stoken,
+        "title": share_title,
+        "files": videos,
+    })
+}
+
+async fn ensure_quark_uc_temp_dir(api: &str, pr: &str, cookie: &str, referer: &str, ua: &str) -> Result<String, String> {
+    let list_url = format!("{}/1/clouddrive/file/sort?pr={}&fr=pc&pdir_fid=0&_page=1&_size=100&_fetch_total=0&_sort=file_type:asc,updated_at:desc", api, pr);
+    if let Ok(v) = pan_json_get(&list_url, cookie, referer, ua).await {
+        if let Some(arr) = v["data"]["list"].as_array() {
+            for it in arr {
+                if it["file_name"].as_str() == Some("四叶草TV云播") {
+                    if let Some(fid) = it["fid"].as_str() {
+                        return Ok(fid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mk_url = format!("{}/1/clouddrive/file?pr={}&fr=pc", api, pr);
+    let created = pan_json_post(
+        &mk_url,
+        &json!({ "pdir_fid": "0", "file_name": "四叶草TV云播", "dir_path": "", "dir_init_lock": false }),
+        cookie,
+        referer,
+        ua,
+    )
+    .await?;
+    created["data"]["fid"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| created["message"].as_str().unwrap_or("创建云播临时目录失败（Cookie可能已过期）").to_string())
+}
+
+/// 夸克 / UC 分享视频应用内直链云播：自动转存至临时目录 → 获取直链 → 挂载至本地认证代理
+pub async fn ipc_play_share(args: &Value) -> Value {
+    let provider = args["provider"].as_str().unwrap_or("quark").trim().to_lowercase();
+    let is_uc = provider == "uc";
+    if provider != "quark" && !is_uc {
+        return json!({ "ok": false, "error": "当前仅支持夸克与 UC 网盘应用内直链云播，其它网盘请使用外部打开" });
+    }
+    let pwd_id = args["pwdId"].as_str().unwrap_or("").trim();
+    let stoken = args["stoken"].as_str().unwrap_or("").trim();
+    let fid = args["fid"].as_str().unwrap_or("").trim();
+    let share_fid_token = args["shareFidToken"].as_str().unwrap_or("").trim();
+    let file_name = args["fileName"].as_str().unwrap_or("video.mp4").trim();
+    if pwd_id.is_empty() || stoken.is_empty() || fid.is_empty() {
+        return json!({ "ok": false, "error": "缺少网盘文件参数" });
+    }
+    let (prov_key, prov_label, api, referer, pr, ua) = quark_uc_api_profile(is_uc);
+    let cookie = state::pan_cookie(prov_key);
+    if cookie.trim().is_empty() {
+        return json!({
+            "ok": false,
+            "needLogin": true,
+            "provider": prov_key,
+            "providerLabel": prov_label,
+            "error": format!("请先登录「{}」获取 Cookie，即可在应用内直接原画云播", prov_label),
+        });
+    }
+
+    let folder_fid = match ensure_quark_uc_temp_dir(api, pr, &cookie, referer, ua).await {
+        Ok(f) => f,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "needLogin": true,
+                "provider": prov_key,
+                "providerLabel": prov_label,
+                "error": format!("{}鉴权失败: {}", prov_label, e),
+            });
+        }
+    };
+
+    let save_url = format!("{}/1/clouddrive/share/sharepage/save?pr={}&fr=pc", api, pr);
+    let save_res = match pan_json_post(
+        &save_url,
+        &json!({
+            "fid_list": [fid],
+            "fid_token_list": [share_fid_token],
+            "to_pdir_fid": folder_fid,
+            "pwd_id": pwd_id,
+            "stoken": stoken,
+            "pdir_fid": "0",
+            "scene": "link"
+        }),
+        &cookie,
+        referer,
+        ua,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return json!({ "ok": false, "error": format!("转存请求失败: {}", e) }),
+    };
+
+    let mut saved_fid = save_res["data"]["save_as"]["save_as_top_fids"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if saved_fid.is_empty() {
+        let task_id = save_res["data"]["task_id"].as_str().unwrap_or("");
+        if task_id.is_empty() {
+            let msg = save_res["message"].as_str().unwrap_or("转存失败，请检查网盘容量或重新登录");
+            return json!({ "ok": false, "error": msg });
+        }
+        for idx in 0..10 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let t_url = format!("{}/1/clouddrive/task?pr={}&fr=pc&task_id={}&retry_index={}", api, pr, task_id, idx);
+            if let Ok(tv) = pan_json_get(&t_url, &cookie, referer, ua).await {
+                if let Some(f) = tv["data"]["save_as"]["save_as_top_fids"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.as_str())
+                {
+                    if !f.is_empty() {
+                        saved_fid = f.to_string();
+                        break;
+                    }
+                }
+                let st = tv["data"]["status"].as_i64().unwrap_or(0);
+                if st == 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if saved_fid.is_empty() {
+        return json!({ "ok": false, "error": "网盘转存超时，请稍后重试或使用外部打开" });
+    }
+
+    let dl_url = format!("{}/1/clouddrive/file/download?pr={}&fr=pc", api, pr);
+    let dl_res = match pan_json_post(&dl_url, &json!({ "fids": [saved_fid] }), &cookie, referer, ua).await {
+        Ok(v) => v,
+        Err(e) => return json!({ "ok": false, "error": format!("获取直链失败: {}", e) }),
+    };
+    let raw_url = dl_res["data"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|x| x["download_url"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if raw_url.is_empty() {
+        let msg = dl_res["message"].as_str().unwrap_or("未能获取到视频直链（可能需要会员或重新登录）");
+        return json!({ "ok": false, "error": msg });
+    }
+
+    let stream_url = proxy::register_authed_stream(
+        raw_url,
+        vec![
+            ("Cookie".into(), cookie),
+            ("Referer".into(), referer.into()),
+            ("User-Agent".into(), ua.into()),
+        ],
+        file_name.to_string(),
+    );
+    if stream_url.is_empty() {
+        return json!({ "ok": false, "error": "本地代理未就绪" });
+    }
+
+    json!({
+        "ok": true,
+        "streamUrl": stream_url,
+        "fileName": file_name,
+        "provider": prov_key,
+        "providerLabel": prov_label,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_quark_and_uc_share_ids() {
+        assert_eq!(
+            extract_share_pwd_id("https://pan.quark.cn/s/abc123XYZ?entry=share"),
+            Some((false, "abc123XYZ".to_string()))
+        );
+        assert_eq!(
+            extract_share_pwd_id("https://drive.uc.cn/s/9876543210ab"),
+            Some((true, "9876543210ab".to_string()))
+        );
+        assert_eq!(extract_share_pwd_id("https://pan.baidu.com/s/1abc"), None);
+    }
+
+    #[test]
+    fn extract_passcode_and_rank_logged_pan_first() {
+        assert_eq!(extract_pwd_from_context("点击保存 提取码：8a9B 永久有效"), "8a9B");
+        let mut items = vec![
+            json!({ "name": "沙丘2 1080P", "panProvider": "baidu", "panUrl": "https://pan.baidu.com/s/1", "pic": "" }),
+            json!({ "name": "沙丘2 4K 杜比视界", "panProvider": "quark", "panUrl": "https://pan.quark.cn/s/2", "pic": "" }),
+        ];
+        let mut configured = HashSet::new();
+        configured.insert("quark".to_string());
+        rank_pan_items(&mut items, "沙丘2", &configured);
+        assert_eq!(items[0]["panProvider"], "quark");
+    }
 }

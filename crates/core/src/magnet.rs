@@ -520,32 +520,40 @@ async fn fetch_torrent_bytes(hash: &str) -> Option<Vec<u8>> {
         format!("https://torrage.info/torrent.php?h={}", h_up),
         format!("https://yts.mx/torrent/download/{}", h_up),
     ];
-    let futs = urls.into_iter().map(|u| async move {
-        let resp = http::CLIENT
-            .get(&u)
-            .timeout(Duration::from_millis(1800))
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.len() > 128 && bytes[0] == b'd' {
-            Some(bytes.to_vec())
-        } else {
-            None
-        }
-    });
-    for res in join_all(futs).await {
-        if let Some(b) = res {
-            let mut cache = TORRENT_BYTES_CACHE.lock();
-            if cache.len() >= 64 {
-                cache.clear();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    for u in urls {
+        let tx_c = tx.clone();
+        tokio::spawn(async move {
+            let Ok(resp) = http::CLIENT
+                .get(&u)
+                .timeout(Duration::from_millis(2500))
+                .send()
+                .await
+            else {
+                return;
+            };
+            if !resp.status().is_success() {
+                return;
             }
-            cache.insert(h_low, b.clone());
-            return Some(b);
+            let Ok(bytes) = resp.bytes().await else {
+                return;
+            };
+            if bytes.len() > 128 && bytes[0] == b'd' {
+                let _ = tx_c.send(bytes.to_vec()).await;
+            }
+        });
+    }
+    drop(tx);
+    if let Ok(Some(b)) = tokio::time::timeout(Duration::from_millis(2600), rx.recv()).await {
+        let mut cache = TORRENT_BYTES_CACHE.lock();
+        if cache.len() >= 64 {
+            let drop_keys: Vec<String> = cache.keys().take(32).cloned().collect();
+            for k in drop_keys {
+                cache.remove(&k);
+            }
         }
+        cache.insert(h_low, b.clone());
+        return Some(b);
     }
     None
 }
@@ -1390,6 +1398,8 @@ async fn run_wave_queries(
     }
 
     let mut done = 0usize;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut dirty = false;
     let deadline = tokio::time::sleep(Duration::from_millis(total_budget_ms));
     tokio::pin!(deadline);
 
@@ -1400,25 +1410,47 @@ async fn run_wave_queries(
                 done += 1;
                 if !batch.is_empty() {
                     all_raw.extend(batch);
-                    let ranked = filter_and_rank(all_raw.clone(), query_variants, target_year, media_info);
-                    if !ranked.is_empty() {
-                        if let Some(a) = app {
-                            let _ = a.emit("magnet:search-progress", json!({
-                                "searchId": search_id,
-                                "keyword": kw,
-                                "items": ranked,
-                                "done": done,
-                                "total": total_tasks,
-                                "mediaInfo": media_info,
-                                "resolvedTitle": sv(&media_info["enTitle"]),
-                                "correctedTitle": sv(&media_info["title"])
-                            }));
+                    dirty = true;
+                    if last_emit.elapsed() >= Duration::from_millis(220) || done == total_tasks {
+                        last_emit = Instant::now();
+                        dirty = false;
+                        let ranked = filter_and_rank(all_raw.clone(), query_variants, target_year, media_info);
+                        if !ranked.is_empty() {
+                            if let Some(a) = app {
+                                let _ = a.emit("magnet:search-progress", json!({
+                                    "searchId": search_id,
+                                    "keyword": kw,
+                                    "items": ranked,
+                                    "done": done,
+                                    "total": total_tasks,
+                                    "mediaInfo": media_info,
+                                    "resolvedTitle": sv(&media_info["enTitle"]),
+                                    "correctedTitle": sv(&media_info["title"])
+                                }));
+                            }
                         }
                     }
                 }
             }
             _ = &mut deadline => {
                 break;
+            }
+        }
+    }
+    if dirty && !all_raw.is_empty() {
+        let ranked = filter_and_rank(all_raw.clone(), query_variants, target_year, media_info);
+        if !ranked.is_empty() {
+            if let Some(a) = app {
+                let _ = a.emit("magnet:search-progress", json!({
+                    "searchId": search_id,
+                    "keyword": kw,
+                    "items": ranked,
+                    "done": done,
+                    "total": total_tasks,
+                    "mediaInfo": media_info,
+                    "resolvedTitle": sv(&media_info["enTitle"]),
+                    "correctedTitle": sv(&media_info["title"])
+                }));
             }
         }
     }
@@ -1622,7 +1654,69 @@ fn is_bonus_or_sample(name: &str) -> bool {
         .any(|w| low.contains(w))
 }
 
+fn natural_sort_key(s: &str) -> Vec<(u8, u64, String)> {
+    let mut parts = Vec::new();
+    let mut cur_num = String::new();
+    let mut cur_txt = String::new();
+    for ch in s.to_lowercase().chars() {
+        if ch.is_ascii_digit() {
+            if !cur_txt.is_empty() {
+                parts.push((0, 0, std::mem::take(&mut cur_txt)));
+            }
+            cur_num.push(ch);
+        } else {
+            if !cur_num.is_empty() {
+                let n = cur_num.parse::<u64>().unwrap_or(0);
+                cur_num.clear();
+                parts.push((1, n, String::new()));
+            }
+            cur_txt.push(ch);
+        }
+    }
+    if !cur_txt.is_empty() {
+        parts.push((0, 0, cur_txt));
+    }
+    if !cur_num.is_empty() {
+        let n = cur_num.parse::<u64>().unwrap_or(0);
+        parts.push((1, n, String::new()));
+    }
+    parts
+}
+
+fn list_torrent_videos(handle: &Arc<ManagedTorrent>) -> Vec<(usize, String, u64)> {
+    handle
+        .with_metadata(|meta| {
+            let mut videos: Vec<(usize, String, u64)> = meta
+                .file_infos
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (i, f.relative_filename.to_string_lossy().to_string(), f.len))
+                .filter(|(_, n, _)| is_video_file(n) && !is_bonus_or_sample(n))
+                .collect();
+            if videos.is_empty() {
+                videos = meta
+                    .file_infos
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (i, f.relative_filename.to_string_lossy().to_string(), f.len))
+                    .filter(|(_, n, _)| is_video_file(n))
+                    .collect();
+            }
+            videos.sort_by(|a, b| natural_sort_key(&a.1).cmp(&natural_sort_key(&b.1)));
+            videos
+        })
+        .unwrap_or_default()
+}
+
 fn pick_video_and_subs(handle: &Arc<ManagedTorrent>, episode_hint: &str) -> Option<(usize, String, u64, Vec<(usize, String, u64)>)> {
+    pick_video_and_subs_with_id(handle, episode_hint, None)
+}
+
+fn pick_video_and_subs_with_id(
+    handle: &Arc<ManagedTorrent>,
+    episode_hint: &str,
+    explicit_file_id: Option<usize>,
+) -> Option<(usize, String, u64, Vec<(usize, String, u64)>)> {
     let ep_num: Option<u32> = episode_hint
         .chars()
         .collect::<String>()
@@ -1652,7 +1746,13 @@ fn pick_video_and_subs(handle: &Arc<ManagedTorrent>, episode_hint: &str) -> Opti
                     .collect();
             }
 
-            let picked_video = if let Some(ep) = ep_num {
+            let picked_video = if let Some(fid) = explicit_file_id {
+                files
+                    .iter()
+                    .find(|(id, _, _)| *id == fid)
+                    .cloned()
+                    .or_else(|| videos.iter().max_by_key(|(_, _, len)| *len).cloned())
+            } else if let Some(ep) = ep_num {
                 let p1 = format!("e{:02}", ep);
                 let p2 = format!("ep{:02}", ep);
                 let p3 = format!("第{}集", ep);
@@ -1686,18 +1786,22 @@ fn pick_video_and_subs(handle: &Arc<ManagedTorrent>, episode_hint: &str) -> Opti
 
 async fn read_torrent_subtitles(handle: &Arc<ManagedTorrent>, subs: &[(usize, String, u64)]) -> Vec<Value> {
     use tokio::io::AsyncReadExt;
-    let mut out = Vec::new();
-    for (sub_id, sub_name, sub_len) in subs.iter().take(2) {
-        if let Ok(mut stream) = handle.clone().stream(*sub_id).await {
-            let mut buf = Vec::with_capacity((*sub_len as usize).min(2 * 1024 * 1024));
-            let read_res = tokio::time::timeout(Duration::from_millis(1200), stream.read_to_end(&mut buf)).await;
+    let futs = subs.iter().take(2).map(|(sub_id, sub_name, sub_len)| {
+        let h = handle.clone();
+        let sid = *sub_id;
+        let sname = sub_name.clone();
+        let slen = *sub_len;
+        async move {
+            let Ok(mut stream) = h.stream(sid).await else { return None; };
+            let mut buf = Vec::with_capacity((slen as usize).min(2 * 1024 * 1024));
+            let read_res = tokio::time::timeout(Duration::from_millis(700), stream.read_to_end(&mut buf)).await;
             if let Ok(Ok(_)) = read_res {
                 if let Some(vtt) = subtitle::to_vtt(&buf) {
                     let url = proxy::register_subtitle(vtt);
                     if !url.is_empty() {
-                        let is_zh = subtitle::subtitle_lang_score(sub_name) >= 3;
-                        out.push(json!({
-                            "label": if is_zh { format!("内嵌中字 · {}", sub_name) } else { format!("内嵌字幕 · {}", sub_name) },
+                        let is_zh = subtitle::subtitle_lang_score(&sname) >= 3;
+                        return Some(json!({
+                            "label": if is_zh { format!("内嵌中字 · {}", sname) } else { format!("内嵌字幕 · {}", sname) },
                             "lang": if is_zh { "zh" } else { "und" },
                             "url": url,
                             "source": "种子内嵌"
@@ -1705,14 +1809,16 @@ async fn read_torrent_subtitles(handle: &Arc<ManagedTorrent>, subs: &[(usize, St
                     }
                 }
             }
+            None
         }
-    }
-    out
+    });
+    join_all(futs).await.into_iter().flatten().collect()
 }
 
 pub async fn play(args: &Value) -> Value {
     let magnet = sv(&args["magnet"]).trim().to_string();
     let episode_hint = sv(&args["episode"]).trim().to_string();
+    let explicit_file_id = args["fileId"].as_u64().map(|v| v as usize);
     if !magnet.starts_with("magnet:?") {
         return json!({ "ok": false, "error": "无效的磁力链接" });
     }
@@ -1722,36 +1828,67 @@ pub async fn play(args: &Value) -> Value {
     };
 
     let btih = extract_btih(&magnet);
-    let opts = AddTorrentOptions {
-        overwrite: true,
-        trackers: Some(TRACKERS.iter().map(|s| s.to_string()).collect()),
-        ..Default::default()
-    };
 
-    let add_source = if let Some(torrent_bytes) = fetch_torrent_bytes(&btih).await {
-        AddTorrent::from_bytes(torrent_bytes)
+    // 秒复用活跃种子句柄：预览后立即开播或合集切集无需重新下载 .torrent 与等待元数据初始化
+    let existing_handle: Option<Arc<ManagedTorrent>> = if !btih.is_empty() {
+        let prefix = format!("{}_", btih);
+        STREAMS
+            .lock()
+            .iter()
+            .find(|(k, _)| k.to_lowercase().starts_with(&prefix))
+            .map(|(_, e)| e.handle.clone())
     } else {
-        AddTorrent::from_url(&magnet)
+        None
     };
 
-    let added = match sess.add_torrent(add_source, Some(opts)).await {
-        Ok(r) => r,
-        Err(e) => return json!({ "ok": false, "error": format!("添加磁力任务失败: {}", e) }),
-    };
-    let handle = match added.into_handle() {
-        Some(h) => h,
-        None => return json!({ "ok": false, "error": "无法获取磁力任务句柄" }),
+    let handle = if let Some(h) = existing_handle {
+        h
+    } else {
+        let opts = AddTorrentOptions {
+            overwrite: true,
+            trackers: Some(TRACKERS.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        };
+
+        let add_source = if let Some(torrent_bytes) = fetch_torrent_bytes(&btih).await {
+            AddTorrent::from_bytes(torrent_bytes)
+        } else {
+            AddTorrent::from_url(&magnet)
+        };
+
+        let added = match sess.add_torrent(add_source, Some(opts)).await {
+            Ok(r) => r,
+            Err(e) => return json!({ "ok": false, "error": format!("添加磁力任务失败: {}", e) }),
+        };
+        let Some(h) = added.into_handle() else {
+            return json!({ "ok": false, "error": "无法获取磁力任务句柄" });
+        };
+
+        match tokio::time::timeout(Duration::from_secs(20), h.wait_until_initialized()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return json!({ "ok": false, "error": format!("解析磁力元数据失败: {}", e) }),
+            Err(_) => return json!({ "ok": false, "error": "解析磁力元数据超时（可能无做种节点）" }),
+        }
+        h
     };
 
-    match tokio::time::timeout(Duration::from_secs(20), handle.wait_until_initialized()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return json!({ "ok": false, "error": format!("解析磁力元数据失败: {}", e) }),
-        Err(_) => return json!({ "ok": false, "error": "解析磁力元数据超时（可能无做种节点）" }),
-    }
-
-    let Some((file_id, file_name, file_len, sub_files)) = pick_video_and_subs(&handle, &episode_hint) else {
+    let Some((file_id, file_name, file_len, sub_files)) =
+        pick_video_and_subs_with_id(&handle, &episode_hint, explicit_file_id)
+    else {
         return json!({ "ok": false, "error": "磁力中未包含可播放的视频文件" });
     };
+
+    let all_videos: Vec<Value> = list_torrent_videos(&handle)
+        .into_iter()
+        .map(|(id, name, len)| {
+            json!({
+                "id": id,
+                "name": name,
+                "sizeBytes": len,
+                "size": format_size(len),
+            })
+        })
+        .collect();
 
     let mut only_ids = HashSet::from([file_id]);
     for (sid, _, _) in &sub_files {
@@ -1819,6 +1956,8 @@ pub async fn play(args: &Value) -> Value {
         "ok": true,
         "streamUrl": format!("{}/p2p/{}", base, stream_id),
         "streamId": stream_id,
+        "fileId": file_id,
+        "files": all_videos,
         "hash": hash,
         "fileName": file_name,
         "size": file_len,
@@ -1829,9 +1968,12 @@ pub async fn play(args: &Value) -> Value {
 }
 
 pub fn status(args: &Value) -> Value {
-    let id = sv(&args["streamId"]);
+    let mut id = sv(&args["streamId"]);
+    if id.is_empty() {
+        id = sv(&args["id"]);
+    }
     let Some(entry) = get_stream(&id) else {
-        return json!({ "ok": true, "status": "idle", "progress": 0 });
+        return json!({ "ok": true, "status": "idle", "progress": 0, "peers": 0 });
     };
     let st = entry.handle.stats();
     let total = st.total_bytes.max(entry.file_len);
@@ -1841,6 +1983,8 @@ pub fn status(args: &Value) -> Value {
         0
     };
     let down_mbps = st.live.as_ref().map(|l| l.download_speed.mbps).unwrap_or(0.0);
+    let peers = st.live.as_ref().map(|l| l.snapshot.peer_stats.live).unwrap_or(0);
+    let connecting_peers = st.live.as_ref().map(|l| l.snapshot.peer_stats.connecting).unwrap_or(0);
     json!({
         "ok": true,
         "status": if st.finished { "ready" } else { "caching" },
@@ -1848,10 +1992,27 @@ pub fn status(args: &Value) -> Value {
         "bytes": st.progress_bytes,
         "total": total,
         "speedMbps": down_mbps,
+        "peers": peers,
+        "connectingPeers": connecting_peers,
         "finished": st.finished,
         "fileName": entry.file_name,
         "cacheDir": p2p_dir().to_string_lossy()
     })
+}
+
+/// 暂停指定的 P2P 预览/播放流（例如关闭预览弹窗但未开播时释放带宽）
+pub async fn pause_stream(args: &Value) -> Value {
+    let mut id = sv(&args["streamId"]);
+    if id.is_empty() {
+        id = sv(&args["id"]);
+    }
+    let Some(entry) = get_stream(&id) else {
+        return json!({ "ok": true });
+    };
+    if let Ok(sess) = get_session().await {
+        let _ = sess.pause(&entry.handle).await;
+    }
+    json!({ "ok": true })
 }
 
 pub async fn add_download(args: &Value) -> Value {
@@ -2001,7 +2162,7 @@ pub async fn list_downloads() -> Value {
         .into_iter()
         .map(|t| {
             let entry = (!t.stream_id.is_empty()).then(|| get_stream(&t.stream_id)).flatten();
-            let (downloaded, total, progress, speed_mbps, finished, paused) = if let Some(e) = entry {
+            let (downloaded, total, progress, speed_mbps, peers, finished, paused) = if let Some(e) = entry {
                 let st = e.handle.stats();
                 let tot = st.total_bytes.max(e.file_len).max(t.total_bytes);
                 let prog = if tot > 0 {
@@ -2010,10 +2171,11 @@ pub async fn list_downloads() -> Value {
                     0
                 };
                 let spd = st.live.as_ref().map(|l| l.download_speed.mbps).unwrap_or(0.0);
-                (st.progress_bytes, tot, prog, spd, st.finished, e.handle.is_paused())
+                let live_peers = st.live.as_ref().map(|l| l.snapshot.peer_stats.live).unwrap_or(0);
+                (st.progress_bytes, tot, prog, spd, live_peers, st.finished, e.handle.is_paused())
             } else {
                 let prog = if t.status == "completed" { 100 } else { 0 };
-                (if t.status == "completed" { t.total_bytes } else { 0 }, t.total_bytes, prog, 0.0, t.status == "completed", t.status == "paused")
+                (if t.status == "completed" { t.total_bytes } else { 0 }, t.total_bytes, prog, 0.0, 0, t.status == "completed", t.status == "paused")
             };
             let status = if finished {
                 "completed"
@@ -2040,6 +2202,7 @@ pub async fn list_downloads() -> Value {
                 "totalBytes": total,
                 "size": format_size(total),
                 "speedMbps": speed_mbps,
+                "peers": peers,
                 "addedAt": t.added_at
             })
         })
@@ -2148,4 +2311,26 @@ pub async fn play_download(args: &Value) -> Value {
         }
     }
     play(&json!({ "magnet": t.magnet, "title": t.title })).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_sort_orders_episodes_numerically() {
+        let mut names = vec!["Show.E10.mkv", "Show.E2.mkv", "Show.E1.mkv", "Show.E09.mkv"];
+        names.sort_by(|a, b| natural_sort_key(a).cmp(&natural_sort_key(b)));
+        assert_eq!(names, vec!["Show.E1.mkv", "Show.E2.mkv", "Show.E09.mkv", "Show.E10.mkv"]);
+    }
+
+    #[test]
+    fn detect_quality_and_btih() {
+        assert_eq!(detect_quality_tag("Dune.2024.2160p.WEB-DL.mkv"), "4K");
+        assert_eq!(detect_quality_tag("Movie.1080p.BluRay.x264.mp4"), "1080P");
+        assert_eq!(
+            extract_btih("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test"),
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+    }
 }
