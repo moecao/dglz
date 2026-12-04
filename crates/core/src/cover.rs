@@ -18,7 +18,7 @@ use url::Url;
 const MEM_BYTES: usize = 48 * 1024 * 1024;
 const ONE_MAX: usize = 8 * 1024 * 1024;
 const DISK_BYTES: u64 = 256 * 1024 * 1024;
-const UPSTREAM_CONCURRENCY: usize = 24;
+const UPSTREAM_CONCURRENCY: usize = 48;
 const ATTEMPTS: u32 = 2;
 const NEG_DEAD_TTL: Duration = Duration::from_secs(600); // 404/403/非图片：10 分钟内不再打上游
 const NEG_TRANSIENT_TTL: Duration = Duration::from_secs(30); // 超时/5xx：短负缓存防雪崩
@@ -207,7 +207,7 @@ async fn fetch_once(url: &Url, referer: &str) -> Result<Img, Fail> {
     let referer_hdr = if referer.is_empty() { url.origin().ascii_serialization() } else { referer.to_string() };
     let r = CLIENT
         .get(url.as_str())
-        .timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(3))
         .header("Accept", "image/*,*/*;q=0.8")
         .header("Referer", referer_hdr)
         .send()
@@ -237,6 +237,25 @@ async fn fetch_once(url: &Url, referer: &str) -> Result<Img, Fail> {
     Ok(Arc::new((Arc::new(buf), ct)))
 }
 
+/// 在 URL 查询串追加 &w={w}（无查询串则加 ?w=），用于缩略图协商
+fn with_width(url: &Url, w: u32) -> Url {
+    let mut u = url.clone();
+    let q = u.query().map(|s| s.to_string()).unwrap_or_default();
+    let sep = if q.is_empty() { "?" } else { "&" };
+    let _ = u.set_query(Some(format!("{}w={}", sep, w).as_str()));
+    u
+}
+
+/// 缩略图 URL：带 ?w= 的小图地址（上游不支持时上层会自动回退原图）
+fn small_of(url: &Url) -> Option<Url> {
+    let small = with_width(url, 480);
+    if small.as_str() == url.as_str() {
+        None
+    } else {
+        Some(small)
+    }
+}
+
 /// 内网/非法目标、4xx、非图片 = Dead（不重试）；超时/连接失败/429/5xx = Transient（抖动退避重试）
 async fn fetch(target: &str, referer: &str) -> Result<Img, Fail> {
     let url = Url::parse(target).map_err(|_| Fail::Dead)?;
@@ -245,13 +264,19 @@ async fn fetch(target: &str, referer: &str) -> Result<Img, Fail> {
     }
     let mut last = Fail::Transient;
     for i in 0..ATTEMPTS {
+        // 仅豆瓣 CDN 支持 ?w=480 缩略图协商，其它 CMS/CDN 直接请求原图避免无效双倍请求
+        if target.contains("doubanio.com") {
+            let small = with_width(&url, 480);
+            if let Ok(v) = fetch_once(&small, referer).await {
+                return Ok(v);
+            }
+        }
         match fetch_once(&url, referer).await {
             Ok(v) => return Ok(v),
-            Err(Fail::Dead) => return Err(Fail::Dead),
             Err(f) => last = f,
         }
         if i + 1 < ATTEMPTS {
-            let base = 150u64 << i; // 150, 300 ms + 抖动
+            let base = 100u64 << i;
             tokio::time::sleep(Duration::from_millis(base + jitter_ms(base))).await;
         }
     }
@@ -379,18 +404,37 @@ pub fn placeholder_svg(title: &str) -> Vec<u8> {
 }
 
 pub async fn serve(req: Request<Vec<u8>>) -> Response<Vec<u8>> {
-    let (mut target, mut referer, mut title) = (String::new(), String::new(), String::new());
+    let (mut target, mut referer, mut title, mut w) = (String::new(), String::new(), String::new(), 0u32);
     for (k, v) in url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()) {
         match k.as_ref() {
             "url" => target = v.into_owned(),
             "ref" => referer = v.into_owned(),
             "t" => title = v.into_owned(),
+            "w" => w = v.parse::<u32>().unwrap_or(0),
             _ => {}
         }
     }
-    let k = key_of(&target, &referer);
+    // 前端缩略图协商：?w=480 表示只要小图。命中缩略图缓存（key 含 w）时直接返回；
+    // 未命中则按缩略图尺寸请求上游，失败再退回原图尺寸，保证任何上游都可用。
+    let (target_eff, referer_eff) = if w > 0 {
+        let u = Url::parse(&target).ok();
+        if let Some(u) = u {
+            if let Some(small) = small_of(&u) {
+                (small.to_string(), referer.clone())
+            } else {
+                (target.clone(), referer.clone())
+            }
+        } else {
+            (target.clone(), referer.clone())
+        }
+    } else {
+        (target.clone(), referer.clone())
+    };
+    let target_eff_s = target_eff.clone();
+    let referer_eff_s = referer_eff.clone();
+    let k = key_of(&target_eff_s, &referer_eff_s);
     let inm = req.headers().get("If-None-Match").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-    match load(target, referer).await {
+    match load(target_eff_s, referer_eff_s).await {
         Some(img) => {
             let etag = format!("\"{}-{}\"", &k[..16], img.0.len());
             let hit = inm.as_deref().map(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*")).unwrap_or(false);
@@ -399,9 +443,66 @@ pub async fn serve(req: Request<Vec<u8>>) -> Response<Vec<u8>> {
             }
             reply(StatusCode::OK, img.1, img.0.as_ref().clone(), "public, max-age=86400", Some(&etag))
         }
+        // 缩略图请求失败时退回原图重试一次（上游可能不接受 ?w 参数）
+        None if w > 0 && !target.is_empty() && target != target_eff => {
+            match load(target.clone(), referer.clone()).await {
+                Some(img) => {
+                    let etag = format!("\"{}-{}\"", &key_of(&target, &referer)[..16], img.0.len());
+                    reply(StatusCode::OK, img.1, img.0.as_ref().clone(), "public, max-age=86400", Some(&etag))
+                }
+                // 彻底失败：200 + 本地 SVG，<img 永不触发 onerror；短缓存便于上游恢复后重试
+                None => reply(StatusCode::OK, "image/svg+xml", placeholder_svg(&title), "public, max-age=60", None),
+            }
+        }
         // 彻底失败：200 + 本地 SVG，<img 永不触发 onerror；短缓存便于上游恢复后重试
         None => reply(StatusCode::OK, "image/svg+xml", placeholder_svg(&title), "public, max-age=60", None),
     }
+}
+
+/// 后台批量预热封面到本地磁盘缓存（不阻塞前端请求）
+pub async fn prewarm_urls(urls: Vec<String>) {
+    let mut futs = Vec::new();
+    for raw in urls.into_iter().take(48) {
+        let raw_t = raw.trim().to_string();
+        if raw_t.is_empty() {
+            continue;
+        }
+        let mut parts = raw_t.splitn(2, "@Referer=");
+        let target = parts.next().unwrap_or("").trim().to_string();
+        let referer = parts.next().unwrap_or("").trim().to_string();
+        if !target.starts_with("http://") && !target.starts_with("https://") {
+            continue;
+        }
+        let referer_eff = if referer.is_empty() && target.contains("douban") {
+            "https://movie.douban.com/".to_string()
+        } else {
+            referer
+        };
+        futs.push(tokio::spawn(async move {
+            let _ = load(target, referer_eff).await;
+        }));
+    }
+    let _ = futures_util::future::join_all(futs).await;
+}
+
+pub fn ipc_prewarm(args: &serde_json::Value) -> serde_json::Value {
+    let urls: Vec<String> = args["urls"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let count = urls.len();
+    if !urls.is_empty() {
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                prewarm_urls(urls).await;
+            });
+        }
+    }
+    serde_json::json!({ "ok": true, "queued": count })
 }
 
 #[cfg(test)]

@@ -358,9 +358,16 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
     if hk_section {
         list.sort_by_key(|v| if names::has_cantonese(v) { 0u8 } else { 1u8 });
     }
-    crate::pan::enrich_covers(&mut list).await;
+    // 首屏快路径：只命中内存/磁盘封面缓存，不打网络；缺失封面交给后台补齐
+    crate::pan::enrich_covers_fast(&mut list);
     // 空结果可能只是源暂时超时，不缓存；#19：用容量受限的写入防止翻页缓存无界增长
-    if !list.is_empty() { pages_cache_put(&mut CACHE.lock().pages, cache_key, list.clone()); }
+    if !list.is_empty() {
+        let cached = list.clone();
+        pages_cache_put(&mut CACHE.lock().pages, cache_key, list.clone());
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move { crate::pan::enrich_covers_bg(cached).await; });
+        }
+    }
     log::info!("[aggCatSection] {} sources={} list={}", section.type_name, section.sources.len(), list.len());
     list
 }
@@ -551,7 +558,7 @@ pub async fn quick_home() -> Result<Value, String> {
         (None, Some(l)) => ("电视剧", l),
         _ => return Err("首批配置源没有可用的电影/电视剧封面".into()),
     };
-    crate::pan::enrich_covers(&mut list).await;
+    crate::pan::enrich_covers_fast(&mut list);
     CACHE.lock().quick = Some(pools);
     Ok(json!({
         "classes": [{ "typeId": "电影", "typeName": "电影" }, { "typeId": "电视剧", "typeName": "电视剧" }],
@@ -634,6 +641,12 @@ pub async fn ipc_quick_home() -> Value {
                 let fresh = with_ok(quick_home().await);
                 write_home_disk_cache("quick", &sig_c, &fresh);
             });
+        }
+        // 命中磁盘缓存秒开：缺失封面后台补齐，不阻塞首屏
+        if let Some(list) = cached["list"].as_array().cloned() {
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                h.spawn(async move { crate::pan::enrich_covers_bg(list).await; });
+            }
         }
         return cached;
     }

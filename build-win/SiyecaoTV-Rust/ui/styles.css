@@ -107,10 +107,10 @@ button, input { font-family: inherit; }
 }
 .searchbox input::placeholder { color: var(--text-faint); }
 
-main { flex: 1; overflow-y: auto; overflow-x: hidden; padding-top: 66px; }
-/* Keep-Alive：非活动页保留 DOM 与渲染状态，只跳过绘制/布局，切回时无需重建（单帧切页） */
-.page { display: block; content-visibility: hidden; contain: layout paint; height: 0; min-height: 0; overflow: hidden; pointer-events: none; }
-.page.active { content-visibility: visible; contain: none; height: auto; min-height: 100%; overflow: visible; pointer-events: auto; }
+main { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior-y: contain; padding-top: 66px; }
+/* 切页直切，避免 content-visibility:hidden + height:0 导致滚轮在部分容器卡住 */
+.page { display: none; }
+.page.active { display: block; height: auto; min-height: 100%; overflow: visible; }
 .page-pad { padding: 26px 34px 60px; max-width: 1680px; margin: 0 auto; }
 
 .page-head { margin-bottom: 20px; align-items: flex-end; }
@@ -766,6 +766,13 @@ main { flex: 1; overflow-y: auto; overflow-x: hidden; padding-top: 66px; }
 .pan-auth-hint { font-size: 12px; color: var(--text-dim); line-height: 1.45; }
 .pan-auth-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .detail-actors { display: flex; gap: 10px; overflow-x: auto; padding: 6px 0 4px; margin-top: 6px; }
+.detail-photos { display: flex; gap: 8px; overflow-x: auto; padding: 6px 0 4px; margin-top: 6px; }
+.detail-photo-thumb {
+  width: 128px; height: 74px; border-radius: 8px; object-fit: cover; flex-shrink: 0;
+  border: 1px solid var(--stroke); background: rgba(255,255,255,0.05); cursor: pointer;
+  transition: transform 0.18s ease, border-color 0.18s ease;
+}
+.detail-photo-thumb:hover { transform: scale(1.03); border-color: var(--accent); }
 .actor-card {
   display: flex; flex-direction: column; align-items: center; gap: 4px; width: 64px; flex-shrink: 0;
   cursor: pointer; padding: 4px; border-radius: 8px; transition: background 0.15s;

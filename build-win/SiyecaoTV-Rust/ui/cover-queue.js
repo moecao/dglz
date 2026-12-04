@@ -1,8 +1,8 @@
 'use strict';
 // 封面加载调度：可见区域优先，视口下方一屏低优先级预取，并发有上限。纯逻辑（pick/next）与 DOM 解耦，便于测试。
 (function (root) {
-  const MAX_HIGH = 10;  // 同时在飞的高优先级（可见）请求数
-  const MAX_LOW = 4;    // 低优先级（预取）并发
+  const MAX_HIGH = 24;  // 同时在飞的高优先级（可见）请求数
+  const MAX_LOW = 12;    // 低优先级（预取）并发
 
   // 纯函数：给定队列状态，返回下一个应启动的任务；没有则 null。
   // state: { high:[{id,top}], low:[{id,top}], inflightHigh, inflightLow }
@@ -12,7 +12,7 @@
       for (let i = 1; i < state.high.length; i++) if (state.high[i].top < state.high[bi].top) bi = i;
       return { lane: 'high', index: bi };
     }
-    if (!state.high.length && state.inflightHigh === 0 && state.low.length && state.inflightLow < MAX_LOW) {
+    if (state.inflightHigh < 8 && state.low.length && state.inflightLow < MAX_LOW) {
       let bi = 0;
       for (let i = 1; i < state.low.length; i++) if (state.low[i].top < state.low[bi].top) bi = i;
       return { lane: 'low', index: bi };
@@ -66,7 +66,7 @@
       };
       task.cleanup = cleanup;
       img.addEventListener('load', done); img.addEventListener('error', done);
-      timer = win.setTimeout(done, 8000);
+      timer = win.setTimeout(done, 3500);
       img.decoding = 'async';
       img.src = img.dataset.src;
       delete img.dataset.src;

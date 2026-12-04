@@ -211,6 +211,34 @@
           </div>
 
           <div class="settings-card">
+            <h3>预加速与封面预聚合（分页面按需开启 · 毫秒级缓存）</h3>
+            <p class="muted small">开启后将在后台并发预热对应页面的片源缓存、网盘聚合与封面磁盘缓存，下次访问秒开。</p>
+            <label class="switch-row">
+              <span>首页预加载与封面预聚合</span>
+              <input id="set-preload-home" type="checkbox" class="switch" checked />
+            </label>
+            <label class="switch-row">
+              <span>网盘聚合预加载与封面匹配</span>
+              <input id="set-preload-pan" type="checkbox" class="switch" checked />
+            </label>
+            <label class="switch-row">
+              <span>详情页预聚合网盘与 3-8 张剧照预览</span>
+              <input id="set-preload-detail" type="checkbox" class="switch" checked />
+            </label>
+            <label class="switch-row">
+              <span>演员头像与作品页预加载</span>
+              <input id="set-preload-actor" type="checkbox" class="switch" checked />
+            </label>
+            <label class="switch-row">
+              <span>全局封面并发预缓存（48 并发磁盘直出）</span>
+              <input id="set-preload-covers" type="checkbox" class="switch" checked />
+            </label>
+            <div class="btn-row" style="margin-top:10px">
+              <button id="prewarm-all-covers-btn" class="btn primary small-btn" type="button">立即预热首页与网盘封面</button>
+            </div>
+          </div>
+
+          <div class="settings-card">
             <h3>TVBox 多源管理与本地缓存（支持百源流畅并发）</h3>
             <p class="muted small">已整合饭太硬导航与 GitHub 精选可用源，支持远程 URL、本地 JSON 文件或本地目录格式。</p>
             <div class="custom-row" style="margin-top:8px">
@@ -372,6 +400,27 @@
             </div>
           </div>
 
+          <div class="settings-card">
+            <h3>预加速与封面预合</h3>
+            <p class="muted small">开启后：首页/分类/搜索等页面在可见时即后台预取下一页、预匹配封面缓存；点击影片时同步预聚合网盘。影响流畅度，开关按自己需求选择。</p>
+            <div class="settings-cache-list">
+              <div class="settings-cache-row">
+                <div class="settings-cache-info">
+                  <b>预加速（后台预取下一页并预聚合网盘）</b>
+                  <span id="settings-prefetch-state" class="muted small">未开启</span>
+                </div>
+                <input type="checkbox" id="settings-prefetch-toggle" class="switch" />
+              </div>
+              <div class="settings-cache-row">
+                <div class="settings-cache-info">
+                  <b>封面预合（封面进本地缓存秒开）</b>
+                  <span id="settings-cover-warm-state" class="muted small">未开启</span>
+                </div>
+                <input type="checkbox" id="settings-cover-warm-toggle" class="switch" />
+              </div>
+            </div>
+          </div>
+
           <div class="settings-card about">
             <h3>关于</h3>
             <p class="muted small">四叶草TV 终极版本1.0 · <span id="version-text"></span></p>
@@ -474,6 +523,7 @@
           </div>
           <p id="detail-content" class="detail-content"></p>
           <div id="detail-actors" class="detail-actors hidden"></div>
+          <div id="detail-photos" class="detail-photos hidden"></div>
         </div>
       </div>
       <div class="detail-body">

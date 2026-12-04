@@ -325,6 +325,7 @@ pub fn ipc_prefetch(app: &AppHandle, args: &Value) -> Value {
 
 static ACTORS_CACHE: Lazy<Mutex<HashMap<String, Vec<Value>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static ACTOR_WORKS_CACHE: Lazy<Mutex<HashMap<String, Vec<Value>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static PHOTOS_CACHE: Lazy<Mutex<HashMap<String, Vec<String>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// 获取影片主演列表（含豆瓣头像封面与角色名，使用 /credits 接口真实头像 + 内存秒开缓存）
 pub async fn ipc_actors(args: &Value) -> Value {
@@ -400,12 +401,123 @@ pub async fn ipc_actors(args: &Value) -> Value {
         }
     }
 
+    // 对仍缺少头像的演员，并发用豆瓣影人搜索补全真实头像与 celebrityId
+    let missing_idx: Vec<(usize, String)> = actors
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| sv(&a["avatar"]).is_empty())
+        .take(8)
+        .map(|(i, a)| (i, sv(&a["name"])))
+        .collect();
+    if !missing_idx.is_empty() {
+        let opts_c = http::Opts {
+            headers: vec![
+                ("Referer".into(), "https://m.douban.com/".into()),
+                ("User-Agent".into(), "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into()),
+            ],
+            timeout_secs: 2,
+            ..Default::default()
+        };
+        let futs = missing_idx.into_iter().map(|(idx, name)| {
+            let opts_k = opts_c.clone();
+            async move {
+                let enc: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+                let u = format!("https://m.douban.com/rexxar/api/v2/search?q={}&type=celebrity", enc);
+                let Ok(v) = http::fetch_json(&u, &opts_k).await else { return None; };
+                let arr = v["subjects"]["items"].as_array().or_else(|| v["contents"]["items"].as_array())?;
+                let first = arr.first()?;
+                let cid = sv(&first["target"]["id"]);
+                let raw = sv(&first["target"]["cover_url"]);
+                let raw = if raw.is_empty() { sv(&first["target"]["pic"]["normal"]) } else { raw };
+                let avatar = if raw.is_empty() { String::new() } else { douban::poster(&raw) };
+                Some((idx, cid, avatar))
+            }
+        });
+        for res in join_all(futs).await.into_iter().flatten() {
+            let (idx, cid, avatar) = res;
+            if let Some(a) = actors.get_mut(idx) {
+                if sv(&a["id"]).is_empty() && !cid.is_empty() {
+                    a["id"] = json!(cid);
+                }
+                if !avatar.is_empty() {
+                    a["avatar"] = json!(avatar);
+                }
+            }
+        }
+    }
+
     if !title.is_empty() && !actors.is_empty() {
         let mut c = ACTORS_CACHE.lock();
         if c.len() >= 256 { c.clear(); }
         c.insert(cache_k, actors.clone());
     }
     json!({ "ok": true, "actors": actors })
+}
+
+/// 获取影片 3-8 张高清剧照预览图（带内存秒开缓存）
+pub async fn ipc_photos(args: &Value) -> Value {
+    let title = sv(&args["title"]).trim().to_string();
+    let douban_id = sv(&args["doubanId"]).trim().to_string();
+    let cache_k = if !douban_id.is_empty() { douban_id.clone() } else { title.clone() };
+    if cache_k.is_empty() {
+        return json!({ "ok": false, "photos": [] });
+    }
+    if let Some(cached) = PHOTOS_CACHE.lock().get(&cache_k).cloned() {
+        return json!({ "ok": true, "photos": cached, "cached": true });
+    }
+    let opts = http::Opts {
+        headers: vec![
+            ("Referer".into(), "https://m.douban.com/".into()),
+            ("User-Agent".into(), "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into()),
+        ],
+        timeout_secs: 3,
+        ..Default::default()
+    };
+    let mut sid = douban_id;
+    let mut kind = "movie".to_string();
+    if sid.is_empty() && !title.is_empty() {
+        let enc: String = url::form_urlencoded::byte_serialize(title.as_bytes()).collect();
+        let s_url = format!("https://m.douban.com/rexxar/api/v2/search?q={}&type=movie", enc);
+        if let Ok(v) = http::fetch_json(&s_url, &opts).await {
+            let items = v["subjects"]["items"].as_array().or_else(|| v["contents"]["items"].as_array());
+            let qn = names::normalize_name(&title, false);
+            if let Some(picked) = items.and_then(|arr| {
+                arr.iter()
+                    .find(|it| names::normalize_name(&sv(&it["target"]["title"]), false) == qn)
+                    .or_else(|| arr.first())
+            }) {
+                sid = sv(&picked["target"]["id"]);
+                let st = sv(&picked["target_type"]);
+                if st == "tv" { kind = "tv".into(); }
+            }
+        }
+    }
+    let mut photos: Vec<String> = Vec::new();
+    if !sid.is_empty() {
+        let p_url = format!("https://m.douban.com/rexxar/api/v2/{}/{}/photos?count=8", kind, sid);
+        let alt_kind = if kind == "movie" { "tv" } else { "movie" };
+        let res = match http::fetch_json(&p_url, &opts).await {
+            Ok(pv) if pv["photos"].as_array().map(|a| !a.is_empty()).unwrap_or(false) => Ok(pv),
+            _ => http::fetch_json(&format!("https://m.douban.com/rexxar/api/v2/{}/{}/photos?count=8", alt_kind, sid), &opts).await,
+        };
+        if let Ok(pv) = res {
+            if let Some(arr) = pv["photos"].as_array() {
+                for p in arr.iter().take(8) {
+                    let u = sv(&p["image"]["normal"]["url"]);
+                    let u = if u.is_empty() { sv(&p["image"]["small"]["url"]) } else { u };
+                    if !u.is_empty() {
+                        photos.push(douban::poster(&u));
+                    }
+                }
+            }
+        }
+    }
+    if !photos.is_empty() {
+        let mut c = PHOTOS_CACHE.lock();
+        if c.len() >= 256 { c.clear(); }
+        c.insert(cache_k, photos.clone());
+    }
+    json!({ "ok": true, "photos": photos })
 }
 
 /// 查询某位演员的全部相关作品（豆瓣影人作品直连 + 健康快站并发搜索，秒级返回且全部带封面）
@@ -518,7 +630,12 @@ pub async fn ipc_actor_works(args: &Value) -> Value {
         if norm.is_empty() || !seen_names.insert(norm) { continue; }
         items.push(v);
     }
-    crate::pan::enrich_covers(&mut items).await;
+    // 同步只应用已有封面缓存（毫秒级返回），豆瓣封面匹配放后台继续补
+    crate::pan::enrich_covers_fast(&mut items);
+    let bg_items = items.clone();
+    tokio::spawn(async move {
+        crate::pan::enrich_covers_bg(bg_items).await;
+    });
     items.retain(|v| !crate::pan::is_bad_cover(&sv(&v["pic"])));
 
     if !items.is_empty() {

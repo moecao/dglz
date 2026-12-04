@@ -247,13 +247,22 @@ pub async fn match_cover_for_title(raw_title: &str) -> String {
         }
     }
     if !cover.is_empty() {
-        let mut c = COVER_CACHE.lock();
-        if c.len() >= 800 {
-            c.clear();
-        }
-        c.insert(clean, cover.clone());
+        evict_cover_cache(800);
+        COVER_CACHE.lock().insert(clean, cover.clone());
     }
     cover
+}
+
+/// LRU 淘汰：阈值后删除最旧的条目，避免清空整表（封面秒开回退抖动）
+fn evict_cover_cache(max: usize) {
+    let mut c = COVER_CACHE.lock();
+    if c.len() >= max {
+        let keys_to_drop = c.len() - max / 2;
+        let drop: Vec<String> = c.keys().take(keys_to_drop).cloned().collect();
+        for k in drop {
+            c.remove(&k);
+        }
+    }
 }
 
 pub async fn enrich_covers(items: &mut [Value]) {
@@ -289,6 +298,28 @@ pub async fn enrich_covers(items: &mut [Value]) {
             }
         }
     }
+}
+
+/// 首屏快路径：只做内存/磁盘命中改写，不打任何网络。
+/// 缺失的封面保持原样（前端 placeholder_svg 会兜底），由后台任务补齐。
+pub fn enrich_covers_fast(items: &mut [Value]) {
+    ensure_cover_disk_loaded();
+    let cache_snap = COVER_CACHE.lock().clone();
+    for it in items.iter_mut() {
+        let pic = it["pic"].as_str().unwrap_or("");
+        if is_bad_cover(pic) {
+            let clean = clean_title_for_cover(it["name"].as_str().unwrap_or(""));
+            if let Some(hit) = cache_snap.get(&clean) {
+                it["pic"] = json!(hit);
+            }
+        }
+    }
+}
+
+/// 后台补齐缺失封面（供 IPC 命中缓存后 spawn，不阻塞首屏）
+pub async fn enrich_covers_bg(items: Vec<Value>) {
+    let mut items = items;
+    enrich_covers(&mut items).await;
 }
 
 pub async fn ipc_match_cover(args: &Value) -> Value {
@@ -399,6 +430,12 @@ pub async fn ipc_list(args: &Value) -> Value {
                     let fresh = ipc_list_live(&p_clone).await;
                     write_pan_disk_cache(&p_clone, &fresh);
                 });
+            }
+            // 命中磁盘缓存秒开：缺失封面后台补齐，不阻塞首屏
+            if let Some(items) = cached["items"].as_array().cloned() {
+                if let Ok(h) = tokio::runtime::Handle::try_current() {
+                    h.spawn(async move { enrich_covers_bg(items).await; });
+                }
             }
             return cached;
         }
@@ -538,13 +575,39 @@ async fn ipc_list_live(provider_in: &str) -> Value {
     })
 }
 
-/// 网盘聚合并发搜索（PanSou 全网盘接口 + TVBox 网盘站点）
+/// 网盘聚合并发搜索（PanSou 全网盘接口 + 玩偶直连 + TVBox 网盘站点，带内存+磁盘秒开缓存）
 pub async fn ipc_search(args: &Value) -> Value {
     let kw = args["keyword"].as_str().unwrap_or("").trim();
     if kw.is_empty() {
         return ipc_list(args).await;
     }
     let provider = args["provider"].as_str().unwrap_or("all").trim().to_lowercase();
+    let force = args["force"].as_bool().unwrap_or(false);
+    let cache_k = format!("search|{}|{}", provider, kw.to_lowercase());
+    if !force {
+        if let Some((ts, mut cached_items)) = PAN_CACHE.lock().get(&cache_k).cloned() {
+            if ts.elapsed() < Duration::from_secs(600) && !cached_items.is_empty() {
+                enrich_covers_fast(&mut cached_items);
+                return json!({ "ok": true, "items": cached_items, "cached": true });
+            }
+        }
+        // 兼容按 all 缓存的切片过滤，详情页预聚合后切指定网盘可直接毫秒命中
+        let all_k = format!("search|all|{}", kw.to_lowercase());
+        if provider != "all" {
+            if let Some((ts, cached_all)) = PAN_CACHE.lock().get(&all_k).cloned() {
+                if ts.elapsed() < Duration::from_secs(600) && !cached_all.is_empty() {
+                    let mut filtered: Vec<Value> = cached_all
+                        .into_iter()
+                        .filter(|v| v["panProvider"].as_str().unwrap_or("other") == provider)
+                        .collect();
+                    if !filtered.is_empty() {
+                        enrich_covers_fast(&mut filtered);
+                        return json!({ "ok": true, "items": filtered, "cached": true });
+                    }
+                }
+            }
+        }
+    }
     let _ = config::ensure_config_loaded();
     let cms_sites = config::current_sites();
     let mut pan_cms: Vec<config::Site> = cms_sites
@@ -622,7 +685,21 @@ pub async fn ipc_search(args: &Value) -> Value {
             }
         }
     }
-    enrich_covers(&mut items).await;
+    // 同步只应用已有封面缓存（毫秒级返回），豆瓣封面匹配放后台继续补
+    enrich_covers_fast(&mut items);
+    let bg_items = items.clone();
+    tokio::spawn(async move {
+        enrich_covers_bg(bg_items).await;
+    });
+    // 每次聚合动作都生成缓存：下次同关键词或详情页切网盘秒回
+    let cache_k = format!("search|{}|{}", provider, kw.to_lowercase());
+    {
+        let mut c = PAN_CACHE.lock();
+        if c.len() >= 64 {
+            c.clear();
+        }
+        c.insert(cache_k, (Instant::now(), items.clone()));
+    }
     json!({ "ok": true, "items": items })
 }
 

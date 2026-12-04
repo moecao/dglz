@@ -31,7 +31,9 @@ fn default_state() -> Value {
             "danmakuEnabled": true, "alwaysOnTop": false, "danmakuSize": 20,
             "danmakuOpacity": 0.9, "mirrorIndex": 0, "deviceId": "", "deviceName": "",
             "syncUsername": "", "syncToken": "", "customCacheDir": "",
-            "idleCacheEnabled": true, "tvboxSources": [], "panCookies": {}
+            "idleCacheEnabled": true, "tvboxSources": [], "panCookies": {},
+            "preloadHome": true, "preloadPan": true, "preloadDetail": true,
+            "preloadActor": true, "preloadCovers": true
         },
         "history": [],
         "favorites": []
