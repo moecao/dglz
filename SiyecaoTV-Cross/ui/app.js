@@ -526,6 +526,11 @@ const PREWARMED_COVER_URLS = new Set();
 
 function renderGrid(container, items, opts = {}) {
   container.innerHTML = '';
+  appendGrid(container, items, opts);
+}
+
+function appendGrid(container, items, opts = {}) {
+  if (!Array.isArray(items) || !items.length) return;
   const frag = document.createDocumentFragment();
   const prewarm = [];
   for (const item of items) {
@@ -576,13 +581,16 @@ function bindAutoLoadMore(wrapId, btnId) {
   if (!wrap || !btn || typeof IntersectionObserver === 'undefined') return;
   // 去抖：滚动中连续触发只保留一次请求，避免滚动卡顿与重复请求
   let pending = false;
+  let lastKickAt = 0;
   const kick = () => {
     if (pending) return;
+    if (Date.now() - lastKickAt < 350) return;
     if (wrap.classList.contains('hidden') || btn.disabled) return;
     pending = true;
     requestAnimationFrame(() => {
       pending = false;
       if (wrap.classList.contains('hidden') || btn.disabled) return;
+      lastKickAt = Date.now();
       btn.click();
     });
   };
@@ -591,14 +599,12 @@ function bindAutoLoadMore(wrapId, btnId) {
       if (!entry.isIntersecting) continue;
       kick();
     }
-  }, { rootMargin: '600px 0px' });
+  }, { rootMargin: '220px 0px' });
   io.observe(wrap);
-  // 内容加载完成后按钮可能仍处于可视区（未跨越阈值），此时不会再次触发 observer。
-  // 监听按钮状态变化，加载完且仍可见时自动续翻页，保证能一直滚下去。
   const mo = new MutationObserver(() => {
     if (!btn.disabled && !wrap.classList.contains('hidden')) {
       const r = btn.getBoundingClientRect();
-      if (r.top < window.innerHeight + 600) kick();
+      if (r.top < window.innerHeight + 220) kick();
     }
   });
   mo.observe(btn, { attributes: true, attributeFilter: ['disabled'] });
@@ -819,6 +825,7 @@ async function loadAggregateCategory(tid, page, append) {  if (S.aggregateLoadin
     const curSec = (S.aggregateSections || []).find(s => s.typeId === tid);
     const hkMode = isHKCategoryName(tid) || isHKCategoryName(curSec && curSec.typeName);
     const cleanList = hkMode ? filterHKCantonese(list) : list;
+    let appendedFresh = [];
     if (append) {
       const seenId = new Set(S.aggregateItems.map(item => item.siteKey + '|' + item.vodId));
       const idxByKey = new Map();
@@ -840,6 +847,7 @@ async function loadAggregateCategory(tid, page, append) {  if (S.aggregateLoadin
         fresh.push(item);
       }
       S.aggregateItems = S.aggregateItems.concat(fresh);
+      appendedFresh = fresh;
       // 自动加载时若本页没有新增内容就停止，避免同一页反复触发
       S.aggregateHasMore = fresh.length > 0;
     } else {
@@ -864,7 +872,15 @@ async function loadAggregateCategory(tid, page, append) {  if (S.aggregateLoadin
     }
     S.aggregatePage = page;
     cacheAggregateCategory(tid, S.aggregateItems, S.aggregatePage, S.aggregateHasMore);
-    renderAggregateCards();
+    if (append) {
+      appendGrid($('#aggregate-grid'), appendedFresh, aggregateCardOptions());
+      $('#aggregate-more-wrap').classList.toggle('hidden', !S.aggregateHasMore && (S.aggregatePage || 1) <= 1);
+      const aggPrev = $('#aggregate-prev');
+      if (aggPrev) aggPrev.classList.toggle('hidden', (S.aggregatePage || 1) <= 1);
+      updateNavBackBtn();
+    } else {
+      renderAggregateCards();
+    }
     if (append && list.length) toast('已加载第 ' + page + ' 页');
   } catch (e) {
     if (token === S.aggregateToken) {

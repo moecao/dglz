@@ -100,7 +100,17 @@
       if (e.isIntersecting) enqueue(e.target, 'low');
     }), { rootMargin: '0px 0px ' + Math.round(win.innerHeight) + 'px 0px' });
 
-    function register(img) { vis.observe(img); near.observe(img); }
+    function register(img) {
+      try {
+        const r = img.getBoundingClientRect();
+        if (r.width > 0 && r.top < win.innerHeight + 320 && r.bottom > -200) {
+          enqueue(img, 'high');
+          return;
+        }
+      } catch (_) {}
+      vis.observe(img);
+      near.observe(img);
+    }
     return { register, _state: state };
   }
 
