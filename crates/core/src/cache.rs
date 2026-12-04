@@ -14,11 +14,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
 
 static GEN: AtomicU64 = AtomicU64::new(1);
-const MEDIA_CACHE_MAX: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB 磁盘配额
+const MEDIA_CACHE_MAX: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB 磁盘配额
 
 #[derive(Clone, Debug)]
 struct CacheEntry {
     url: String,
+    title: String,
     status: String, // "caching" | "ready" | "error"
     done: u64,
     total: u64,
@@ -308,9 +309,59 @@ async fn run_direct(key: String, gen: u64, url: Url, referer: String, out_path: 
     Ok(())
 }
 
+fn meta_path_for(key: &str) -> PathBuf {
+    cache_dir().join(format!("{}.meta.json", key))
+}
+
+fn write_meta(key: &str, title: &str, url: &str, ext: &str) {
+    let payload = json!({
+        "id": key,
+        "title": if title.is_empty() { "在线缓存影片" } else { title },
+        "url": url,
+        "ext": ext,
+    });
+    let _ = std::fs::write(meta_path_for(key), payload.to_string());
+}
+
+fn evict_if_over_quota() {
+    let dir = cache_dir();
+    let mut used = dir_bytes(&dir);
+    if used <= MEDIA_CACHE_MAX {
+        return;
+    }
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                continue;
+            }
+            if let Ok(m) = entry.metadata() {
+                if m.is_file() {
+                    let mt = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    files.push((mt, m.len(), p));
+                }
+            }
+        }
+    }
+    files.sort_by_key(|f| f.0);
+    for (_, len, p) in files {
+        if used <= MEDIA_CACHE_MAX * 8 / 10 {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            used = used.saturating_sub(len);
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                let _ = std::fs::remove_file(meta_path_for(stem));
+            }
+        }
+    }
+}
+
 pub fn start(args: &Value) -> Value {
     let raw_url = sv(&args["url"]).trim().to_string();
     let referer = sv(&args["referer"]).trim().to_string();
+    let title = sv(&args["title"]).trim().to_string();
     if raw_url.is_empty() {
         return json!({ "ok": false, "error": "播放地址为空" });
     }
@@ -322,10 +373,16 @@ pub fn start(args: &Value) -> Value {
     let key = key_of(&raw_url);
     let ext = if is_m3u8_url(&raw_url) { "ts" } else { infer_ext(&raw_url) };
     let out_path = cache_dir().join(format!("{}.{}", key, ext));
+    if !title.is_empty() {
+        write_meta(&key, &title, &raw_url, ext);
+    }
 
     {
-        let jobs = JOBS.lock();
-        if let Some(cur) = jobs.get(&key) {
+        let mut jobs = JOBS.lock();
+        if let Some(cur) = jobs.get_mut(&key) {
+            if !title.is_empty() && cur.title.is_empty() {
+                cur.title = title.clone();
+            }
             if cur.status == "caching" || (cur.status == "ready" && cur.file_path.exists()) {
                 return status_json(cur);
             }
@@ -337,6 +394,7 @@ pub fn start(args: &Value) -> Value {
             if meta.len() > 0 {
                 let entry = CacheEntry {
                     url: raw_url.clone(),
+                    title: if title.is_empty() { "在线缓存影片".into() } else { title },
                     status: "ready".into(),
                     done: 1,
                     total: 1,
@@ -353,14 +411,14 @@ pub fn start(args: &Value) -> Value {
         }
     }
 
-    // 磁盘配额：写入前检查缓存目录已用空间，超限拒绝新任务
-    if dir_bytes(&cache_dir()) > MEDIA_CACHE_MAX {
-        return json!({ "ok": false, "error": "媒体缓存已超过 2 GiB 配额，请先清理缓存" });
-    }
+    evict_if_over_quota();
 
     let gen = GEN.fetch_add(1, Ordering::SeqCst);
+    let disp_title = if title.is_empty() { "在线缓存影片".into() } else { title.clone() };
+    write_meta(&key, &disp_title, &raw_url, ext);
     let entry = CacheEntry {
         url: raw_url.clone(),
+        title: disp_title,
         status: "caching".into(),
         done: 0,
         total: 0,
@@ -481,6 +539,101 @@ fn clear_dir_contents(dir: &std::path::Path) -> (u64, u64) {
         }
     }
     (freed, removed)
+}
+
+pub fn list() -> Value {
+    let dir = cache_dir();
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    {
+        let jobs = JOBS.lock();
+        for (key, e) in jobs.iter() {
+            seen_keys.insert(key.clone());
+            let mut j = status_json(e);
+            j["id"] = json!(key);
+            j["kind"] = json!("media");
+            j["title"] = json!(if e.title.is_empty() { "在线缓存影片" } else { &e.title });
+            j["fileName"] = json!(e.file_path.file_name().and_then(|n| n.to_str()).unwrap_or(""));
+            items.push(j);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            if !matches!(ext.as_str(), "ts" | "mp4" | "mkv" | "mov") {
+                continue;
+            }
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            if stem.is_empty() || seen_keys.contains(&stem) {
+                continue;
+            }
+            let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if bytes == 0 {
+                continue;
+            }
+            let (mut title, mut url) = ("在线缓存影片".to_string(), String::new());
+            if let Ok(raw_m) = std::fs::read_to_string(meta_path_for(&stem)) {
+                if let Ok(mv) = serde_json::from_str::<Value>(&raw_m) {
+                    if let Some(t) = mv["title"].as_str() { if !t.is_empty() { title = t.to_string(); } }
+                    if let Some(u) = mv["url"].as_str() { url = u.to_string(); }
+                }
+            }
+            items.push(json!({
+                "ok": true,
+                "id": stem,
+                "kind": "media",
+                "title": title,
+                "url": url,
+                "status": "ready",
+                "progress": 100,
+                "done": 1,
+                "total": 1,
+                "bytes": bytes,
+                "ext": ext,
+                "fileName": p.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                "error": "",
+                "cacheDir": dir.to_string_lossy()
+            }));
+        }
+    }
+    items.sort_by_key(|it| match it["status"].as_str().unwrap_or("") {
+        "caching" => 0u8,
+        "ready" => 1u8,
+        _ => 2u8,
+    });
+    json!({ "ok": true, "items": items, "cacheDir": dir.to_string_lossy() })
+}
+
+pub fn remove(args: &Value) -> Value {
+    let id = sv(&args["id"]).trim().to_string();
+    if id.is_empty() {
+        return json!({ "ok": false, "error": "缺少缓存 ID" });
+    }
+    JOBS.lock().remove(&id);
+    let dir = cache_dir();
+    for ext in ["ts", "mp4", "mkv", "mov", "part", "meta.json"] {
+        let _ = std::fs::remove_file(dir.join(format!("{}.{}", id, ext)));
+    }
+    json!({ "ok": true })
+}
+
+pub fn play_url(args: &Value) -> Value {
+    let id = sv(&args["id"]).trim().to_string();
+    if id.is_empty() {
+        return json!({ "ok": false, "error": "缺少缓存 ID" });
+    }
+    let dir = cache_dir();
+    for ext in ["ts", "mp4", "mkv", "mov"] {
+        let fname = format!("{}.{}", id, ext);
+        let p = dir.join(&fname);
+        if p.exists() {
+            if let Some(stream_url) = proxy::local_cache_url(&fname) {
+                return json!({ "ok": true, "streamUrl": stream_url, "ext": ext, "fileName": fname });
+            }
+        }
+    }
+    json!({ "ok": false, "error": "本地缓存文件尚未完成或已被删除" })
 }
 
 pub fn info() -> Value {

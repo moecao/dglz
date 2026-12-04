@@ -2640,8 +2640,11 @@ function startMediaCache(url) {
     updateCacheUI({ status: 'idle', progress: 0, bytes: 0 });
     return;
   }
-  API.cacheStart({ url, referer: P.referer || originOf(url) }).then(st => {
+  const epTitle = (P.lines && P.lines[P.lineIndex] && P.lines[P.lineIndex].episodes && P.lines[P.lineIndex].episodes[P.epIndex]) ? P.lines[P.lineIndex].episodes[P.epIndex].name : '';
+  const cacheTitle = [P.title, epTitle].filter(Boolean).join(' · ');
+  API.cacheStart({ url, referer: P.referer || originOf(url), title: cacheTitle }).then(st => {
     if (P.currentUrl !== url) return;
+    if (st && st.ok === false) { updateCacheUI({ status: 'error', error: st.error || '启动缓存失败' }); return; }
     updateCacheUI(st);
     if (st && st.status === 'caching') {
       P.cacheTimer = setInterval(() => {
@@ -5089,24 +5092,74 @@ function startDownloadsPoll() {
 }
 
 async function refreshDownloadsPage() {
-  if (!API.magnetListDownloads) return;
   try {
-    const r = await API.magnetListDownloads();
-    if (!r || !r.ok) return;
-    const items = r.items || [];
+    const [mr, cr] = await Promise.all([
+      API.magnetListDownloads ? API.magnetListDownloads().catch(() => null) : Promise.resolve(null),
+      API.cacheList ? API.cacheList().catch(() => null) : Promise.resolve(null)
+    ]);
+    const magItems = (mr && mr.ok && Array.isArray(mr.items)) ? mr.items : [];
+    const mediaItems = (cr && cr.ok && Array.isArray(cr.items)) ? cr.items : [];
+    const totalCount = magItems.length + mediaItems.length;
     const sumEl = $('#downloads-summary');
-    if (sumEl) sumEl.textContent = `共 ${items.length} 个任务 · 缓存目录：${r.cacheDir || '-'}`;
+    const dirText = [cr && cr.cacheDir ? `边看边缓存: ${cr.cacheDir}` : '', mr && mr.cacheDir ? `P2P: ${mr.cacheDir}` : ''].filter(Boolean).join(' ｜ ');
+    if (sumEl) sumEl.textContent = `共 ${totalCount} 个任务（边看边缓存 ${mediaItems.length} · P2P ${magItems.length}）${dirText ? ' · ' + dirText : ''}`;
     const listEl = $('#downloads-list');
     const emptyEl = $('#downloads-empty');
     if (!listEl) return;
     listEl.innerHTML = '';
-    if (!items.length) {
+    if (!totalCount) {
       if (emptyEl) emptyEl.classList.remove('hidden');
       return;
     }
     if (emptyEl) emptyEl.classList.add('hidden');
     const frag = document.createDocumentFragment();
-    for (const t of items) {
+    for (const m of mediaItems) {
+      const card = document.createElement('div');
+      card.className = 'download-item';
+      const stLabel = m.status === 'ready' ? '已完成' : (m.status === 'caching' ? '边看边缓存中' : '出错');
+      const pct = Math.max(0, Math.min(100, Number(m.progress) || 0));
+      const errText = m.error ? ` · ${escapeHtml(m.error)}` : '';
+      const segInfo = m.total > 0 && m.ext === 'ts' ? ` (${m.done}/${m.total} 分片)` : '';
+      card.innerHTML = `
+        <div class="download-head">
+          <strong>[边看边缓存] ${escapeHtml(m.title || m.fileName || '在线缓存影片')}</strong>
+          <span class="status-pill ${m.status === 'ready' ? 'completed' : (m.status === 'caching' ? 'downloading' : 'error')}">${escapeHtml(stLabel)} ${pct}%</span>
+        </div>
+        <div class="download-progress-bar"><i style="width:${pct}%"></i></div>
+        <div class="download-meta">
+          <span>${escapeHtml(m.fileName || '')}${segInfo}</span>
+          <span>${formatCacheBytes(m.bytes || 0)}${errText}</span>
+        </div>
+        <div class="download-actions">
+          ${m.status === 'ready' ? '<button class="btn primary small-btn mc-play-btn" type="button">本地播放</button>' : ''}
+          ${m.status === 'ready' && API.cacheSave ? '<button class="btn ghost small-btn mc-save-btn" type="button">另存为</button>' : ''}
+          <button class="btn ghost small-btn mc-del-btn" type="button">删除</button>
+        </div>`;
+      const playBtn = card.querySelector('.mc-play-btn');
+      if (playBtn) playBtn.addEventListener('click', async () => {
+        if (!API.cachePlay) return;
+        const pr = await API.cachePlay(m.id);
+        if (!pr || !pr.ok || !pr.streamUrl) { toast((pr && pr.error) || '播放失败'); return; }
+        showPlayer();
+        P.live = false;
+        P.p2pStreamId = '';
+        P.title = m.title || '本地缓存播放';
+        P.currentRaw = pr.streamUrl;
+        $('#player-title-text').textContent = P.title;
+        $('#player-sub').textContent = '边看边缓存 · 本地离线播放';
+        $('#player-line-name').textContent = '本地缓存';
+        loadMedia(pr.streamUrl, 0, { sourceName: '本地缓存', flag: '离线', episodes: [{ name: '缓存文件', url: pr.streamUrl }] });
+      });
+      const saveBtn = card.querySelector('.mc-save-btn');
+      if (saveBtn) saveBtn.addEventListener('click', async () => {
+        const sr = await API.cacheSave({ url: m.url, title: m.title || '四叶草TV影片' });
+        if (sr && sr.ok) toast('已保存到：' + (sr.path || '本地'));
+        else if (sr && !sr.canceled) toast((sr && sr.error) || '保存失败');
+      });
+      card.querySelector('.mc-del-btn').addEventListener('click', () => API.cacheRemove(m.id).then(refreshDownloadsPage));
+      frag.appendChild(card);
+    }
+    for (const t of magItems) {
       const card = document.createElement('div');
       card.className = 'download-item';
       const statusMap = {

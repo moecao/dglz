@@ -1775,6 +1775,40 @@ pub async fn play(args: &Value) -> Value {
     };
     STREAMS.lock().insert(stream_id.clone(), entry);
 
+    // 边看边缓存的 P2P 磁力任务同步登记到离线下载列表，方便在下载页面统一管理（暂停/继续/播放/删除）
+    {
+        ensure_downloads_loaded();
+        let disp_title = {
+            let t = sv(&args["title"]).trim().to_string();
+            if t.is_empty() { file_name.clone() } else { t }
+        };
+        let mut dl = DOWNLOADS.lock();
+        if let Some(ex) = dl.iter_mut().find(|x| x.stream_id == stream_id || (!hash.is_empty() && x.hash == hash)) {
+            ex.stream_id = stream_id.clone();
+            ex.file_name = file_name.clone();
+            ex.total_bytes = file_len;
+            if ex.status == "paused" || ex.status == "queued" {
+                ex.status = "downloading".into();
+            }
+        } else {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            dl.insert(0, OfflineTask {
+                id: if hash.is_empty() { stream_id.clone() } else { hash.clone() },
+                title: disp_title,
+                magnet: magnet.clone(),
+                hash: hash.clone(),
+                file_name: file_name.clone(),
+                total_bytes: file_len,
+                status: "downloading".into(),
+                error: String::new(),
+                added_at: now,
+                stream_id: stream_id.clone(),
+            });
+        }
+        drop(dl);
+        persist_downloads();
+    }
+
     let subtitles = if !sub_files.is_empty() {
         read_torrent_subtitles(&handle, &sub_files).await
     } else {

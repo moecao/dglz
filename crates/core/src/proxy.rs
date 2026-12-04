@@ -688,6 +688,74 @@ pub fn register_subtitle(vtt: String) -> String {
     format!("{}/subtitle/{}", base, id)
 }
 
+pub fn local_cache_url(filename: &str) -> Option<String> {
+    let b = base();
+    if b.is_empty() {
+        return None;
+    }
+    Some(format!("{}/local-cache/{}", b, filename))
+}
+
+async fn handle_local_cache(
+    method: Method,
+    Path((token, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if method == Method::OPTIONS {
+        return cors(Response::builder().status(StatusCode::NO_CONTENT)).body(Body::empty()).unwrap_or_default();
+    }
+    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
+        return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap_or_default();
+    }
+    let path = crate::state::cache_root_dir().join("media_cache").join(&name);
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+    };
+    let total = meta.len();
+    let ct = p2p_content_type(&name);
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|r| parse_range_hdr(r, total));
+    let (status, start, end) = match range {
+        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+        None => (StatusCode::OK, 0, total.saturating_sub(1)),
+    };
+    let len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
+    let mut b = cors(Response::builder().status(status))
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::CACHE_CONTROL, "no-store");
+    if status == StatusCode::PARTIAL_CONTENT {
+        b = b.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, total));
+    }
+    if method == Method::HEAD || len == 0 {
+        return b.body(Body::empty()).unwrap_or_default();
+    }
+    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+        return cors(Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR)).body(Body::empty()).unwrap_or_default();
+    };
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return cors(Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE)).body(Body::empty()).unwrap_or_default();
+    }
+    let body_stream = futures_util::stream::unfold((file, len), |(mut f, rem)| async move {
+        if rem == 0 { return None; }
+        let want = (rem as usize).min(64 * 1024);
+        let mut buf = vec![0u8; want];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), (f, rem - n as u64)))
+            }
+            Err(e) => Some((Err(e), (f, 0))),
+        }
+    });
+    b.body(Body::from_stream(body_stream)).unwrap_or_default()
+}
+
 async fn handle_subtitle(method: Method, Path((token, id)): Path<(String, String)>) -> Response {
     if method == Method::OPTIONS {
         return cors(Response::builder().status(StatusCode::NO_CONTENT))
@@ -878,6 +946,7 @@ pub fn start() {
         .route("/:token/proxy", any(handle))
         .route("/:token/p2p/:id", any(handle_p2p))
         .route("/:token/subtitle/:id", any(handle_subtitle))
+        .route("/:token/local-cache/:name", any(handle_local_cache))
         .route("/:token/health", any(health));
     tauri::async_runtime::spawn(async move {
         match tokio::net::TcpListener::from_std(std_l) {
