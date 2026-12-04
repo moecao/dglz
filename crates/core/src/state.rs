@@ -31,7 +31,7 @@ fn default_state() -> Value {
             "danmakuEnabled": true, "alwaysOnTop": false, "danmakuSize": 20,
             "danmakuOpacity": 0.9, "mirrorIndex": 0, "deviceId": "", "deviceName": "",
             "syncUsername": "", "syncToken": "", "customCacheDir": "",
-            "idleCacheEnabled": true, "tvboxSources": [], "panCookies": {},
+            "idleCacheEnabled": true, "cacheConcurrency": 8, "tvboxSources": [], "panCookies": {},
             "preloadHome": true, "preloadPan": true, "preloadDetail": true,
             "preloadActor": true, "preloadCovers": true
         },
@@ -130,6 +130,9 @@ fn sanitize_preferences(patch: &serde_json::Map<String, Value>) -> serde_json::M
             Some(v) if v.is_finite() => { out.insert("danmakuOpacity".into(), json!(v.clamp(0.2, 1.0))); }
             _ => { out.remove("danmakuOpacity"); }
         }
+    }
+    if let Some(v) = out.get("cacheConcurrency").and_then(|v| v.as_i64()) {
+        out.insert("cacheConcurrency".into(), json!(v.clamp(1, 32)));
     }
     if let Some(v) = out.get("mirrorIndex").and_then(|v| v.as_i64()) {
         // 上下限一起收口在这里（之前只做了 .max(0)，上限散落在 config.rs 三处调用点，

@@ -849,3 +849,39 @@ video::cue { background: rgba(0,0,0,0.68); color: #fff; font-size: 1.05em; text-
 .channel.dead { opacity: 0.48; }
 .live-badge.ok { color: #4ade80; font-weight: 600; }
 .live-badge.dead { color: #f87171; }
+
+.player.mini {
+  inset: auto;
+  right: 24px;
+  bottom: 24px;
+  width: 460px;
+  height: 280px;
+  min-width: 300px;
+  min-height: 190px;
+  max-width: 92vw;
+  max-height: 85vh;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid rgba(255,255,255,0.22);
+  box-shadow: 0 18px 48px rgba(0,0,0,0.68);
+  resize: both;
+}
+.player.mini .player-top {
+  padding: 8px 12px;
+  cursor: move;
+  user-select: none;
+}
+.player.mini .player-top .player-actions {
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.player.mini .player-top .small-btn {
+  padding: 3px 7px;
+  font-size: 11px;
+}
+.player.mini .player-controls {
+  padding: 12px 12px 8px;
+}
+.player.mini #player-sub {
+  display: none;
+}

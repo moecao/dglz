@@ -24,6 +24,7 @@ struct CacheEntry {
     done: u64,
     total: u64,
     bytes: u64,
+    speed_bps: u64,
     ext: String,
     file_path: PathBuf,
     error: String,
@@ -217,8 +218,14 @@ async fn run_hls(key: String, gen: u64, url: Url, referer: String, out_path: Pat
     let mut file = std::fs::File::create(&part_path).map_err(|e| format!("创建缓存文件失败: {}", e))?;
     let mut done = 0u64;
     let mut total_bytes = 0u64;
+    let concurrency = state::snapshot()["preferences"]["cacheConcurrency"]
+        .as_u64()
+        .unwrap_or(8)
+        .clamp(1, 32) as usize;
 
-    for chunk in segs.chunks(4) {
+    for chunk in segs.chunks(concurrency) {
+        let t_chunk = std::time::Instant::now();
+        let mut chunk_bytes = 0u64;
         if JOBS.lock().get(&key).map(|e| e.gen != gen).unwrap_or(true) {
             let _ = std::fs::remove_file(&part_path);
             return Ok(());
@@ -232,7 +239,9 @@ async fn run_hls(key: String, gen: u64, url: Url, referer: String, out_path: Pat
         for res in results {
             if let Ok((data, _)) = res {
                 file.write_all(&data).map_err(|e| format!("写入缓存失败: {}", e))?;
-                total_bytes += data.len() as u64;
+                let blen = data.len() as u64;
+                total_bytes += blen;
+                chunk_bytes += blen;
                 done += 1;
             }
         }
@@ -243,8 +252,11 @@ async fn run_hls(key: String, gen: u64, url: Url, referer: String, out_path: Pat
                 let _ = std::fs::remove_file(&part_path);
                 return Ok(());
             }
+            let secs = t_chunk.elapsed().as_secs_f64().max(0.05);
+            let inst_bps = (chunk_bytes as f64 / secs) as u64;
             e.done = done;
             e.bytes = total_bytes;
+            e.speed_bps = if e.speed_bps == 0 { inst_bps } else { (e.speed_bps * 6 + inst_bps * 4) / 10 };
         }
     }
     if done == 0 {
@@ -288,6 +300,8 @@ async fn run_direct(key: String, gen: u64, url: Url, referer: String, out_path: 
     let mut file = std::fs::File::create(&part_path).map_err(|e| format!("创建缓存文件失败: {}", e))?;
     let mut stream = resp.bytes_stream();
     let mut bytes = 0u64;
+    let mut last_tick = std::time::Instant::now();
+    let mut tick_bytes = 0u64;
     while let Some(chunk) = stream.next().await {
         if JOBS.lock().get(&key).map(|e| e.gen != gen).unwrap_or(true) {
             drop(file);
@@ -296,11 +310,20 @@ async fn run_direct(key: String, gen: u64, url: Url, referer: String, out_path: 
         }
         let c = chunk.map_err(|e| format!("下载流中断: {}", e))?;
         file.write_all(&c).map_err(|e| format!("写入缓存失败: {}", e))?;
-        bytes += c.len() as u64;
+        let clen = c.len() as u64;
+        bytes += clen;
+        tick_bytes += clen;
+        let elapsed = last_tick.elapsed().as_secs_f64();
         let mut jobs = JOBS.lock();
         if let Some(e) = jobs.get_mut(&key) {
             e.bytes = bytes;
             e.done = bytes;
+            if elapsed >= 0.4 {
+                let inst_bps = (tick_bytes as f64 / elapsed) as u64;
+                e.speed_bps = if e.speed_bps == 0 { inst_bps } else { (e.speed_bps * 6 + inst_bps * 4) / 10 };
+                tick_bytes = 0;
+                last_tick = std::time::Instant::now();
+            }
         }
     }
     file.flush().map_err(|e| format!("刷新缓存失败: {}", e))?;
@@ -399,6 +422,7 @@ pub fn start(args: &Value) -> Value {
                     done: 1,
                     total: 1,
                     bytes: meta.len(),
+                    speed_bps: 0,
                     ext: ext.into(),
                     file_path: out_path,
                     error: String::new(),
@@ -423,6 +447,7 @@ pub fn start(args: &Value) -> Value {
         done: 0,
         total: 0,
         bytes: 0,
+        speed_bps: 0,
         ext: ext.into(),
         file_path: out_path.clone(),
         error: String::new(),
@@ -449,6 +474,7 @@ pub fn start(args: &Value) -> Value {
                         e.total = e.done.max(1);
                         e.done = e.total;
                     }
+                    e.speed_bps = 0;
                     e.error.clear();
                 }
                 Err(err) => {
@@ -477,6 +503,7 @@ fn status_json(e: &CacheEntry) -> Value {
         "done": e.done,
         "total": e.total,
         "bytes": e.bytes,
+        "speedBps": e.speed_bps,
         "ext": e.ext,
         "url": e.url,
         "error": e.error,

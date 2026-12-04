@@ -315,6 +315,16 @@
               <input id="set-danmaku" type="checkbox" class="switch" />
             </label>
             <label class="switch-row">
+              <span>边看边缓存并发线程数（越多越快减少卡顿）</span>
+              <select id="set-cache-threads" class="text-input" style="max-width:140px;padding:5px 8px">
+                <option value="4">4 线程</option>
+                <option value="8" selected>8 线程（推荐）</option>
+                <option value="16">16 线程</option>
+                <option value="24">24 线程</option>
+                <option value="32">32 线程（极速）</option>
+              </select>
+            </label>
+            <label class="switch-row">
               <span>弹幕字号</span>
               <input id="set-danmaku-size" type="range" min="14" max="34" step="1" />
             </label>
@@ -582,6 +592,7 @@
         <button id="player-sub-btn" class="btn ghost small-btn hidden" title="切换/开关中文字幕">字幕</button>
         <button id="player-danmaku-btn" class="btn ghost small-btn">弹幕</button>
         <button id="player-cache-btn" class="btn ghost small-btn" title="边看边缓存与下载地址">缓存</button>
+        <button id="player-mini-btn" class="btn ghost small-btn" title="独立悬浮小窗播放，可拖拽并继续浏览原界面">小窗</button>
         <button id="player-ontop" class="btn ghost small-btn ontop-btn" title="窗口始终显示在最前">置顶</button>
       </div>
     </div>
@@ -624,6 +635,16 @@
       <div class="cache-panel">
         <div id="cache-status-text" class="muted small">等待播放…</div>
         <div class="cache-progress-bar"><i id="cache-progress-fill" style="width:0%"></i></div>
+        <div class="cache-thread-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px 0">
+          <span class="muted small">并发缓存线程数</span>
+          <select id="player-cache-threads" class="text-input" style="max-width:130px;padding:4px 8px">
+            <option value="4">4 线程</option>
+            <option value="8" selected>8 线程（推荐）</option>
+            <option value="16">16 线程</option>
+            <option value="24">24 线程</option>
+            <option value="32">32 线程（极速）</option>
+          </select>
+        </div>
         <div class="cache-actions">
           <button id="cache-save-btn" class="btn primary small-btn" disabled>另存到本地</button>
           <button id="cache-retry-btn" class="btn ghost small-btn hidden">重新缓存</button>

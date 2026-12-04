@@ -2593,6 +2593,8 @@ function updateCacheUI(st) {
   const pct = Math.max(0, Math.min(100, Number(st.progress) || 0));
   if (fillEl) fillEl.style.width = pct + '%';
   const sizeStr = st.bytes ? ' · ' + formatCacheBytes(st.bytes) : '';
+  const bps = st.speedBps > 0 ? Number(st.speedBps) : (st.speedMbps > 0 ? Number(st.speedMbps) * 1024 * 1024 : 0);
+  const spdStr = bps > 0 ? ' · ' + formatCacheBytes(bps) + '/s' : '';
   if (P.p2pStreamId && !P.playbackStarted && P.active) {
     const spd = st.speedMbps ? Number(st.speedMbps).toFixed(2) + ' MB/s · ' : '';
     setPlayerStatus(`P2P 缓冲中 · ${spd}已下 ${formatCacheBytes(st.bytes || 0)}`);
@@ -2604,9 +2606,9 @@ function updateCacheUI(st) {
     if (retryBtn) retryBtn.classList.add('hidden');
     stopCachePoll();
   } else if (st.status === 'caching') {
-    btn.textContent = '缓存 ' + pct + '%';
+    btn.textContent = `缓存 ${pct}%${spdStr}`;
     const segInfo = st.total > 0 && st.ext === 'ts' ? ` (${st.done}/${st.total} 分片)` : '';
-    if (textEl) textEl.textContent = `正在边看边缓存 ${pct}%${segInfo}${sizeStr}`;
+    if (textEl) textEl.textContent = `正在边看边缓存 ${pct}%${segInfo}${sizeStr}${spdStr}`;
     if (saveBtn) saveBtn.disabled = true;
     if (retryBtn) retryBtn.classList.add('hidden');
   } else if (st.status === 'error') {
@@ -2657,13 +2659,34 @@ function startMediaCache(url) {
   }).catch(() => {});
 }
 
+function setMiniPlayer(mini) {
+  const pl = $('#player');
+  const btn = $('#player-mini-btn');
+  if (!pl) return;
+  pl.classList.toggle('mini', !!mini);
+  if (!mini) {
+    pl.style.left = '';
+    pl.style.top = '';
+    pl.style.right = '';
+    pl.style.bottom = '';
+    pl.style.width = '';
+    pl.style.height = '';
+  }
+  if (btn) btn.textContent = mini ? '还原' : '小窗';
+  if (P.active) {
+    document.body.style.overflow = mini ? '' : 'hidden';
+  }
+}
+
 function showPlayer() {
-  $('#player').classList.remove('hidden');
+  const pl = $('#player');
+  pl.classList.remove('hidden');
   P.active = true;
-  document.body.style.overflow = 'hidden';
+  document.body.style.overflow = pl.classList.contains('mini') ? '' : 'hidden';
 }
 
 function hidePlayer() {
+  setMiniPlayer(false);
   saveHistoryNow(true);
   S.quick = null;
   P.lines = [];
@@ -4300,6 +4323,9 @@ function syncSettingsUI() {
   if (mirrorBox) mirrorBox.classList.toggle('hidden', !!S.prefs.useCustomConfig);
   if ($('#mirror-list')) renderMirrorList();
   syncOntopUI();
+  const thrVal = String(S.prefs.cacheConcurrency || 8);
+  if ($('#set-cache-threads')) $('#set-cache-threads').value = thrVal;
+  if ($('#player-cache-threads')) $('#player-cache-threads').value = thrVal;
   $('#set-danmaku').checked = S.prefs.danmakuEnabled !== false;
   $('#set-danmaku-size').value = String(S.prefs.danmakuSize || 20);
   $('#set-danmaku-opacity').value = String(S.prefs.danmakuOpacity || 0.9);
@@ -4432,6 +4458,47 @@ function bindSettings() {
     toast(ok ? '配置已重新加载' : '配置加载失败，请检查地址');
     if (ok) { S.latestSiteKey = ''; clearAggregateCategoryCache(); if ($('#mirror-list')) renderMirrorList(); loadHome(); }
   });
+  const syncCacheThreads = async val => {
+    const n = Math.max(1, Math.min(32, parseInt(val, 10) || 8));
+    if ($('#set-cache-threads')) $('#set-cache-threads').value = String(n);
+    if ($('#player-cache-threads')) $('#player-cache-threads').value = String(n);
+    await savePrefs({ cacheConcurrency: n });
+    toast(`已设置边看边缓存并发为 ${n} 线程`);
+  };
+  if ($('#set-cache-threads')) $('#set-cache-threads').addEventListener('change', e => syncCacheThreads(e.target.value));
+  if ($('#player-cache-threads')) $('#player-cache-threads').addEventListener('change', e => syncCacheThreads(e.target.value));
+  const miniBtn = $('#player-mini-btn');
+  if (miniBtn) miniBtn.addEventListener('click', () => {
+    const isMini = !$('#player').classList.contains('mini');
+    setMiniPlayer(isMini);
+    toast(isMini ? '已切换为独立悬浮小窗，可拖动位置并继续浏览原界面' : '已还原全窗播放');
+  });
+  const pTop = document.querySelector('#player .player-top');
+  if (pTop) {
+    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    pTop.addEventListener('pointerdown', e => {
+      const pl = $('#player');
+      if (!pl || !pl.classList.contains('mini')) return;
+      if (e.target.closest('button, input, select')) return;
+      dragging = true;
+      const r = pl.getBoundingClientRect();
+      sx = e.clientX; sy = e.clientY; ox = r.left; oy = r.top;
+      pl.style.right = 'auto'; pl.style.bottom = 'auto';
+      pl.style.left = ox + 'px'; pl.style.top = oy + 'px';
+      pTop.setPointerCapture(e.pointerId);
+    });
+    pTop.addEventListener('pointermove', e => {
+      if (!dragging) return;
+      const pl = $('#player');
+      const nx = Math.max(0, Math.min(window.innerWidth - 180, ox + (e.clientX - sx)));
+      const ny = Math.max(0, Math.min(window.innerHeight - 100, oy + (e.clientY - sy)));
+      pl.style.left = nx + 'px';
+      pl.style.top = ny + 'px';
+    });
+    const endDrag = () => { dragging = false; };
+    pTop.addEventListener('pointerup', endDrag);
+    pTop.addEventListener('pointercancel', endDrag);
+  }
   $('#top-ontop').addEventListener('click', toggleOntop);
   $('#player-ontop').addEventListener('click', toggleOntop);
   $('#set-danmaku').addEventListener('change', () => {
