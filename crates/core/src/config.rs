@@ -320,8 +320,12 @@ fn write_cache(text: &str) {
     }
 }
 
-fn adult_filter_on() -> bool {
+pub fn is_adult_filter_enabled() -> bool {
     state::snapshot()["preferences"]["adultFilter"].as_bool() != Some(false)
+}
+
+fn adult_filter_on() -> bool {
+    is_adult_filter_enabled()
 }
 
 pub fn current_sites() -> Vec<Site> {
@@ -342,6 +346,22 @@ pub fn site_for_key(key: &str) -> Option<Site> {
 
 pub fn parses() -> Vec<Value> {
     CONFIG.lock().as_ref().and_then(|c| c["parses"].as_array().cloned()).unwrap_or_default()
+}
+
+pub fn live_urls() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = CONFIG.lock().as_ref().and_then(|c| c["lives"].as_array().cloned()) {
+        for item in arr {
+            let u = js_str(&item["url"]).trim().to_string();
+            if (u.starts_with("http://") || u.starts_with("https://")) && !out.contains(&u) {
+                out.push(u);
+                if out.len() >= 18 {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn set_config(cfg: Value, label: &str) {
@@ -402,11 +422,123 @@ fn read_local_dir_merged(dir: &std::path::Path) -> Result<String, String> {
     Ok(json!({ "sites": sites, "parses": parses, "lives": lives }).to_string())
 }
 
-async fn fetch_source(url: &str, timeout: u64) -> Result<String, String> {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        http::fetch_text(url, &http::Opts { timeout_secs: timeout, ..Default::default() }).await
+fn github_mirror_enabled() -> bool {
+    state::snapshot()["preferences"]["githubMirrorAccel"].as_bool() != Some(false)
+}
+
+/// 为 GitHub / jsDelivr / gh-proxy 链接生成加速镜像候选列表（按可用速度优先级排序）
+fn github_mirror_candidates(url: &str) -> Vec<String> {
+    let mut out = vec![url.to_string()];
+    if !github_mirror_enabled() {
+        return out;
+    }
+    let mut push_uniq = |u: String| {
+        if !u.is_empty() && !out.contains(&u) {
+            out.push(u);
+        }
+    };
+
+    let raw_target = if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/") {
+        Some(rest.to_string())
+    } else if let Some(rest) = url.strip_prefix("https://ghfast.top/https://raw.githubusercontent.com/") {
+        Some(rest.to_string())
+    } else if let Some(rest) = url.strip_prefix("https://gh-proxy.net/https://raw.githubusercontent.com/") {
+        Some(rest.to_string())
     } else {
-        // #6：本地配置文件/目录读取加体积上限，避免畸形大文件撑爆内存
+        None
+    };
+    if let Some(rest) = raw_target {
+        let parts: Vec<&str> = rest.splitn(4, '/').collect();
+        if parts.len() == 4 {
+            let (user, repo, branch_raw, path) = (parts[0], parts[1], parts[2], parts[3]);
+            let branch = branch_raw.strip_prefix("refs/heads/").unwrap_or(branch_raw);
+            push_uniq(format!("https://fastly.jsdelivr.net/gh/{}/{}@{}/{}", user, repo, branch, path));
+            push_uniq(format!("https://gcore.jsdelivr.net/gh/{}/{}@{}/{}", user, repo, branch, path));
+            push_uniq(format!("https://cdn.jsdelivr.net/gh/{}/{}@{}/{}", user, repo, branch, path));
+            let raw_full = format!("https://raw.githubusercontent.com/{}/{}/{}/{}", user, repo, branch, path);
+            push_uniq(format!("https://ghfast.top/{}", raw_full));
+            push_uniq(format!("https://gh-proxy.net/{}", raw_full));
+            push_uniq(raw_full);
+        }
+        return out;
+    }
+
+    for prefix in [
+        "https://fastly.jsdelivr.net/gh/",
+        "https://gcore.jsdelivr.net/gh/",
+        "https://cdn.jsdelivr.net/gh/",
+    ] {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            push_uniq(format!("https://fastly.jsdelivr.net/gh/{}", rest));
+            push_uniq(format!("https://gcore.jsdelivr.net/gh/{}", rest));
+            push_uniq(format!("https://cdn.jsdelivr.net/gh/{}", rest));
+            if let Some((repo_part, path_part)) = rest.split_once('@') {
+                if let Some((branch, file_path)) = path_part.split_once('/') {
+                    let raw_full = format!("https://raw.githubusercontent.com/{}/{}/{}", repo_part, branch, file_path);
+                    push_uniq(format!("https://ghfast.top/{}", raw_full));
+                    push_uniq(format!("https://gh-proxy.net/{}", raw_full));
+                }
+            }
+            return out;
+        }
+    }
+
+    if url.contains("github.com/") || url.contains("gist.githubusercontent.com/") {
+        push_uniq(format!("https://ghfast.top/{}", url));
+        push_uniq(format!("https://gh-proxy.net/{}", url));
+    }
+    out
+}
+
+async fn fetch_builtin_smart_4k(timeout_secs: u64, probe_health: bool) -> Result<String, String> {
+    if !probe_health {
+        let sites: Vec<Value> = BUILTIN_EXTRA_SITES
+            .iter()
+            .map(|(k, n, a)| json!({ "key": k, "name": n, "type": 1, "api": a, "searchable": 1 }))
+            .collect();
+        return Ok(json!({ "sites": sites }).to_string());
+    }
+    let futs = BUILTIN_EXTRA_SITES.iter().map(|(k, n, a)| async move {
+        let t0 = Instant::now();
+        let probe_url = format!("{}?ac=list&pg=1", a.trim_end_matches('/'));
+        let ok = match http::fetch_text(&probe_url, &http::Opts { timeout_secs: timeout_secs.min(5), ..Default::default() }).await {
+            Ok(txt) => serde_json::from_str::<Value>(&txt).map(|v| v["list"].is_array() || v["class"].is_array()).unwrap_or(false),
+            Err(_) => false,
+        };
+        let ms = t0.elapsed().as_millis().max(1) as u64;
+        record_site_health(k, ok, ms);
+        if ok {
+            Some(json!({ "key": k, "name": n, "type": 1, "api": a, "searchable": 1 }))
+        } else {
+            None
+        }
+    });
+    let ok_sites: Vec<Value> = futures_util::future::join_all(futs).await.into_iter().flatten().collect();
+    if ok_sites.is_empty() {
+        Err("内置智能 4K 站群当前均不可达".to_string())
+    } else {
+        Ok(json!({ "sites": ok_sites }).to_string())
+    }
+}
+
+async fn fetch_source_with_mode(url: &str, timeout: u64, probe_smart: bool) -> Result<String, String> {
+    if url == "builtin://smart-4k" {
+        return fetch_builtin_smart_4k(timeout, probe_smart).await;
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let candidates = github_mirror_candidates(url);
+        let per_try = if candidates.len() > 1 { timeout.min(7) } else { timeout };
+        let mut last_err = String::new();
+        for cand in candidates {
+            match http::fetch_text(&cand, &http::Opts { timeout_secs: per_try, ..Default::default() }).await {
+                Ok(txt) if parse_config_text(&txt).is_some() => return Ok(txt),
+                Ok(txt) if !txt.trim().is_empty() => return Ok(txt),
+                Ok(_) => last_err = "配置内容为空".to_string(),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(if last_err.is_empty() { "配置拉取失败".to_string() } else { last_err })
+    } else {
         let path_str = local_path(url);
         let path = std::path::Path::new(&path_str);
         let meta = std::fs::metadata(path).map_err(|e| format!("读取本地文件失败: {}", e))?;
@@ -419,6 +551,10 @@ async fn fetch_source(url: &str, timeout: u64) -> Result<String, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("读取本地文件失败: {}", e))?;
         Ok(http::decode_body(&bytes, ""))
     }
+}
+
+async fn fetch_source(url: &str, timeout: u64) -> Result<String, String> {
+    fetch_source_with_mode(url, timeout, false).await
 }
 
 fn reset_to_auto() {
@@ -642,7 +778,10 @@ pub fn ipc_sites() -> Value {
 
 // ------------------------------------------------------------ 多源管理、本地缓存与百源合并
 
-const BUILTIN_TVBOX_SOURCES: [(&str, &str, &str, &str, bool); 100] = [
+const BUILTIN_TVBOX_SOURCES: [(&str, &str, &str, &str, bool); 101] = [
+    // 内置智能源（4K 直连站群 + 智能镜像主源，统一管理与检测）(2)
+    ("builtin_smart_4k", "内置智能源 · 4K 直连站群", "builtin://smart-4k", "内置智能源", true),
+    ("gh_gao_0827", "内置智能源 · gaotianliuyun / 0827", "https://fastly.jsdelivr.net/gh/gaotianliuyun/gao@master/0827.json", "内置智能源", true),
     // 饭太硬导航全量源 (6)
     ("fty_main", "饭太硬 · 主源", "http://www.饭太硬.cc/tv", "饭太硬导航", true),
     ("fty_jsfj", "饭太硬 · 江苏福建专用", "https://cdn09022024.gitlink.org.cn/api/v1/repos/xxooo/in/raw/in.bmp", "饭太硬导航", true),
@@ -659,7 +798,6 @@ const BUILTIN_TVBOX_SOURCES: [(&str, &str, &str, &str, bool); 100] = [
     ("gh_qist_jsm_gcore", "qist / jsm (gcore)", "https://gcore.jsdelivr.net/gh/qist/tvbox@master/jsm.json", "GitHub精选", false),
     ("gh_qist_jsm_ghfast", "qist / jsm (ghfast)", "https://ghfast.top/https://raw.githubusercontent.com/qist/tvbox/master/jsm.json", "GitHub精选", false),
     ("gh_qist_wyfc", "qist / wyfc 镜像", "https://qist.wyfc.qzz.io/jsm.json", "GitHub精选", false),
-    ("gh_jinenge", "jinenge / tvbox", "https://jinenge.us.kg/app/tvbox/tvbox.json", "GitHub精选", true),
     ("gh_hkuc_meow_fastly", "hkuc / anaer_meow (fastly)", "https://fastly.jsdelivr.net/gh/hkuc/tvbox-config@main/tv/0/anaer_meow.json", "GitHub精选", true),
     ("gh_hkuc_meow_gcore", "hkuc / anaer_meow (gcore)", "https://gcore.jsdelivr.net/gh/hkuc/tvbox-config@main/tv/0/anaer_meow.json", "GitHub精选", false),
     ("gh_liu673cn_fastly", "liu673cn / box (fastly)", "https://fastly.jsdelivr.net/gh/liu673cn/box@main/m.json", "GitHub精选", true),
@@ -795,37 +933,72 @@ fn write_source_disk_cache(url: &str, name: &str, raw_text: &str, latency_ms: u6
 fn ensure_tvbox_sources_initialized() -> Vec<Value> {
     let prefs = state::snapshot()["preferences"].clone();
     let existing = prefs["tvboxSources"].as_array().cloned().unwrap_or_default();
+    let cache_default_applied = prefs["tvboxCacheDefaultV2"].as_bool() == Some(true);
+    let any_disk_cached = BUILTIN_TVBOX_SOURCES
+        .iter()
+        .any(|(_, _, url, _, _)| source_cache_path(url).exists());
+
     let mut out = existing.clone();
+    out.retain(|s| {
+        let low = format!("{} {} {}", js_str(&s["name"]), js_str(&s["id"]), js_str(&s["url"])).to_lowercase();
+        !low.contains("jinenge") && !low.contains("建安") && !low.contains("u酷")
+    });
     let mut seen_urls: std::collections::HashSet<String> = out
         .iter()
         .filter_map(|s| s["url"].as_str().map(|u| u.trim().to_string()))
         .collect();
-    let mut changed = false;
+    let mut changed = out.len() != existing.len();
     for (id, name, url, group, default_enabled) in BUILTIN_TVBOX_SOURCES.iter() {
         if !seen_urls.contains(*url) {
             seen_urls.insert(url.to_string());
-            out.push(json!({
+            let is_cached = source_cache_path(url).exists();
+            let enabled_val = if *url == "builtin://smart-4k" {
+                true
+            } else if any_disk_cached {
+                is_cached
+            } else {
+                *default_enabled
+            };
+            let item = json!({
                 "id": id,
                 "name": name,
                 "url": url,
                 "group": group,
-                "enabled": default_enabled,
+                "enabled": enabled_val,
                 "builtin": true,
-                "lastStatus": if source_cache_path(url).exists() { "已缓存" } else { "未检测" },
+                "lastStatus": if is_cached { "已缓存" } else { "未检测" },
                 "lastLatencyMs": 0,
                 "siteCount": 0,
-                "cached": source_cache_path(url).exists(),
-            }));
+                "cached": is_cached,
+            });
+            if *group == "内置智能源" {
+                out.insert(0, item);
+            } else {
+                out.push(item);
+            }
             changed = true;
         }
     }
     for item in &mut out {
         if let Some(u) = item["url"].as_str() {
-            item["cached"] = json!(source_cache_path(u).exists());
+            let u = u.to_string();
+            let is_cached = source_cache_path(&u).exists();
+            item["cached"] = json!(is_cached);
+            if !cache_default_applied && any_disk_cached {
+                let should_enable = is_cached || u == "builtin://smart-4k";
+                if item["enabled"].as_bool() != Some(should_enable) {
+                    item["enabled"] = json!(should_enable);
+                    changed = true;
+                }
+            }
         }
     }
-    if changed || existing.is_empty() {
-        state::save(&json!({ "preferences": { "tvboxSources": out } }));
+    if changed || existing.is_empty() || (!cache_default_applied && any_disk_cached) {
+        let mut save_prefs = json!({ "tvboxSources": out });
+        if any_disk_cached {
+            save_prefs["tvboxCacheDefaultV2"] = json!(true);
+        }
+        state::save(&json!({ "preferences": save_prefs }));
     }
     out
 }
@@ -834,6 +1007,7 @@ pub fn ipc_sources_list() -> Value {
     let sources = ensure_tvbox_sources_initialized();
     let prefs = state::snapshot()["preferences"].clone();
     let idle = prefs["idleCacheEnabled"].as_bool().unwrap_or(true);
+    let gh_mirror = prefs["githubMirrorAccel"].as_bool().unwrap_or(true);
     let dir = state::cache_sources_dir();
     let _ = std::fs::create_dir_all(&dir);
     json!({
@@ -841,6 +1015,7 @@ pub fn ipc_sources_list() -> Value {
         "sources": sources,
         "cacheDir": dir.to_string_lossy(),
         "idleCacheEnabled": idle,
+        "githubMirrorAccel": gh_mirror,
     })
 }
 
@@ -915,6 +1090,11 @@ pub async fn ipc_sources_save(args: &Value) -> Value {
         "idle_cache" => {
             let en = args["enabled"].as_bool().unwrap_or(true);
             state::save(&json!({ "preferences": { "idleCacheEnabled": en } }));
+            return ipc_sources_list();
+        }
+        "github_mirror_accel" => {
+            let en = args["enabled"].as_bool().unwrap_or(true);
+            state::save(&json!({ "preferences": { "githubMirrorAccel": en } }));
             return ipc_sources_list();
         }
         "apply_enabled" => {}
@@ -1004,8 +1184,11 @@ pub async fn apply_enabled_sources_merged() -> Value {
     if merged_sites.is_empty() {
         return json!({ "ok": false, "error": "已启用的源均未解析出可用站点" });
     }
+    let smart_enabled = list
+        .iter()
+        .any(|s| s["url"].as_str() == Some("builtin://smart-4k") && s["enabled"].as_bool() == Some(true));
     let merged_cfg = json!({
-        "sites": with_builtin_extra_sites(merged_sites),
+        "sites": if smart_enabled { with_builtin_extra_sites(merged_sites) } else { merged_sites },
         "parses": merged_parses,
         "lives": merged_lives,
         "flags": [],
@@ -1033,7 +1216,7 @@ pub async fn ipc_sources_probe(args: &Value) -> Value {
         futs.push(async move {
             let _permit = sem.acquire().await.ok()?;
             let t0 = Instant::now();
-            match fetch_source(&url, 8).await {
+            match fetch_source_with_mode(&url, 8, true).await {
                 Ok(txt) => {
                     let ms = t0.elapsed().as_millis() as u64;
                     if let Some(cfg) = parse_config_text(&txt) {
@@ -1074,7 +1257,7 @@ pub async fn ipc_sources_cache_all(args: &Value) -> Value {
         futs.push(async move {
             let _permit = sem.acquire().await.ok()?;
             let t0 = Instant::now();
-            match fetch_source(&url, 10).await {
+            match fetch_source_with_mode(&url, 10, true).await {
                 Ok(txt) => {
                     let ms = t0.elapsed().as_millis() as u64;
                     if let Some(cfg) = parse_config_text(&txt) {

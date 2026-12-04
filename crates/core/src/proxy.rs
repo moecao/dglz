@@ -771,13 +771,14 @@ pub async fn probe_lines(args: &serde_json::Value) -> serde_json::Value {
                             return serde_json::json!({
                                 "index": index,
                                 "playable": ok,
+                                "isM3u8": ok,
                                 "ms": ms,
                                 "reason": if ok { "ok" } else { "无效M3U8" }
                             });
                         }
-                        return serde_json::json!({ "index": index, "playable": false, "ms": ms, "reason": "读取失败" });
+                        return serde_json::json!({ "index": index, "playable": false, "isM3u8": false, "ms": ms, "reason": "读取失败" });
                     }
-                    serde_json::json!({ "index": index, "playable": true, "ms": ms, "reason": "ok" })
+                    serde_json::json!({ "index": index, "playable": true, "isM3u8": false, "ms": ms, "reason": "ok" })
                 }
                 Err(_) => serde_json::json!({ "index": index, "playable": false, "ms": 9999, "reason": "连接超时" }),
             }

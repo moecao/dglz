@@ -141,7 +141,7 @@ fn is_pan_site_name(name: &str, key: &str) -> bool {
 }
 
 fn pan_disk_cache_path(provider: &str) -> std::path::PathBuf {
-    state::cache_root_dir().join(format!("pan_cache_{}.json", provider))
+    state::cache_root_dir().join(format!("pan_cache_v2_{}.json", provider))
 }
 
 fn read_pan_disk_cache(provider: &str) -> Option<Value> {
@@ -275,7 +275,7 @@ pub async fn enrich_covers(items: &mut [Value]) {
             let clean = clean_title_for_cover(it["name"].as_str().unwrap_or(""));
             if clean.chars().count() >= 2 && COVER_CACHE.lock().get(&clean).is_none() && seen_t.insert(clean.clone()) {
                 need_titles.push(clean);
-                if need_titles.len() >= 14 {
+                if need_titles.len() >= 36 {
                     break;
                 }
             }
@@ -348,6 +348,8 @@ async fn query_wogg_pan(kw_opt: Option<&str>, provider_filter: &str) -> Vec<Valu
         _ => vec![
             "https://www.wogg.net/vodtype/1.html".into(),
             "https://www.wogg.net/vodtype/2.html".into(),
+            "https://www.wogg.net/vodtype/1-2.html".into(),
+            "https://www.wogg.net/vodtype/2-2.html".into(),
         ],
     };
     let pages = join_all(page_urls.iter().map(|u| http::fetch_text(u, &opts))).await;
@@ -362,17 +364,17 @@ async fn query_wogg_pan(kw_opt: Option<&str>, provider_filter: &str) -> Vec<Valu
             let pic = cap[3].replace("&amp;", "&").trim().to_string();
             if !title.is_empty() && !config::adult_text_hit(&title) && seen_href.insert(href.clone()) {
                 cards.push((href, title, pic));
-                if cards.len() >= 14 { break; }
+                if cards.len() >= 36 { break; }
             }
         }
-        if cards.len() < 14 {
+        if cards.len() < 36 {
             for cap in RE_WOGG_CARD_ALT.captures_iter(&compact) {
                 let pic = cap[1].replace("&amp;", "&").trim().to_string();
                 let title = cap[2].trim().to_string();
                 let href = cap[3].to_string();
                 if !title.is_empty() && !config::adult_text_hit(&title) && seen_href.insert(href.clone()) {
                     cards.push((href, title, pic));
-                    if cards.len() >= 14 { break; }
+                    if cards.len() >= 36 { break; }
                 }
             }
         }
@@ -483,7 +485,7 @@ async fn ipc_list_live(provider_in: &str) -> Value {
         .cloned()
         .collect();
     target_sites.sort_by_key(|s| config::site_latency_score(&s.key));
-    target_sites.truncate(6);
+    target_sites.truncate(14);
 
     let cms_fut = join_all(target_sites.into_iter().map(|site| async move {
         let t0 = Instant::now();
@@ -493,7 +495,7 @@ async fn ipc_list_live(provider_in: &str) -> Value {
             Ok(res) => res
                 .list
                 .into_iter()
-                .take(8)
+                .take(20)
                 .map(|mut v| {
                     let play_hint = format!(
                         "{} {} {} {}",

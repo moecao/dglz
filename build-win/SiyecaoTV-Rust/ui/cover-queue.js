@@ -107,6 +107,17 @@
           enqueue(img, 'high');
           return;
         }
+        if (r.width === 0 && typeof win.requestAnimationFrame === 'function') {
+          win.requestAnimationFrame(() => {
+            if (!img.isConnected || !img.dataset.src) return;
+            try {
+              const r2 = img.getBoundingClientRect();
+              if (r2.width > 0 && r2.top < win.innerHeight + 480 && r2.bottom > -200) {
+                enqueue(img, 'high');
+              }
+            } catch (_) {}
+          });
+        }
       } catch (_) {}
       vis.observe(img);
       near.observe(img);

@@ -1,6 +1,6 @@
 [package]
 name = "siyecao-tv-win"
-version = "6.1.4"
+version = "6.4.0"
 edition = "2021"
 description = "四叶草TV Windows 客户端 (Rust/Tauri)"
 

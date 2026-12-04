@@ -122,9 +122,19 @@ function originOf(url) {
 
 // 默认线路：优先首集可直接播放（m3u8/mp4 等）的线路；分享页类线路要走解析，可能等很久才失败
 function bestLineIndex(lines) {
-  if (!Array.isArray(lines)) return 0;
-  const i = lines.findIndex(l => l && l.episodes && l.episodes[0] && isPlayableUrl(l.episodes[0].url));
-  return i >= 0 ? i : 0;
+  if (!Array.isArray(lines) || !lines.length) return 0;
+  let bestIdx = -1;
+  let bestMs = Infinity;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (!l || l.isPanLine || !l.episodes || !l.episodes[0] || !isPlayableUrl(l.episodes[0].url)) continue;
+    const ms = l.speedMs > 0 ? l.speedMs : 999999;
+    if (ms < bestMs) {
+      bestMs = ms;
+      bestIdx = i;
+    }
+  }
+  return bestIdx >= 0 ? bestIdx : 0;
 }
 
 function isPlayableUrl(url) {
@@ -437,9 +447,22 @@ function makeCard(item, opts = {}) {
       fb.appendChild(t);
     }
   };
+  const demoteNoCover = () => {
+    if (card.dataset.coverDemoted === '1') return;
+    card.dataset.coverDemoted = '1';
+    card.classList.add('hidden');
+    if (card.parentElement) card.parentElement.appendChild(card);
+  };
   const healCardCover = async () => {
-    if (!title || !API.matchCover || card.dataset.coverHealed === '1') return;
+    if (card.dataset.coverHealed === '1') {
+      demoteNoCover();
+      return;
+    }
     card.dataset.coverHealed = '1';
+    if (!title || !API.matchCover) {
+      demoteNoCover();
+      return;
+    }
     try {
       const res = await API.matchCover({ title });
       if (res && res.ok && res.pic) {
@@ -454,14 +477,19 @@ function makeCard(item, opts = {}) {
             const fb = card.querySelector('.poster-fallback');
             if (fb) fb.style.display = 'none';
           });
+          imgEl.addEventListener('error', demoteNoCover, { once: true });
           posterEl.insertBefore(imgEl, posterEl.firstChild);
         }
         if (imgEl) {
           const proxied = coverUrl(res.pic, item?.siteKey || '', title);
-          if (proxied) imgEl.src = proxied;
+          if (proxied) {
+            imgEl.src = proxied;
+            return;
+          }
         }
       }
     } catch (_) {}
+    demoteNoCover();
   };
   // 没有封面地址：占位图下直接显示片名并自动匹配豆瓣封面
   if (!coverSrc) {
@@ -1652,9 +1680,7 @@ async function openDetail(video, sources) {
   $('#detail-ep-status').textContent = '';
   $('#detail-play').disabled = true;
   syncFavoriteButton();
-  if (S.prefs.preloadActor !== false) {
-    loadDetailActors(video, token);
-  }
+  loadDetailActors(video, token);
   loadDetailPhotos(video, token);
   if (S.prefs.preloadDetail !== false && API.panSearch && video.name) {
     const cleanPanKw = String(video.name).replace(/[\[\(（【][^\]\)）】]*[\]\)）】]/g, '').trim();
@@ -1674,9 +1700,9 @@ async function openDetail(video, sources) {
   S.detail.loading = false;
   if (!r.ok || !r.lines || !r.lines.length) {
     if (S.detail.lines.length) return; // 已有 partial 线路，保留展示
-    $('#detail-line-status').textContent = '没有可用线路，正在匹配磁力…';
-    $('#detail-episodes').innerHTML = `<div class="muted small">${escapeHtml(r.error || '没有获取到播放线路')}，正在自动匹配 P2P 磁力资源…</div>`;
-    searchAndAttachMagnets(video.name);
+    $('#detail-line-status').textContent = '没有可用播放源';
+    $('#detail-episodes').innerHTML = '<div class="muted small">没有可用播放源（可点击上方「网盘」或「磁力/P2P」切换备用资源）</div>';
+    toast('没有可用播放源');
     return;
   }
   const prevLine = S.detail.lines[S.detail.lineIndex];
@@ -1731,8 +1757,9 @@ function renderDetailLines() {
   d.lines.forEach((line, i) => {
     const b = document.createElement('button');
     b.className = 'chip' + (i === d.lineIndex ? ' active' : '');
-    b.title = line.flag || '';
-    b.textContent = (line.sourceName || '线路') + ' · ' + (line.episodes.length + '集');
+    const msText = line.speedMs > 0 ? ` · ${Math.round(line.speedMs)}ms` : '';
+    b.title = [line.flag || '', line.speedMs > 0 ? `延迟 ${Math.round(line.speedMs)}ms` : ''].filter(Boolean).join(' · ');
+    b.textContent = (line.sourceName || '线路') + ' · ' + (line.episodes.length + '集') + msText;
     b.addEventListener('click', () => {
       d.lineIndex = i;
       d.epIndex = Math.min(d.epIndex, Math.max(0, line.episodes.length - 1));
@@ -1741,7 +1768,7 @@ function renderDetailLines() {
     });
     box.appendChild(b);
   });
-  $('#detail-line-status').textContent = d.lines.length + ' 条线路';
+  $('#detail-line-status').textContent = d.lines.length + ' 条线路（已按延迟从快到慢排序）';
 }
 
 function renderDetailEpisodes() {
@@ -2692,7 +2719,8 @@ async function playEpisode(line, epIndex, startAt) {
   }
 
   $('#player-title-text').textContent = P.title;
-  $('#player-sub').textContent = (line.sourceName || '') + ' · ' + ep.name;
+  const _msTxt = line.speedMs > 0 ? ` · ${Math.round(line.speedMs)}ms` : '';
+  $('#player-sub').textContent = (line.sourceName || '') + ' · ' + ep.name + _msTxt;
   $('#player-line-name').textContent = line.flag || line.sourceName || '默认线路';
   renderLineDrawer();
   renderEpisodeDrawer(line);
@@ -2773,14 +2801,14 @@ function loadMedia(url, startAt, line) {
       .catch(() => {});
   }
   const proxied = isP2p ? url : proxyUrl(url, P.referer || originOf(url));
-  const isM3U8 = !isP2p && (/\.m3u8(?:$|\?)/i.test(url) || url.toLowerCase().includes('m3u8'));
+  const isM3U8 = !isP2p && (!!(line && line.isM3u8) || /\.m3u8(?:$|\?)/i.test(url) || url.toLowerCase().includes('m3u8'));
 
   if (P.startFuse) { clearTimeout(P.startFuse); P.startFuse = null; }
   // 启动熔断：多线路时 5.5s；单线路 10s；P2P 磁力边下边播需要冷启动寻种与首片缓冲，放宽到 45s
   {
     const fuseLine = P.lineIndex;
     const multi = P.lines && P.lines.length > 1;
-    const fuseMs = isP2p ? 45000 : (multi ? 5500 : 10000);
+    const fuseMs = isP2p ? 45000 : (P.live ? (multi ? 3500 : 7000) : (multi ? 5500 : 10000));
     P.startFuse = setTimeout(() => {
       P.startFuse = null;
       if (P.active && !P.switching && P.lineIndex === fuseLine && !P.playbackStarted) autoSwitchLine('线路无响应');
@@ -2939,6 +2967,11 @@ function matchEpisodeIndex(nextLine) {
 async function autoSwitchLine(reason) {
   if (!P.active || P.switching) return;
   if (!P.lines || P.lines.length <= 1) {
+    if (P.live) {
+      setPlayerStatus('该频道暂无可用直播源，请刷新直播源或换台', false);
+      toast('该频道暂无可用直播源，请刷新直播源或换台', 5000);
+      return;
+    }
     tryAutoMagnetPlay(P.title).then(async ok => {
       if (!ok) ok = await tryAutoPanFallback(P.title);
       if (!ok) {
@@ -2949,9 +2982,14 @@ async function autoSwitchLine(reason) {
     return;
   }
   P.failed.add(P.lineIndex);
-  let candidates = P.lines.map((l, i) => ({ l, i })).filter(x => !P.failed.has(x.i));
+  let candidates = P.lines.map((l, i) => ({ l, i })).filter(x => !P.failed.has(x.i)).sort((a, b) => ((a.l.speedMs > 0 ? a.l.speedMs : 999999) - (b.l.speedMs > 0 ? b.l.speedMs : 999999)));
   if (!candidates.length) {
     P.failed.clear();
+    if (P.live) {
+      setPlayerStatus('该频道所有直播源均不可用，请刷新直播源或换台', false);
+      toast('该频道所有直播源均不可用，请刷新直播源或换台', 5000);
+      return;
+    }
     tryAutoMagnetPlay(P.title).then(async ok => {
       if (!ok) ok = await tryAutoPanFallback(P.title);
       if (!ok) {
@@ -2964,7 +3002,7 @@ async function autoSwitchLine(reason) {
 
   // 自动并发探测候选直连线路，过滤死链并优先切到延迟最低的可用线路
   P.switching = true;
-  if (API.probeLines && candidates.length > 1) {
+  if (API.probeLines && candidates.length > 1 && !(P.live && candidates[0].l.speedMs > 0)) {
     setPlayerStatus('当前线路异常，正在自动检测可用线路…');
     try {
       const probeBatch = [];
@@ -2994,6 +3032,11 @@ async function autoSwitchLine(reason) {
           if (!candidates.length) {
             P.switching = false;
             P.failed.clear();
+            if (P.live) {
+              setPlayerStatus('该频道所有直播源检测均不可用', false);
+              toast('该频道所有直播源检测均不可用，请换台或刷新直播源', 5000);
+              return;
+            }
             let ok = await tryAutoMagnetPlay(P.title);
             if (!ok) ok = await tryAutoPanFallback(P.title);
             if (!ok) {
@@ -3403,7 +3446,7 @@ function renderLineDrawer() {
   P.lines.forEach((line, i) => {
     const b = document.createElement('button');
     b.className = 'line-item' + (i === P.lineIndex ? ' active' : '');
-    const speed = line.speedMs ? Math.round(line.speedMs) + 'ms' : '';
+    const speed = (line.speedMs && line.speedMs < 9999) ? Math.round(line.speedMs) + 'ms' : (P.failed && P.failed.has(i) ? '不可用' : '');
     b.innerHTML = `<b>${escapeHtml(line.sourceName || '线路')}</b><span>${escapeHtml(line.flag || '')} ${speed}</span>`;
     b.addEventListener('click', () => {
       $('#line-drawer').classList.add('hidden');
@@ -3712,7 +3755,7 @@ function renderLiveChannels() {
   }
 }
 
-function playChannel(channel) {
+async function playChannel(channel) {
   if (!channel || !channel.links || !channel.links.length) return;
   P.lines = channel.links.map((u, i) => ({
     id: 'live-' + channel.title + '-' + i,
@@ -3723,6 +3766,8 @@ function playChannel(channel) {
     referer: ''
   }));
   P.video = { name: channel.title, pic: '' };
+  P.failed = new Set();
+  P.switching = false;
   P.lineIndex = 0;
   P.epIndex = 0;
   P.live = true;
@@ -3734,9 +3779,45 @@ function playChannel(channel) {
   $('#player-line-name').textContent = channel.links.length + ' 条线路';
   renderLineDrawer();
   renderEpisodeDrawer(P.lines[0]);
+
+  if (API.probeLines && channel.links.length >= 1) {
+    setPlayerStatus('正在测速筛选可用直播源…');
+    try {
+      const batch = channel.links.slice(0, 16).map((u, i) => ({ index: i, url: u, referer: '' }));
+      const pr = await API.probeLines(batch);
+      if (!P.active || !P.live || P.title !== channel.title) return;
+      if (pr && pr.ok && Array.isArray(pr.results) && pr.results.length) {
+        const resMap = new Map(pr.results.map(r => [r.index, r]));
+        const okLines = [];
+        const deadLines = [];
+        P.lines.forEach((line, idx) => {
+          const r = resMap.get(idx);
+          if (r && r.playable) {
+            okLines.push({ ...line, speedMs: r.ms || 1, isM3u8: !!r.isM3u8 });
+          } else {
+            deadLines.push({ ...line, speedMs: r ? r.ms : 9999 });
+          }
+        });
+        okLines.sort((a, b) => (a.speedMs || 9999) - (b.speedMs || 9999));
+        if (!okLines.length) {
+          setPlayerStatus('当前频道暂无可用直播源，请换台或刷新直播源', false);
+          toast('当前频道暂无可用直播源，请换台或刷新直播源', 5000);
+          return;
+        }
+        P.lines = okLines.concat(deadLines);
+        P.failed = new Set();
+        for (let i = okLines.length; i < P.lines.length; i++) P.failed.add(i);
+        P.lineIndex = 0;
+        P.currentRaw = P.lines[0].episodes[0].url;
+        $('#player-line-name').textContent = okLines.length + ' 条可用 / 共 ' + P.lines.length + ' 条';
+        renderLineDrawer();
+        renderEpisodeDrawer(P.lines[0]);
+      }
+    } catch (_) {}
+  }
+
   setPlayerStatus('正在连接直播源…');
-  loadMedia(channel.links[0], 0, P.lines[0]);
-  toast('如无法播放，可刷新直播源或换频道');
+  loadMedia(P.lines[0].episodes[0].url, 0, P.lines[0]);
 }
 
 // ---------------------------------------------------------------- 片库
@@ -4133,11 +4214,11 @@ function syncSettingsUI() {
   document.querySelectorAll('input[name="home-mode"]').forEach(r => { r.checked = r.value === selectedHomeMode; });
   const mode = S.prefs.useCustomConfig ? 'custom' : 'mirror';
   document.querySelectorAll('input[name="config-mode"]').forEach(r => { r.checked = r.value === mode; });
-  $('#custom-config-row').style.opacity = S.prefs.useCustomConfig ? '1' : '0.6';
-  $('#custom-config-url').value = S.prefs.customConfigURL || '';
+  if ($('#custom-config-row')) $('#custom-config-row').style.opacity = S.prefs.useCustomConfig ? '1' : '0.6';
+  if ($('#custom-config-url')) $('#custom-config-url').value = S.prefs.customConfigURL || '';
   const mirrorBox = $('#mirror-box');
   if (mirrorBox) mirrorBox.classList.toggle('hidden', !!S.prefs.useCustomConfig);
-  renderMirrorList();
+  if ($('#mirror-list')) renderMirrorList();
   syncOntopUI();
   $('#set-danmaku').checked = S.prefs.danmakuEnabled !== false;
   $('#set-danmaku-size').value = String(S.prefs.danmakuSize || 20);
@@ -4147,6 +4228,7 @@ function syncSettingsUI() {
   if ($('#set-preload-detail')) $('#set-preload-detail').checked = S.prefs.preloadDetail !== false;
   if ($('#set-preload-actor')) $('#set-preload-actor').checked = S.prefs.preloadActor !== false;
   if ($('#set-preload-covers')) $('#set-preload-covers').checked = S.prefs.preloadCovers !== false;
+  if ($('#set-adult-filter')) $('#set-adult-filter').checked = S.prefs.adultFilter === true;
 }
 
 function bindPreloadSettings() {
@@ -4163,6 +4245,18 @@ function bindPreloadSettings() {
     el.addEventListener('change', async () => {
       await savePrefs({ [key]: el.checked });
       toast(`${el.checked ? '已开启' : '已关闭'}${label}`);
+    });
+  }
+  const adultChk = $('#set-adult-filter');
+  if (adultChk) {
+    adultChk.addEventListener('change', async () => {
+      await savePrefs({ adultFilter: adultChk.checked });
+      if (API.sourcesSave) await API.sourcesSave({ action: 'apply_enabled' });
+      await refreshConfig(true);
+      S.latestSiteKey = '';
+      clearAggregateCategoryCache();
+      toast(adultChk.checked ? '已开启：隐藏成人站点与特定聚合分类' : '已关闭：已展示成人站点与全部聚合分类');
+      loadHome();
     });
   }
   const btn = $('#prewarm-all-covers-btn');
@@ -4236,27 +4330,27 @@ function bindSettings() {
     r.addEventListener('change', () => {
       const custom = r.value === 'custom';
       savePrefs({ useCustomConfig: custom });
-      $('#custom-config-row').style.opacity = custom ? '1' : '0.6';
-      $('#mirror-box').classList.toggle('hidden', custom);
-      renderMirrorList();
+      if ($('#custom-config-row')) $('#custom-config-row').style.opacity = custom ? '1' : '0.6';
+      if ($('#mirror-box')) $('#mirror-box').classList.toggle('hidden', custom);
+      if ($('#mirror-list')) renderMirrorList();
     });
   });
-  $('#custom-config-url').addEventListener('change', () => {
+  if ($('#custom-config-url')) $('#custom-config-url').addEventListener('change', () => {
     savePrefs({ customConfigURL: $('#custom-config-url').value.trim() });
   });
-  $('#pick-config').addEventListener('click', async () => {
+  if ($('#pick-config')) $('#pick-config').addEventListener('click', async () => {
     const p = await API.pickConfigFile();
     if (!p) return;
-    $('#custom-config-url').value = p;
+    if ($('#custom-config-url')) $('#custom-config-url').value = p;
     savePrefs({ useCustomConfig: true, customConfigURL: p });
     syncSettingsUI();
   });
-  $('#reload-config').addEventListener('click', async () => {
-    const url = $('#custom-config-url').value.trim();
+  if ($('#reload-config')) $('#reload-config').addEventListener('click', async () => {
+    const url = ($('#custom-config-url')?.value || '').trim();
     savePrefs({ customConfigURL: url });
     const ok = await refreshConfig(true);
     toast(ok ? '配置已重新加载' : '配置加载失败，请检查地址');
-    if (ok) { S.latestSiteKey = ''; clearAggregateCategoryCache(); renderMirrorList(); loadHome(); }
+    if (ok) { S.latestSiteKey = ''; clearAggregateCategoryCache(); if ($('#mirror-list')) renderMirrorList(); loadHome(); }
   });
   $('#top-ontop').addEventListener('click', toggleOntop);
   $('#player-ontop').addEventListener('click', toggleOntop);
@@ -4293,8 +4387,10 @@ let panActiveProvider = 'all';
 function renderTvboxSourcesList(r) {
   const listEl = $('#tvbox-sources-list');
   const dirEl = $('#settings-sources-cache-dir');
+  const ghEl = $('#set-gh-mirror-accel');
   const idleEl = $('#set-idle-cache');
   if (dirEl && r.cacheDir) dirEl.textContent = r.cacheDir;
+  if (ghEl && typeof r.githubMirrorAccel === 'boolean') ghEl.checked = r.githubMirrorAccel;
   if (idleEl && typeof r.idleCacheEnabled === 'boolean') idleEl.checked = r.idleCacheEnabled;
   if (!listEl) return;
   const sources = Array.isArray(r.sources) ? r.sources : [];
@@ -4423,6 +4519,12 @@ function bindTvboxSourcesAndPanSettings() {
       toast(`已缓存 ${r.cachedCount || 0} 个源到本地目录`);
     }
   });
+  const ghChk = $('#set-gh-mirror-accel');
+  if (ghChk) ghChk.addEventListener('change', async () => {
+    if (!API.sourcesSave) return;
+    await API.sourcesSave({ action: 'github_mirror_accel', enabled: ghChk.checked });
+    toast(ghChk.checked ? '已开启 GitHub 镜像加速' : '已关闭 GitHub 镜像加速');
+  });
   const idleChk = $('#set-idle-cache');
   if (idleChk) idleChk.addEventListener('change', async () => {
     if (!API.sourcesSave) return;
@@ -4527,10 +4629,10 @@ async function loadPanPage(keyword) {
       if (empty) empty.classList.remove('hidden');
       return;
     }
-    renderGrid(grid, items, item => ({
-      title: item.name,
-      pic: item.pic,
-      sub: [item.panLabel, item.siteName, item.remarks].filter(Boolean).join(' · '),
+    renderGrid(grid, items, {
+      play: true,
+      titleOf: item => item.name,
+      subOf: item => [item.panLabel, item.siteName, item.remarks].filter(Boolean).join(' · '),
       onClick: it => {
         if (it.isPanLink && it.panUrl) {
           const msg = it.panPwd ? `${it.panUrl} 提取码: ${it.panPwd}` : it.panUrl;
@@ -4549,7 +4651,7 @@ async function loadPanPage(keyword) {
         }
         quickPlay(it, [it]);
       }
-    }));
+    });
   } catch (_) {
     if (grid) grid.innerHTML = '';
     if (empty) empty.classList.remove('hidden');

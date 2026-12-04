@@ -52,13 +52,54 @@ fn line_lang_rank(line: &Value) -> u8 {
     }
 }
 
+fn is_direct_playable_line(line: &Value) -> bool {
+    line["episodes"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|ep| ep["url"].as_str())
+        .map(|u| {
+            let low = u.trim().to_lowercase();
+            let path = low.split('?').next().unwrap_or("");
+            (low.starts_with("http://") || low.starts_with("https://"))
+                && ([".m3u8", ".mp4", ".mov", ".m4v", ".mpd", ".ts", ".flv", ".mkv"].iter().any(|ext| path.contains(ext))
+                    || low.contains("m3u8"))
+        })
+        .unwrap_or(false)
+}
+
+fn is_excluded_source(sname: &str, skey: &str) -> bool {
+    let sl = format!("{} {}", sname, skey).to_lowercase();
+    sl.contains("建安")
+        || sl.contains("jinenge")
+        || sl.contains("u酷")
+        || sl.contains("ukuzy")
+        || sl.contains("ukuapi")
+        || sname.starts_with("影视·")
+        || sname.starts_with("影视┃")
+}
+
 pub fn merge_line(lines: &mut Vec<Value>, vod: &Value, speed: i64, order: i64) {
+    let sname = sv(&vod["siteName"]);
+    let skey = sv(&vod["siteKey"]);
+    if is_excluded_source(&sname, &skey) {
+        return;
+    }
     let groups = names::parse_play_groups(vod);
     let referer = config::site_for_key(&sv(&vod["siteKey"])).map(|s| origin_of(&s.api)).unwrap_or_default();
     for (flag, eps) in groups {
+        let episodes: Vec<Value> = eps
+            .iter()
+            .filter(|(_, u)| {
+                let t = u.trim().to_lowercase();
+                t.starts_with("http://") || t.starts_with("https://")
+            })
+            .map(|(n, u)| json!({ "name": n, "url": u }))
+            .collect();
+        if episodes.is_empty() {
+            continue;
+        }
         let id = format!("{}|{}|{}", sv(&vod["siteKey"]), sv(&vod["vodId"]), flag);
         let dup_key = format!("{}|{}|{}", source_base(&sv(&vod["siteName"])), sv(&vod["vodId"]), flag);
-        let episodes: Vec<Value> = eps.iter().map(|(n, u)| json!({ "name": n, "url": u })).collect();
         if let Some(ex) = lines.iter_mut().find(|l| sv(&l["id"]) == id) {
             ex["episodes"] = json!(episodes);
             let old = ex["speedMs"].as_i64().unwrap_or(i64::MAX);
@@ -74,18 +115,20 @@ pub fn merge_line(lines: &mut Vec<Value>, vod: &Value, speed: i64, order: i64) {
             "flag": flag, "episodes": episodes, "speedMs": speed, "order": order, "vod": vod, "referer": referer
         }));
     }
-    // 稳定排序：粤语优先，其次 order==0（当前源），其次速度，其次 order
+    // 直连可播流优先，其次按延迟从低到高排序：把最快且能直接播放的源放最前面
     lines.sort_by(|a, b| {
-        let (la, lb) = (line_lang_rank(a), line_lang_rank(b));
-        if la != lb && (la == 0 || lb == 0 || la == 2 || lb == 2) {
-            return la.cmp(&lb);
+        let da = is_direct_playable_line(a);
+        let db = is_direct_playable_line(b);
+        if da != db {
+            return if da { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
         }
-        let (oa, ob) = (a["order"].as_i64().unwrap_or(0), b["order"].as_i64().unwrap_or(0));
-        if (oa == 0 || ob == 0) && oa != ob {
-            return if oa == 0 { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
-        }
-        let (sa, sb) = (a["speedMs"].as_i64().unwrap_or(0), b["speedMs"].as_i64().unwrap_or(0));
-        sa.cmp(&sb).then(oa.cmp(&ob))
+        let sa_raw = a["speedMs"].as_i64().unwrap_or(0);
+        let sb_raw = b["speedMs"].as_i64().unwrap_or(0);
+        let sa = if sa_raw > 0 { sa_raw } else { i64::MAX };
+        let sb = if sb_raw > 0 { sb_raw } else { i64::MAX };
+        sa.cmp(&sb)
+            .then_with(|| line_lang_rank(a).cmp(&line_lang_rank(b)))
+            .then_with(|| a["order"].as_i64().unwrap_or(0).cmp(&b["order"].as_i64().unwrap_or(0)))
     });
 }
 
@@ -124,7 +167,7 @@ impl<'a> State<'a> {
     }
 
     async fn fetch_details(&mut self, cands: &[Cand]) {
-        for chunk in cands.chunks(4) {
+        for chunk in cands.chunks(8) {
             if Instant::now() >= self.detail_deadline {
                 break;
             }
@@ -136,7 +179,11 @@ impl<'a> State<'a> {
                         return None;
                     }
                 };
-                let d = match cms::detail(&site, &sv(&c.video["vodId"]), 5).await {
+                let t0 = Instant::now();
+                let res = cms::detail(&site, &sv(&c.video["vodId"]), 4).await;
+                let ms = t0.elapsed().as_millis().max(1) as i64;
+                config::record_site_health(&site.key, res.is_ok(), ms as u64);
+                let d = match res {
                     Ok(d) => d,
                     Err(e) => {
                         log::warn!("[detail] 获取详情失败，跳过该候选: {}", e);
@@ -144,7 +191,8 @@ impl<'a> State<'a> {
                     }
                 };
                 if sv(&d["playUrl"]).is_empty() { return None; }
-                Some((d, c.speed, c.order))
+                let measured = if c.speed > 0 { c.speed } else { ms };
+                Some((d, measured, c.order))
             })).await;
             for (d, speed, order) in results.into_iter().flatten() {
                 merge_line(&mut self.lines, &d, speed, order);
@@ -173,22 +221,30 @@ pub async fn aggregate(app: &AppHandle, video: &Value, sources: &Value, token: V
     if sv(&video["name"]).is_empty() {
         return vec![];
     }
-    let search_deadline = Instant::now() + Duration::from_secs(22);
-    let mut st = State { app, token, lines: vec![], reported: 0, detail_deadline: Instant::now() + Duration::from_secs(45) };
-    let max_candidates = 20;
+    let search_deadline = Instant::now() + Duration::from_secs(5);
+    let mut st = State { app, token, lines: vec![], reported: 0, detail_deadline: Instant::now() + Duration::from_secs(10) };
+    let max_candidates = 16;
     let mut reference = video.clone();
     let mut pending: Vec<Cand> = vec![];
     let (mut strict, mut fuzzy): (Vec<Cand>, Vec<Cand>) = (vec![], vec![]);
     let mut seen: HashSet<String> = HashSet::new();
 
-    // 先取当前源详情，保证详情页几秒内就有可播线路
+    // 先取当前源详情并记录真实响应延迟
     if !sv(&video["playUrl"]).is_empty() {
-        merge_line(&mut st.lines, video, 0, 0);
+        let sp = video["speedMs"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| config::site_latency_score(&sv(&video["siteKey"])) as i64);
+        merge_line(&mut st.lines, video, sp, 0);
     } else {
         if let Some(site) = config::site_for_key(&sv(&video["siteKey"])) {
-            if let Ok(d) = cms::detail(&site, &sv(&video["vodId"]), 5).await {
+            let t0 = Instant::now();
+            let res = cms::detail(&site, &sv(&video["vodId"]), 3).await;
+            let ms = t0.elapsed().as_millis().max(1) as i64;
+            config::record_site_health(&site.key, res.is_ok(), ms as u64);
+            if let Ok(d) = res {
                 enrich(&mut reference, &d);
-                if !sv(&d["playUrl"]).is_empty() { merge_line(&mut st.lines, &d, 0, 0); }
+                if !sv(&d["playUrl"]).is_empty() { merge_line(&mut st.lines, &d, ms, 0); }
             }
         }
         if st.lines.is_empty() {
@@ -227,6 +283,8 @@ pub async fn aggregate(app: &AppHandle, video: &Value, sources: &Value, token: V
     }
     let mut last: Vec<Cand> = pending;
     last.extend(if !strict.is_empty() { strict } else { fuzzy });
+    // 确保搜索完成后仍有充足窗口拉取候选线路详情
+    st.detail_deadline = Instant::now() + Duration::from_secs(6);
     st.fetch_details(&last).await;
     st.lines
 }
@@ -247,9 +305,10 @@ pub async fn ipc_aggregate(app: &AppHandle, args: &Value) -> Value {
         return json!({ "ok": true, "video": video, "lines": lines, "cached": true });
     }
     let lines = aggregate(app, video, &args["sources"], args["token"].clone()).await;
-    if !lines.is_empty() {
-        cache_put(&mut CACHE.lock(), key, lines.clone(), Instant::now());
+    if lines.is_empty() {
+        return json!({ "ok": false, "error": "没有可用播放源", "lines": [] });
     }
+    cache_put(&mut CACHE.lock(), key, lines.clone(), Instant::now());
     json!({ "ok": true, "video": video, "lines": lines })
 }
 

@@ -83,7 +83,6 @@ pub fn init(dir: PathBuf) {
             skip_initial_persist = true;
         }
     }
-    st["preferences"]["adultFilter"] = json!(false);
     if st["preferences"]["deviceId"].as_str().unwrap_or("").is_empty() {
         st["preferences"]["deviceId"] = json!(uuid::Uuid::new_v4().to_string());
     }
@@ -325,9 +324,9 @@ mod cred_tests {
         // setState 仍可改写：sanitize_preferences 不处理布尔键 adultFilter，原样保留
         let patch = json!({ "adultFilter": true, "danmakuSize": 20 }).as_object().unwrap().clone();
         assert_eq!(sanitize_preferences(&patch)["adultFilter"], json!(true));
-        // loadState 强制 false：init() 里必须有这一行
-        let this_src = include_str!("state.rs");
-        assert!(this_src.contains("adultFilter") && this_src.contains("= json!(false)"));
+        // 默认值为 false，且允许用户通过设置开关持久化保存
+        let def = default_state();
+        assert_eq!(def["preferences"]["adultFilter"], json!(false));
         // rebuild_sites 用 != false
         let config_src = include_str!("config.rs");
         assert!(config_src.contains("as_bool() != Some(false)"));

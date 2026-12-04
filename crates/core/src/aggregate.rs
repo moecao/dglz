@@ -2,7 +2,6 @@
 //! aggregateQuickHome / aggregateHome 及其纯函数。搜索与详情聚合尚未迁移。
 
 use crate::{cms, config, config::Site, names};
-use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -193,8 +192,13 @@ pub fn augment_uhd_tv(mut list: Vec<Section>) -> Vec<Section> {
     list
 }
 
+fn adult_filter_enabled() -> bool {
+    config::is_adult_filter_enabled()
+}
+
 fn signature(sites: &[Site]) -> String {
-    sites.iter().map(|s| format!("{}|{}", s.key, s.api)).collect::<Vec<_>>().join("\n")
+    let af = if adult_filter_enabled() { "1" } else { "0" };
+    format!("af={}\n{}", af, sites.iter().map(|s| format!("{}|{}", s.key, s.api)).collect::<Vec<_>>().join("\n"))
 }
 
 fn sections_json(list: &[Section]) -> Value {
@@ -219,31 +223,89 @@ fn sort_healthy_sites(sites: Vec<Site>) -> Vec<Site> {
     active
 }
 
+fn sections_cache_path() -> std::path::PathBuf {
+    crate::state::cache_root_dir().join("aggregate_sections_v1.json")
+}
+
+fn read_sections_disk_cache(sig: &str) -> Option<Vec<Section>> {
+    let raw = std::fs::read_to_string(sections_cache_path()).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    if v["signature"].as_str() != Some(sig) { return None; }
+    let ts = v["savedAt"].as_u64().unwrap_or(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if now.saturating_sub(ts) > 1800 { return None; }
+    let arr = v["sections"].as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let type_id = item["type_id"].as_str()?.to_string();
+        let type_name = item["type_name"].as_str()?.to_string();
+        let sources = item["sources"]
+            .as_array()?
+            .iter()
+            .filter_map(|p| {
+                let a = p.as_array()?;
+                Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))
+            })
+            .collect();
+        out.push(Section { type_id, type_name, sources });
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn write_sections_disk_cache(sig: &str, secs: &[Section]) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let arr: Vec<Value> = secs.iter().map(|s| json!({
+        "type_id": s.type_id,
+        "type_name": s.type_name,
+        "sources": s.sources,
+    })).collect();
+    let payload = json!({ "signature": sig, "savedAt": now, "sections": arr });
+    let _ = std::fs::write(sections_cache_path(), payload.to_string());
+}
+
 async fn discover(sites: &[Site]) -> Vec<Section> {
     let mut order: Vec<String> = Vec::new();
     let mut map: HashMap<String, Section> = HashMap::new();
-    let ordered = sort_healthy_sites(sites.to_vec());
-    // 全部健康站点并发探测（单站点上限 3s），总耗时约等于最慢一个，保持稳定顺序
-    for chunk in ordered.chunks(ordered.len().max(1)) {
-        let results = join_all(chunk.iter().map(|site| async move {
-            let t0 = Instant::now();
-            let r = cms::home(site, 3).await;
-            let ms = t0.elapsed().as_millis() as u64;
-            config::record_site_health(&site.key, r.is_ok(), ms);
-            (site.clone(), r)
-        }))
-        .await;
-        for (site, r) in results {
-            let home = match r { Ok(h) => h, Err(_) => continue };
-            for c in &home.classes {
-                let name = canonical_section_name(&c.type_name);
-                let tid = c.type_id.trim().to_string();
-                let key = class_key(&name);
-                if key.is_empty() || tid.is_empty() { continue; }
-                let sec = map.entry(key.clone()).or_insert_with(|| { order.push(key.clone()); Section { type_id: name.clone(), type_name: name.clone(), sources: vec![] } });
-                let pair = (site.key.clone(), tid);
-                if !sec.sources.contains(&pair) { sec.sources.push(pair); }
-            }
+    let mut ordered = sort_healthy_sites(sites.to_vec());
+    if ordered.len() > 48 {
+        ordered.truncate(48);
+    }
+    // 滑动窗口并发探测前 48 个最快健康站点 + 3.5s 总上限，避免百源模式下慢站点拖慢首次聚合
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(3500);
+    let mut pending = FuturesUnordered::new();
+    let mut it = ordered.into_iter();
+    async fn probe_one(site: Site) -> (Site, Result<cms::Parsed, String>) {
+        let t0 = Instant::now();
+        let r = cms::home(&site, 3).await;
+        let ms = t0.elapsed().as_millis() as u64;
+        config::record_site_health(&site.key, r.is_ok(), ms);
+        (site, r)
+    }
+    for site in it.by_ref().take(24) {
+        pending.push(probe_one(site));
+    }
+    loop {
+        let next_res = match tokio::time::timeout_at(deadline, pending.next()).await {
+            Ok(Some(res)) => res,
+            _ => break,
+        };
+        if let Some(site) = it.next() {
+            pending.push(probe_one(site));
+        }
+        let (site, r) = next_res;
+        let home = match r { Ok(h) => h, Err(_) => continue };
+        for c in &home.classes {
+            let name = canonical_section_name(&c.type_name);
+            let tid = c.type_id.trim().to_string();
+            let key = class_key(&name);
+            if key.is_empty() || tid.is_empty() { continue; }
+            if adult_filter_enabled() && names::is_sensitive_category(&name) { continue; }
+            let sec = map.entry(key.clone()).or_insert_with(|| {
+                order.push(key.clone());
+                Section { type_id: name.clone(), type_name: name.clone(), sources: vec![] }
+            });
+            let pair = (site.key.clone(), tid);
+            if !sec.sources.contains(&pair) { sec.sources.push(pair); }
         }
     }
     augment_uhd_tv(order.into_iter().filter_map(|k| map.remove(&k)).collect())
@@ -265,10 +327,16 @@ pub async fn sections() -> Result<Vec<Section>, String> {
             return Ok(f.clone());
         }
     }
+    if let Some(disk_secs) = read_sections_disk_cache(&sig) {
+        let mut c = CACHE.lock();
+        if c.signature == sig && c.full.is_none() {
+            c.full = Some(disk_secs.clone());
+        }
+        return Ok(disk_secs);
+    }
     let result = discover(&sites).await;
     if result.is_empty() { return Err("聚合配置源没有返回可用分类".into()); }
-    // double-checked locking 第二段：discover 期间缓存可能被并发调用写入；
-    // 仅在 signature 未变且 full 仍为 None 时写入，避免并发首启双倍请求。
+    write_sections_disk_cache(&sig, &result);
     {
         let mut c = CACHE.lock();
         if c.signature == sig && c.full.is_none() {
@@ -295,28 +363,42 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
         active_srcs = section.sources.clone();
     }
     active_srcs.sort_by_key(|src| config::site_latency_score(&src.0));
-    let limited: Vec<&(String, String)> = active_srcs.iter().take(24).collect();
-    for chunk in limited.chunks(8) {
-        if Instant::now() >= deadline { break; }
-        let found = join_all(chunk.iter().map(|src| {
-            let site = site_map.get(&src.0).cloned();
-            let tid = src.1.clone();
-            let name = section.type_name.clone();
-            async move {
-                let site = match site { Some(s) => s, None => return (vec![], vec![]) };
-                let t0 = Instant::now();
-                let res = cms::list(&site, &tid, page_num, 4).await;
-                config::record_site_health(&site.key, res.is_ok(), t0.elapsed().as_millis() as u64);
-                match res {
-                    Ok(r) => {
-                        let valid: Vec<Value> = r.list.into_iter().filter(valid_aggregate_video).collect();
-                        let strict = valid.iter().filter(|v| names::matches_aggregate_category(v, &name)).cloned().collect::<Vec<_>>();
-                        (strict, valid)
-                    }
-                    Err(_) => (vec![], vec![]),
+    let limited: Vec<(String, String)> = active_srcs.into_iter().take(24).collect();
+    let mut seen_idx: HashMap<String, usize> = HashMap::new();
+    let mut loose_idx: HashMap<String, usize> = HashMap::new();
+    let mut pending = FuturesUnordered::new();
+    let mut it = limited.into_iter();
+    let spawn_cat = |src: (String, String)| {
+        let site = site_map.get(&src.0).cloned();
+        let tid = src.1;
+        let name = section.type_name.clone();
+        async move {
+            let site = match site { Some(s) => s, None => return (vec![], vec![]) };
+            let t0 = Instant::now();
+            let res = cms::list(&site, &tid, page_num, 3).await;
+            config::record_site_health(&site.key, res.is_ok(), t0.elapsed().as_millis() as u64);
+            match res {
+                Ok(r) => {
+                    let valid: Vec<Value> = r.list.into_iter().filter(valid_aggregate_video).collect();
+                    let strict = valid.iter().filter(|v| names::matches_aggregate_category(v, &name)).cloned().collect::<Vec<_>>();
+                    (strict, valid)
                 }
+                Err(_) => (vec![], vec![]),
             }
-        })).await;
+        }
+    };
+    for src in it.by_ref().take(16) {
+        pending.push(spawn_cat(src));
+    }
+    let deadline_tok = tokio::time::Instant::from_std(deadline);
+    loop {
+        let (strict, all) = match tokio::time::timeout_at(deadline_tok, pending.next()).await {
+            Ok(Some(res)) => res,
+            _ => break,
+        };
+        if let Some(src) = it.next() {
+            pending.push(spawn_cat(src));
+        }
         let insert_dedup = |target: &mut Vec<Value>, seen_map: &mut HashMap<String, usize>, v: Value| {
             if hk_section && names::is_mandarin_only(&v) {
                 return;
@@ -331,25 +413,13 @@ pub async fn category_section(section: &Section, page: i64, timeout_ms: u64) -> 
                 target.push(v);
             }
         };
-        let mut seen_idx: HashMap<String, usize> = list
-            .iter()
-            .enumerate()
-            .map(|(i, x)| (names::aggregate_video_key(x), i))
-            .collect();
-        let mut loose_idx: HashMap<String, usize> = loose
-            .iter()
-            .enumerate()
-            .map(|(i, x)| (names::aggregate_video_key(x), i))
-            .collect();
-        for (strict, all) in found {
-            for v in strict {
-                insert_dedup(&mut list, &mut seen_idx, v);
-            }
-            for v in all {
-                insert_dedup(&mut loose, &mut loose_idx, v);
-            }
+        for v in strict {
+            insert_dedup(&mut list, &mut seen_idx, v);
         }
-        if list.len() >= 20 { break; }
+        for v in all {
+            insert_dedup(&mut loose, &mut loose_idx, v);
+        }
+        if list.len() >= 18 { break; }
     }
     // 电影分类不用剧集兜底；其余基础分类不足 6 条时用同类目宽松结果补到 30
     let movie_section = R_MOVIE.is_match(&section.type_name);
@@ -389,12 +459,12 @@ pub async fn category(tid: &str, page: i64) -> Result<Vec<Value>, String> {
         (None, None) => sections().await?,
     };
     let section = secs.iter().find(|s| s.type_id == tid).cloned();
-    let mut list = match &section { Some(s) => category_section(s, page, 7000).await, None => vec![] };
+    let mut list = match &section { Some(s) => category_section(s, page, 3500).await, None => vec![] };
     if list.len() < 6 {
         let full = sections().await?;
         if let Some(fs) = full.iter().find(|s| s.type_id == tid) {
             if section.as_ref().map(|s| fs.sources.len() > s.sources.len()).unwrap_or(true) {
-                let retried = category_section(fs, page, 7000).await;
+                let retried = category_section(fs, page, 3500).await;
                 if retried.len() > list.len() { list = retried; }
             }
         }
@@ -408,7 +478,7 @@ pub async fn category(tid: &str, page: i64) -> Result<Vec<Value>, String> {
                     let type_name = full.iter().find(|s| s.type_id == tid).map(|s| s.type_name.clone()).unwrap_or_else(|| tid.to_string());
                     let mut merged = section.as_ref().map(|s| s.sources.clone()).unwrap_or_default();
                     for src in &qsec.sources { if !merged.contains(src) { merged.push(src.clone()); } }
-                    let retried = category_section(&Section { type_id: tid.into(), type_name, sources: merged }, page, 7000).await;
+                    let retried = category_section(&Section { type_id: tid.into(), type_name, sources: merged }, page, 3500).await;
                     if retried.len() > list.len() { list = retried; }
                 }
             }
@@ -427,7 +497,7 @@ pub async fn category(tid: &str, page: i64) -> Result<Vec<Value>, String> {
             for src in &sec.sources { if !srcs.contains(src) && srcs.len() < 24 { srcs.push(src.clone()); } }
         }
         if !srcs.is_empty() {
-            let retried = category_section(&Section { type_id: tid.into(), type_name: tid.into(), sources: srcs }, page, 9000).await;
+            let retried = category_section(&Section { type_id: tid.into(), type_name: tid.into(), sources: srcs }, page, 4000).await;
             if retried.len() > list.len() { list = retried; }
         }
     }
@@ -509,7 +579,8 @@ async fn probe(site: Site, pools: Pools, series_fallback: Arc<Mutex<Option<Vec<V
                 .filter(|v| seen.insert(names::aggregate_video_key(v)))
                 .collect();
             log::info!("[probe] {} {} #{} matched={}", site.key, kind, t, l.len());
-            if !l.is_empty() { hit = Some((t, l)); break; }
+            if l.len() >= 6 { hit = Some((t, l)); break; }
+            if !l.is_empty() && hit.as_ref().map(|h| l.len() > h.1.len()).unwrap_or(true) { hit = Some((t, l)); }
         }
         let (tid, list) = match hit { Some(h) => h, None => continue };
         {
@@ -551,12 +622,21 @@ pub async fn quick_home() -> Result<Value, String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             match tokio::time::timeout_at(deadline, tasks.next()).await {
-                Ok(Some(Ok(Some(("电影", list))))) => { movie_win = Some(list); break; }
+                Ok(Some(Ok(Some(("电影", list))))) => {
+                    let cur = movie_win.get_or_insert_with(Vec::new);
+                    for item in list {
+                        let k = names::aggregate_video_key(&item);
+                        if !cur.iter().any(|x| names::aggregate_video_key(x) == k) {
+                            cur.push(item);
+                        }
+                    }
+                    if cur.len() >= 12 { break; }
+                }
                 Ok(Some(_)) => continue,
                 Ok(None) | Err(_) => break,
             }
         }
-        if movie_win.is_some() { break; }
+        if movie_win.as_ref().map(|v| v.len() >= 12).unwrap_or(false) { break; }
     }
     // 不管上面是命中电影、用完所有波次、还是中途出错，都在这里统一 abort 掉所有还没完成的
     // 探测任务——它们不会再发起新的 HTTP 请求，而不是继续在后台跑到自己的 20s 上限。

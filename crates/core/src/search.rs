@@ -2,7 +2,6 @@
 //! 说明：结果按片名排序用 Rust 字符串序，与 JS localeCompare('zh-CN') 的拼音序不完全相同。
 
 use crate::{cms, config, matching, names};
-use futures_util::future::join_all;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -213,25 +212,52 @@ async fn run_search(app: Option<&AppHandle>, keyword: &str, track: bool) -> Vec<
     build_items_for(&found, kw)
 }
 
-/// 详情聚合用：每个站点取严格同名，其次模糊同名的一条
+async fn search_one_for_detail(site: &config::Site, name: &str) -> Option<Value> {
+    let list = search_site(site, name, 3).await;
+    list.iter()
+        .find(|v| matching::same_title(&sv(&v["name"]), name))
+        .or_else(|| list.iter().find(|v| matching::name_matches(&sv(&v["name"]), name)))
+        .cloned()
+}
+
+/// 详情聚合用：按健康度与延迟优先并发搜全源，每个站点取严格同名，其次模糊同名的一条
 pub async fn search_all_sources(name: &str, deadline: Option<Instant>) -> Vec<Value> {
-    let sites = config::current_sites();
+    let mut sites: Vec<_> = config::current_sites()
+        .into_iter()
+        .filter(|s| s.searchable != 0 && !config::is_site_in_cooldown(&s.key))
+        .collect();
+    sites.sort_by_key(|s| config::site_latency_score(&s.key));
+    if sites.len() > 48 {
+        sites.truncate(48);
+    }
     let mut found: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
-    let batch = 16;
-    let mut i = 0;
-    while i < sites.len() {
+    let mut pending = futures_util::stream::FuturesUnordered::new();
+    let mut it = sites.iter();
+    for site in it.by_ref().take(24) {
+        pending.push(search_one_for_detail(site, name));
+    }
+    loop {
         if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
             break;
         }
-        let chunk = &sites[i..(i + batch).min(sites.len())];
-        let results = join_all(chunk.iter().map(|site| async move {
-            let list = search_site(site, name, 3).await;
-            list.iter().find(|v| matching::same_title(&sv(&v["name"]), name))
-                .or_else(|| list.iter().find(|v| matching::name_matches(&sv(&v["name"]), name)))
-                .cloned()
-        })).await;
-        for v in results.into_iter().flatten() {
+        let next_fut = futures_util::StreamExt::next(&mut pending);
+        let item = if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, next_fut).await {
+                Ok(Some(v)) => v,
+                _ => break,
+            }
+        } else {
+            match next_fut.await {
+                Some(v) => v,
+                None => break,
+            }
+        };
+        if let Some(site) = it.next() {
+            pending.push(search_one_for_detail(site, name));
+        }
+        if let Some(v) = item {
             if sv(&v["vodId"]).is_empty() || config::is_adult_video(&v) {
                 continue;
             }
@@ -239,7 +265,6 @@ pub async fn search_all_sources(name: &str, deadline: Option<Instant>) -> Vec<Va
                 found.push(v);
             }
         }
-        i += batch;
     }
     found
 }
