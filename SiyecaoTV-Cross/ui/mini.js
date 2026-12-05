@@ -40,7 +40,8 @@
     };
 
     if (d.isM3u8 && window.Hls && window.Hls.isSupported()) {
-      hls = new window.Hls({ enableWorker: true, maxBufferLength: 30, maxMaxBufferLength: 60 });
+      const isLinuxDesktop = /Linux/i.test(navigator.userAgent || '') && !/Android/i.test(navigator.userAgent || '');
+      hls = new window.Hls({ enableWorker: !isLinuxDesktop, maxBufferLength: 30, maxMaxBufferLength: 60 });
       hls.loadSource(d.streamUrl);
       hls.attachMedia(v);
       hls.on(window.Hls.Events.MANIFEST_PARSED, onReady);

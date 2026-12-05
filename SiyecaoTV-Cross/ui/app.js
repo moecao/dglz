@@ -271,7 +271,11 @@ async function boot() {
     if (data.restore && P.active && P.currentUrl) {
       showPlayer();
       const curLine = (P.lines && P.lines[P.lineIndex]) || {};
-      loadMedia(P.currentUrl, Number(data.currentTime) || 0, { ...curLine, isLocalCache: !!P.playingLocalCache });
+      loadMedia(P.currentUrl, Number(data.currentTime) || 0, {
+        ...curLine,
+        isLocalCache: !!P.playingLocalCache,
+        isSharedCache: !!P.playingSharedCache
+      });
       if (data.paused) {
         const v = $('#video');
         if (v) v.addEventListener('playing', () => { try { v.pause(); } catch (_) {} }, { once: true });
@@ -2863,14 +2867,26 @@ function startMediaCache(url) {
   }).catch(() => {});
 }
 
+function isLocalProxyStreamUrl(url) {
+  if (!url) return false;
+  return url.includes('/p2p/')
+    || url.includes('/local-cache/')
+    || url.includes('/hls-cache/')
+    || url.includes('/authed/')
+    || !!(S.proxyBase && url.startsWith(S.proxyBase));
+}
+
 async function openExternalMiniPlayer() {
   if (!API.miniOpen || !P.active || !P.currentUrl) return false;
   const v = $('#video');
   const curLine = (P.lines && P.lines[P.lineIndex]) || {};
   const isP2p = !!(curLine.isP2P) || P.currentUrl.includes('/p2p/');
   const isLocalCache = !!P.playingLocalCache || P.currentUrl.includes('/local-cache/');
-  const isM3u8 = !isP2p && (!!(curLine.isM3u8) || /\.m3u8(?:$|\?)/i.test(P.currentUrl) || P.currentUrl.toLowerCase().includes('m3u8'));
-  const streamUrl = (isP2p || isLocalCache) ? P.currentUrl : proxyUrl(P.currentUrl, P.referer || originOf(P.currentUrl));
+  const isSharedCache = !!P.playingSharedCache || P.currentUrl.includes('/hls-cache/');
+  const isAuthed = P.currentUrl.includes('/authed/');
+  const isLocalProxy = isP2p || isLocalCache || isSharedCache || isAuthed || isLocalProxyStreamUrl(P.currentUrl);
+  const isM3u8 = !isP2p && !isAuthed && (!!(curLine.isM3u8) || isSharedCache || /\.m3u8(?:$|\?)/i.test(P.currentUrl) || P.currentUrl.toLowerCase().includes('m3u8'));
+  const streamUrl = isLocalProxy ? P.currentUrl : proxyUrl(P.currentUrl, P.referer || originOf(P.currentUrl));
   try {
     const r = await API.miniOpen({
       streamUrl,
@@ -3178,7 +3194,7 @@ function loadMedia(url, startAt, line) {
       })
       .catch(() => {});
   }
-  const proxied = (isP2p || isLocalCache || isSharedCache) ? url : proxyUrl(url, P.referer || originOf(url));
+  const proxied = (isP2p || isLocalCache || isSharedCache || isLocalProxyStreamUrl(url)) ? url : proxyUrl(url, P.referer || originOf(url));
   const isM3U8 = !isP2p && (!!(line && line.isM3u8) || /\.m3u8(?:$|\?)/i.test(url) || url.toLowerCase().includes('m3u8'));
 
   if (P.startFuse) { clearTimeout(P.startFuse); P.startFuse = null; }
