@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "6.4.0"
+version = "6.4.3"
 edition = "2021"
 
 # release profile 统一在 workspace 根定义（子 crate 内的 [profile.release] 会被 Cargo 忽略）
