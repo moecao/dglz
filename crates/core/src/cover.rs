@@ -238,18 +238,20 @@ async fn fetch_once(url: &Url, referer: &str) -> Result<Img, Fail> {
     Ok(Arc::new((Arc::new(buf), ct)))
 }
 
-/// 在 URL 查询串追加 &w={w}（无查询串则加 ?w=），用于缩略图协商
+/// 在 URL 查询串追加 `w={w}`（保留原签名/防盗链等查询参数；已有 `w` 参数时不重复追加）
 fn with_width(url: &Url, w: u32) -> Url {
+    if url.query_pairs().any(|(k, _)| k == "w") {
+        return url.clone();
+    }
     let mut u = url.clone();
-    let q = u.query().map(|s| s.to_string()).unwrap_or_default();
-    let sep = if q.is_empty() { "?" } else { "&" };
-    let _ = u.set_query(Some(format!("{}w={}", sep, w).as_str()));
+    u.query_pairs_mut().append_pair("w", &w.to_string());
     u
 }
 
-/// 缩略图 URL：带 ?w= 的小图地址（上游不支持时上层会自动回退原图）
-fn small_of(url: &Url) -> Option<Url> {
-    let small = with_width(url, 480);
+/// 缩略图 URL：带 `w=` 的小图地址（上游不支持时上层会自动回退原图）
+fn small_of(url: &Url, w: u32) -> Option<Url> {
+    let width = if w >= 120 { w.min(960) } else { 480 };
+    let small = with_width(url, width);
     if small.as_str() == url.as_str() {
         None
     } else {
@@ -420,7 +422,7 @@ pub async fn serve(req: Request<Vec<u8>>) -> Response<Vec<u8>> {
     let (target_eff, referer_eff) = if w > 0 {
         let u = Url::parse(&target).ok();
         if let Some(u) = u {
-            if let Some(small) = small_of(&u) {
+            if let Some(small) = small_of(&u, w) {
                 (small.to_string(), referer.clone())
             } else {
                 (target.clone(), referer.clone())
@@ -586,5 +588,23 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers().get("Content-Type").unwrap(), "image/svg+xml");
         assert!(String::from_utf8_lossy(r.body()).contains("三体"));
+    }
+
+    /// P1-1 回归：with_width 必须保留原有签名查询串，且绝不生成 `??w=` 或 `?&w=`
+    #[test]
+    fn with_width_preserves_existing_query_and_avoids_malformed_separators() {
+        let plain = Url::parse("https://img3.doubanio.com/view/photo/p123.jpg").unwrap();
+        let w1 = with_width(&plain, 480);
+        assert_eq!(w1.as_str(), "https://img3.doubanio.com/view/photo/p123.jpg?w=480");
+        assert!(!w1.as_str().contains("??"));
+
+        let signed = Url::parse("https://img3.doubanio.com/p123.jpg?sign=abc123&expire=999").unwrap();
+        let w2 = with_width(&signed, 480);
+        assert_eq!(w2.as_str(), "https://img3.doubanio.com/p123.jpg?sign=abc123&expire=999&w=480");
+        assert!(!w2.as_str().contains("?&"));
+
+        let has_w = Url::parse("https://img3.doubanio.com/p123.jpg?w=600").unwrap();
+        assert!(small_of(&has_w, 480).is_none());
+        assert_eq!(small_of(&signed, 360).unwrap().as_str(), "https://img3.doubanio.com/p123.jpg?sign=abc123&expire=999&w=360");
     }
 }

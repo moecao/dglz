@@ -20,4 +20,16 @@
 | 2026-12-05 16:47 | P0-4 | `aa96629` | `state.rs` 用 `DebouncedPersister` 互斥协调状态机与 `io_lock` 替换无锁双原子变量，消除防抖写盘永久死锁竞态 | `state::cred_tests` 6/6 通过（含 8 线程压测），`cargo check` 0 warning |
 | 2026-12-05 16:48 | P0-5 | `a8e52d6` | 迁移 8,275B 完整 `douban_catalog.json` 至 `crates/core/assets/`，对比双壳 assets 仅余图标资源 | `douban::tests` 6/6 通过，`cargo check` 0 warning |
 | 2026-12-05 16:49 | P0-6 | `faf7bdc` | 全仓扫描字节切片，修复 `subtitle.rs` 小数位与 `magnet.rs` 年份 UTF-8 多字节切片 panic 风险并补中文/Emoji 边界单测 | `subtitle::tests` 2/2、`magnet::tests` 3/3 通过，`cargo check` 0 warning |
-| 2026-12-05 16:50 | P0-7 | pending | 抽离 `mini.css` 兼容 CSP、`openExternalMiniPlayer`/`loadMedia` 识别 `/hls-cache/` 与 `/authed/` 防 403、双壳补 `allow-set-always-on-top` 并同步双壳 UI | `cargo check` 0 warning、`node --check` 与 `mini-player.test.js` 通过 |
+| 2026-12-05 16:50 | P0-7 | `6207cff` | 抽离 `mini.css` 兼容 CSP、`openExternalMiniPlayer`/`loadMedia` 识别 `/hls-cache/` 与 `/authed/` 防 403、双壳补 `allow-set-always-on-top` 并同步双壳 UI | `cargo check` 0 warning、`node --check` 与 `mini-player.test.js` 通过 |
+
+### 阶段 1 小结（P0 全部清零，2026-12-05 16:50）
+- **基线 vs 现状**：
+  - `cargo check --workspace`：2 warnings → **0 warnings**
+  - `cargo test -p siyecao-core`：111 passed / 8 failed / 4 ignored（需手动加清单）→ **125 passed / 6 failed / 4 ignored**（原生直接运行，新增 14 项 P0 回归测试全绿，修复 `douban` 与 `update` 存量失败）
+  - 前端校验：`node --check` 全通过；Node 单测 1 passed / 1 failed → **2 passed / 1 failed**（新增 `mini-player.test.js`）
+- **已修问题**：`INIT-1`, `INIT-2`, `P0-1` ~ `P0-7`（全部 7 项 P0 已清零）
+- **剩余队列**：阶段 2（P1-1 ~ P1-7）、阶段 3（P2-1 ~ P2-5）、阶段 4（FEAT-1 ~ FEAT-8）、阶段 5（OPT-LOOP）
+
+| 时间 | 编号 | 提交哈希 | 改动摘要 | 验证结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| 2026-12-05 16:51 | P1-1 | pending | 修复 `cover.rs` `with_width` 覆盖原签名且拼出 `??w=`/`?&w=` 的缺陷，已有 `w` 参数不重复追加 | `cover::tests` 7/7 通过，`cargo check` 0 warning |
