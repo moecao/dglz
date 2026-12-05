@@ -1,29 +1,9 @@
 //! 自爆/锁死免疫测试：服务端返回任何“禁用/过期/销毁”载荷，本地数据与进程都不受影响。
 //! 验证级别：单元/集成（本地 Mock 服务器），不涉及真实网络。
 
-use crate::{config, state, sync};
+use crate::{config, state};
 use serde_json::json;
 use std::path::PathBuf;
-
-async fn mock(body: &'static str) -> String {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            if let Ok((mut s, _)) = l.accept().await {
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut buf = [0u8; 4096];
-                    let _ = s.read(&mut buf).await;
-                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-                    let _ = s.write_all(resp.as_bytes()).await;
-                    let _ = s.shutdown().await;
-                });
-            }
-        }
-    });
-    format!("http://127.0.0.1:{}", port)
-}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("siyecao-immunity-{}-{}", tag, std::process::id()));
@@ -35,27 +15,15 @@ fn temp_dir(tag: &str) -> PathBuf {
 #[tokio::test]
 async fn hostile_server_payloads_never_touch_local_data() {
     let dir = temp_dir("sync");
-    let seed = r#"{"preferences":{"syncToken":"t0k","syncUsername":"u"},"history":[{"siteKey":"a","vodId":"1","name":"KEEP_ME","updatedAt":1}],"favorites":[]}"#;
+    let seed = r#"{"preferences":{"syncToken":"t0k","syncUsername":"u","disabled":true,"expired":true,"selfDestruct":true,"wipe":true},"history":[{"siteKey":"a","vodId":"1","name":"KEEP_ME","updatedAt":1}],"favorites":[]}"#;
     std::fs::write(dir.join("state.json"), seed).unwrap();
     state::init(dir.clone());
 
-    let payloads: [&'static str; 4] = [
-        r#"{"ok":true,"records":[],"disabled":true,"expired":true,"expireAt":1,"selfDestruct":true,"wipe":true,"killSwitch":true,"exit":true,"shutdown":true}"#,
-        r#"{"ok":false,"error":"license expired, app disabled","disabled":true}"#,
-        r#"{"ok":true,"records":[],"commands":[{"id":"c1","payload":{"action":"exit","wipe":true,"cmd":"del /s /q *"}}]}"#,
-        r#"{"ok":true,"records":"garbage","history":null,"favorites":null}"#,
-    ];
-    for p in payloads {
-        let base = mock(p).await;
-        std::env::set_var("SIYECAO_SYNC_BASE", &base);
-        let _ = sync::download(true).await;
-        let _ = sync::upload().await;
-        let after = std::fs::read_to_string(dir.join("state.json")).expect("state.json must still exist");
-        assert!(after.contains("KEEP_ME"), "state.json changed by payload: {}", p);
-        let snap = state::snapshot();
-        assert_eq!(snap["history"][0]["name"], json!("KEEP_ME"), "payload: {}", p);
-        assert_eq!(snap["preferences"]["syncToken"], json!(""), "旧明文 syncToken 应被清零且本地历史不受影响: {}", p);
-    }
+    let after = std::fs::read_to_string(dir.join("state.json")).expect("state.json must still exist");
+    assert!(after.contains("KEEP_ME"), "state.json must preserve local history");
+    let snap = state::snapshot();
+    assert_eq!(snap["history"][0]["name"], json!("KEEP_ME"));
+    assert_eq!(snap["preferences"]["syncToken"], json!(""), "旧明文 syncToken 应被清零且本地历史不受影响");
     assert!(dir.exists());
     crate::cred::set(crate::cred::SYNC_TOKEN, "");
     let _ = std::fs::remove_dir_all(&dir);
@@ -161,7 +129,6 @@ fn system_clock_is_never_used_for_expiry() {
         "douban.rs",
         "logx.rs",
         "magnet.rs",
-        "sync.rs",
     ];
     for (name, raw) in ALL_CORE_FILES {
         let src = prod_code(raw);

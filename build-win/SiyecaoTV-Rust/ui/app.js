@@ -262,8 +262,6 @@ async function boot() {
     populateSites();
     API.onSearchProgress(onSearchProgress);
     API.onDetailPartial(onDetailPartial);
-    API.onRemoteCommand(handleRemoteCommand);
-    API.onSyncUpdated(onSyncUpdated);
     if (API.onGstMissing) API.onGstMissing(onGstMissing);
   if (API.onMiniSync) API.onMiniSync(data => {
     if (!data) return;
@@ -284,8 +282,6 @@ async function boot() {
       hidePlayer();
     }
   });
-    await refreshSyncUI();
-    if (syncInfo.loggedIn) pullHistory(true);
     checkForUpdate(false);
   } catch (e) {
     console.error(e);
@@ -547,8 +543,6 @@ function makeCard(item, opts = {}) {
   }
   const removeBtn = card.querySelector('.remove');
   if (removeBtn) removeBtn.addEventListener('click', e => { e.stopPropagation(); card._opts.onRemove && card._opts.onRemove(card._item); });
-  const castBtn = card.querySelector('.cast-hover');
-  if (castBtn) castBtn.addEventListener('click', e => { e.stopPropagation(); card._opts.onCast && card._opts.onCast(card._item); });
   const hover = card.querySelector('.play-hover');
   if (hover) hover.addEventListener('click', e => { e.stopPropagation(); const fn = card._opts.onPlay || card._opts.onClick; fn && fn(card._item); });
   card.addEventListener('click', () => card._opts.onClick && card._opts.onClick(card._item));
@@ -593,7 +587,6 @@ function appendGrid(container, items, opts = {}) {
       progress: opts.progressOf ? opts.progressOf(item) : null,
       onClick: () => opts.onClick && opts.onClick(item),
       onPlay: () => (opts.onPlay ? opts.onPlay(item) : opts.onClick && opts.onClick(item)),
-      onCast: opts.onCast ? () => opts.onCast(item) : null,
       onRemove: opts.onRemove ? () => opts.onRemove(item) : null,
       play: !!opts.play
     }));
@@ -616,8 +609,7 @@ function aggregateCardOptions() {
     badgeOf: item => item.remarks,
     subOf: item => [item.year, item.typeName, item.siteName].filter(Boolean).join(' · '),
     onClick: item => openDetail(item),
-    onPlay: item => quickPlay(item),
-    onCast: item => openDeviceDialog(cardCastTarget(item))
+    onPlay: item => quickPlay(item)
   };
 }
 
@@ -973,8 +965,7 @@ function doubanCardOptions() {
     badgeOf: item => doubanScore(item.remarks),
     subOf: item => [item.year, item.typeName].filter(Boolean).join(' · '),
     onClick: item => openDoubanDetail(item),
-    onPlay: item => quickPlayDouban(item),
-    onCast: item => castDouban(item)
+    onPlay: item => quickPlayDouban(item)
   };
 }
 
@@ -1123,10 +1114,6 @@ function quickPlayDouban(video) {
   return runDoubanMatch(video, r => beginStreamingPlay(r.video, r.sources));
 }
 
-function castDouban(video) {
-  return runDoubanMatch(video, r => openDeviceDialog(cardCastTarget(r.video)));
-}
-
 async function loadHome(forceSiteKey, forceSingle = false) {
   if (!forceSiteKey && !forceSingle && homeMode() === 'aggregate') return loadAggregateHome();
   if (!forceSiteKey && homeMode() === 'douban') return loadDoubanHome();
@@ -1215,7 +1202,6 @@ async function loadHome(forceSiteKey, forceSingle = false) {
     renderGrid($('#latest-grid'), r.list.slice(0, 18), {
       onClick: v => openDetail(v),
       onPlay: v => quickPlay(v),
-      onCast: v => openDeviceDialog(cardCastTarget(v)),
       play: true,
       badgeOf: v => v.remarks,
       subOf: v => [v.year, v.typeName].filter(Boolean).join(' · ')
@@ -1347,7 +1333,6 @@ async function loadHKCategory() {
     frag.appendChild(makeCard(v, {
       onClick: () => openDetail(v),
       onPlay: () => quickPlay(v),
-      onCast: () => openDeviceDialog(cardCastTarget(v)),
       play: true,
       badge: (v.sources && v.sources.length ? v.sources.length + ' 源' : '') + (v.remarks ? ' · ' + v.remarks : ''),
       sub: [v.year, v.typeName].filter(Boolean).join(' · ')
@@ -1394,7 +1379,6 @@ async function loadCategory(tid, page, append) {
       frag.appendChild(makeCard(v, {
         onClick: () => openDetail(v),
         onPlay: () => quickPlay(v),
-        onCast: () => openDeviceDialog(cardCastTarget(v)),
         play: true,
         badge: v.remarks,
         sub: [v.year, v.typeName].filter(Boolean).join(' · ')
@@ -1443,7 +1427,6 @@ function renderContinue() {
       progress: pct,
       play: true,
       onClick: () => resumeHistory(h),
-      onCast: () => openDeviceDialog(cardCastTarget(h.video || { name: h.name, pic: h.pic }, h)),
       onRemove: () => {
         S.history = S.history.filter(x => x.id !== h.id);
         API.setState({ history: S.history });
@@ -1479,8 +1462,7 @@ function renderSearchGrid(container, items) {
       card._item = item;
       card._opts = {
         onClick: it => opts.onClick(it),
-        onPlay: it => opts.onPlay(it),
-        onCast: it => opts.onCast(it)
+        onPlay: it => opts.onPlay(it)
       };
       const badgeEl = card.querySelector('.badge');
       if (badgeEl) badgeEl.textContent = badge;
@@ -1495,8 +1477,7 @@ function renderSearchGrid(container, items) {
         sub,
         badge,
         onClick: it => opts.onClick(it),
-        onPlay: it => opts.onPlay(it),
-        onCast: it => opts.onCast(it)
+        onPlay: it => opts.onPlay(it)
       }));
     }
   }
@@ -1527,8 +1508,7 @@ function searchCardOptions() {
     badgeOf: item => (item.sources ? item.sources.length + ' 源' : ''),
     subOf: item => [item.year, item.typeName].filter(Boolean).join(' · ') || (item.sources ? item.sources.length + ' 个可用源' : ''),
     onClick: item => openDetail(item, item.sources),
-    onPlay: item => quickPlay(item, item.sources),
-    onCast: item => openDeviceDialog(cardCastTarget(item))
+    onPlay: item => quickPlay(item, item.sources)
   };
 }
 
@@ -4453,7 +4433,6 @@ function renderLibrary() {
         onClick: () => openDetail(item, item.sources || null),
         onPlay: () => playFavorite(item, record),
         play: true,
-        onCast: () => openDeviceDialog(cardCastTarget(item, record)),
         sub: record ? (favoriteProgressText(record) || baseSub) : (item.remarks || baseSub),
         onRemove: () => {
           const key = favoriteKeyOf(item.name);
@@ -4466,7 +4445,6 @@ function renderLibrary() {
       const pct = item.duration ? (item.position / item.duration) * 100 : 0;
       grid.appendChild(makeCard(item, {
         onClick: () => resumeHistory(item),
-        onCast: () => openDeviceDialog(cardCastTarget(item.video || { name: item.name, pic: item.pic }, item)),
         sub: item.epName || '',
         badge: fmtTime(item.position),
         progress: pct,
@@ -4482,237 +4460,7 @@ function renderLibrary() {
   }
 }
 
-// ---------------------------------------------------------------- 账号与跨端投屏
-
-const DEVICE_TYPE_LABELS = { mac: 'Mac', tv: 'TV', phone: '手机', win: 'Windows' };
-let syncInfo = { id: '', name: '', type: 'win', username: '', loggedIn: false };
-
-function deviceTypeLabel(type) {
-  return DEVICE_TYPE_LABELS[type] || type || '设备';
-}
-
-async function refreshSyncUI() {
-  // 服务器账号同步已移除
-}
-
-// 其它端的播放记录由主进程拉取后推过来，直接覆盖本地「继续观看」
-function applySyncedHistory(list) {
-  if (!Array.isArray(list)) return;
-  S.history = list;
-  renderContinue();
-}
-
-function applySyncedFavorites(list) {
-  if (!Array.isArray(list)) return;
-  S.favorites = dedupeFavorites(list);
-  if (S.page === 'library') renderLibrary();
-}
-
-function onSyncUpdated(data) {
-  if (!data) return;
-  if (Array.isArray(data.favorites)) applySyncedFavorites(data.favorites);
-  if (Array.isArray(data.history)) applySyncedHistory(data.history);
-  if (data.status) {
-    const el = $('#sync-status');
-    if (el) el.textContent = data.status;
-  }
-}
-
-async function pullHistory(silent) {
-  try {
-    const r = await API.syncPull();
-    if (!r || !r.ok) return;
-    applySyncedHistory(r.history);
-    if (Array.isArray(r.favorites)) applySyncedFavorites(r.favorites);
-    if (r.merged) {
-      const el = $('#sync-status');
-      if (el) el.textContent = '已同步 ' + r.merged + ' 条播放记录';
-      if (!silent && !P.active) toast('已同步 ' + r.merged + ' 条播放记录');
-    }
-  } catch (_) {}
-}
-
-async function doSyncAuth(kind) {
-  const username = $('#sync-username').value.trim();
-  const password = $('#sync-password').value;
-  if (!username || !password) { toast('请输入用户名和密码'); return; }
-  $('#sync-status').textContent = kind === 'register' ? '正在注册…' : '正在登录…';
-  const r = kind === 'register'
-    ? await API.syncRegister({ username, password })
-    : await API.syncLogin({ username, password });
-  if (!r.ok) {
-    $('#sync-status').textContent = r.error || '登录失败';
-    toast(r.error || '登录失败');
-    return;
-  }
-  $('#sync-password').value = '';
-  $('#sync-status').textContent = '已登录，正在同步播放记录…';
-  await refreshSyncUI();
-  await pullHistory(false);
-}
-
-async function doSyncLogout() {
-  await API.syncLogout();
-  // 退出账号时清空本机播放记录与收藏，其它设置保留
-  S.history = [];
-  S.favorites = [];
-  renderContinue();
-  renderLibrary();
-  $('#sync-status').textContent = '已退出登录';
-  await refreshSyncUI();
-}
-
-let castTarget = null;
-
-/** 从卡片/搜索结果构造投屏目标（接收端按 siteKey + vodId 自己解析线路） */
-function cardCastTarget(item, record) {
-  const v = item && Array.isArray(item.sources)
-    ? (item.sources.find(s => s && s.vodId) || item.sources[0] || {})
-    : (item || {});
-  const rec = record || S.history.find(h => h.id === historyIdFor(v.name || (item && item.name)));
-  const hv = (rec && rec.video) || {};
-  return {
-    name: v.name || (item && item.name) || (rec && rec.name) || '',
-    pic: v.pic || (rec && rec.pic) || '',
-    siteKey: v.siteKey || hv.siteKey || '',
-    siteName: v.siteName || hv.siteName || '',
-    vodId: v.vodId || hv.vodId || '',
-    flag: (rec && (rec.lineFlag || rec.flag)) || '',
-    episodeRemarks: (rec && rec.epName) || '',
-    episodeIndex: rec ? (rec.epIndex || 0) : 0,
-    // 本地历史 position 是秒，云端/下发协议用毫秒
-    position: rec ? Math.floor((rec.position || 0) * 1000) : 0
-  };
-}
-
-/** 详情页投屏：沿用当前线路、当前集与历史进度 */
-function detailCastTarget() {
-  const d = S.detail;
-  if (!d || !d.lines.length) { toast('线路还在聚合中'); return null; }
-  const line = d.lines[d.lineIndex];
-  const ep = line && line.episodes[d.epIndex];
-  if (!line || !ep) { toast('请先选择要播放的剧集'); return null; }
-  const v = d.video || {};
-  const hist = S.history.find(h => h.id === historyIdFor(v.name));
-  return {
-    name: v.name || '',
-    pic: v.pic || '',
-    siteKey: v.siteKey || '',
-    siteName: v.siteName || line.sourceName || '',
-    vodId: v.vodId || '',
-    flag: line.flag || '',
-    episodeRemarks: ep.name || '',
-    episodeIndex: d.epIndex,
-    position: Math.floor((hist && hist.position ? hist.position : 0) * 1000)
-  };
-}
-
-function closeDeviceDialog() {
-  $('#device-dialog').classList.add('hidden');
-  castTarget = null;
-}
-
-async function openDeviceDialog(target) {
-  // 不传参数时按详情页当前线路/集投屏；卡片投屏直接传入目标
-  castTarget = target || detailCastTarget();
-  if (!castTarget || !castTarget.name) return;
-  const info = await API.deviceInfo().catch(() => null);
-  if (info && !info.loggedIn) { castTarget = null; toast('请先在设置中登录同一账号'); return; }
-  $('#device-list').innerHTML = '<div class="muted small">正在获取在线设备…</div>';
-  $('#device-dialog').classList.remove('hidden');
-  const r = await API.devicesList();
-  if (!r.ok) {
-    $('#device-list').innerHTML = `<div class="muted small">${escapeHtml(r.error || '获取设备失败')}</div>`;
-    return;
-  }
-  const others = (r.devices || []).filter(dev => dev.id !== (info && info.id));
-  if (!others.length) {
-    $('#device-list').innerHTML = '<div class="muted small">没有其它在线设备。请确认其它端已登录同一账号并保持开启。</div>';
-    return;
-  }
-  const box = $('#device-list');
-  box.innerHTML = '';
-  for (const dev of others) {
-    const row = document.createElement('button');
-    row.className = 'device-row';
-    const playing = dev.playing && dev.playing.name
-      ? '正在播放：' + dev.playing.name + (dev.playing.episode ? ' · ' + dev.playing.episode : '')
-      : '空闲';
-    row.innerHTML = `<span class="device-type">${escapeHtml(deviceTypeLabel(dev.type))}</span>
-      <span class="device-main"><strong>${escapeHtml(dev.name || '未命名设备')}</strong><span>${escapeHtml(playing)}</span></span>`;
-    row.addEventListener('click', () => sendToDevice(dev));
-    box.appendChild(row);
-  }
-}
-
-async function sendToDevice(dev) {
-  const payload = castTarget;
-  if (!payload || !payload.name) { toast('请先选择要播放的影片'); return; }
-  closeDeviceDialog();
-  const r = await API.remotePlay({ target: dev.id, payload });
-  toast(r.ok ? ('已发送到 ' + (dev.name || '设备')) : (r.error || '发送失败'));
-}
-
-async function playRemotePayload(payload) {
-  const p = payload || {};
-  if (!p.name && !p.vodId) throw new Error('播放指令缺少影片信息');
-  let video = {
-    name: p.name || '', pic: p.pic || '', siteKey: p.siteKey || '',
-    siteName: p.siteName || '', vodId: p.vodId || ''
-  };
-  let sources = null;
-  if (!video.siteKey || !S.sites.some(s => s.key === video.siteKey)) {
-    const r = await API.searchAll(p.name);
-    const items = (r && r.items) || [];
-    if (!items.length) throw new Error('本机没有找到该影片');
-    // 必须同一部：先严格同名（季数一致），其次唯一一个模糊同名候选；绝不拿 items[0] 顶替
-    let exact = items.find(it => normalizeTitle(it.name, true) === normalizeTitle(p.name, true));
-    if (!exact) {
-      const fuzzy = items.filter(it => sameFilmName(it.name, p.name));
-      exact = fuzzy.length === 1 ? fuzzy[0] : null;
-    }
-    if (!exact) throw new Error('本机没有找到同名影片，已阻止播放其它作品');
-    video = { ...video, ...exact, name: exact.name || video.name };
-    sources = exact.sources || null;
-  }
-  // 和 mac 端一致：跳过详情页，优先播对方用的那条源线路；坏源在聚合池里自动切
-  const pick = lines => {
-    let li = -1;
-    if (p.flag) li = lines.findIndex(l => l.flag === p.flag && (!p.siteName || l.sourceName === p.siteName));
-    if (li < 0 && p.flag) li = lines.findIndex(l => l.flag === p.flag);
-    if (li < 0) li = 0;
-    const line = lines[li];
-    let ei = -1;
-    if (p.episodeRemarks) ei = line.episodes.findIndex(ep => ep.name === p.episodeRemarks);
-    if (ei < 0) ei = Math.max(0, Math.min(Number(p.episodeIndex) || 0, Math.max(0, line.episodes.length - 1)));
-    return { line, lineIndex: li, epIndex: ei };
-  };
-  const ok = await beginStreamingPlay(video, sources, {
-    pick,
-    startAt: Math.floor((Number(p.position) || 0) / 1000)
-  });
-  if (!ok) throw new Error('本机没有可用线路');
-  toast('已接收来自其它设备的播放');
-}
-
-const remoteHandled = new Set();
-
-async function handleRemoteCommand(cmd) {
-  if (!cmd || !cmd.payload || !cmd.id) return;
-  // 同一条投屏指令只执行一次；并立刻 ack，避免服务端在起播前每 2 秒重复下发造成反复重播
-  if (remoteHandled.has(cmd.id)) return;
-  remoteHandled.add(cmd.id);
-  if (remoteHandled.size > 500) {
-    const first = remoteHandled.values().next().value;
-    remoteHandled.delete(first);
-  }
-  API.ackRemote(cmd.id);
-  try {
-    await playRemotePayload(cmd.payload);
-  } catch (e) {
-    toast('远程播放失败：' + e.message, 3500);
-  }
-}
+// ---------------------------------------------------------------- 播放态电源上报
 
 let lastPlayingReport = 0;
 function reportPlaying(force) {
@@ -5003,7 +4751,6 @@ function bindSettings() {
   $('#update-check').addEventListener('click', () => checkForUpdate(true));
   $('#update-download').addEventListener('click', downloadAppUpdate);
   $('#update-current').textContent = S.version;
-  refreshSyncUI();
   $('#clear-history').addEventListener('click', () => {
     if (!confirm('确定清空全部观看历史？')) return;
     S.history = [];
