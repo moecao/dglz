@@ -254,6 +254,10 @@
               <input id="set-preload-covers" type="checkbox" class="switch" checked />
             </label>
             <label class="switch-row">
+              <span>播放时自动预取下一集（播放过半后台预热首段）</span>
+              <input id="set-prefetch-accel" type="checkbox" class="switch" />
+            </label>
+            <label class="switch-row">
               <span>过滤成人站点与特定聚合分类（关闭则展示成人站点与全部聚合分类）</span>
               <input id="set-adult-filter" type="checkbox" class="switch" />
             </label>
@@ -417,27 +421,6 @@
             <div class="btn-row" style="margin-top:10px">
               <button id="settings-clear-cache" class="btn primary">一键清除视频缓存</button>
               <button id="settings-refresh-cache" class="btn ghost">刷新</button>
-            </div>
-          </div>
-
-          <div class="settings-card">
-            <h3>预加速与封面预合</h3>
-            <p class="muted small">开启后：首页/分类/搜索等页面在可见时即后台预取下一页、预匹配封面缓存；点击影片时同步预聚合网盘。影响流畅度，开关按自己需求选择。</p>
-            <div class="settings-cache-list">
-              <div class="settings-cache-row">
-                <div class="settings-cache-info">
-                  <b>预加速（后台预取下一页并预聚合网盘）</b>
-                  <span id="settings-prefetch-state" class="muted small">未开启</span>
-                </div>
-                <input type="checkbox" id="settings-prefetch-toggle" class="switch" />
-              </div>
-              <div class="settings-cache-row">
-                <div class="settings-cache-info">
-                  <b>封面预合（封面进本地缓存秒开）</b>
-                  <span id="settings-cover-warm-state" class="muted small">未开启</span>
-                </div>
-                <input type="checkbox" id="settings-cover-warm-toggle" class="switch" />
-              </div>
             </div>
           </div>
 

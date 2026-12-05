@@ -24,4 +24,14 @@ for (const fname of ['index.html', 'mini.html', 'app.js', 'mini.js']) {
 assert(!appJs.includes('S.aggregateSections'), '应使用 S.aggregateClasses 而非 S.aggregateSections');
 assert(!appJs.includes("'ep-btn'"), '磁力选集按钮应使用 .ep 类名');
 
+// P2-2: 合并重复预加速卡片，4 个预热开关与 #player-magnet-hot 均接入真实逻辑
+const indexHtml = fs.readFileSync(path.join(uiDir, 'index.html'), 'utf8');
+assert(!indexHtml.includes('settings-prefetch-toggle'), '不应保留重复的第二张预加速卡片');
+assert(indexHtml.includes('id="set-prefetch-accel"'), '应将播放预取下一集开关合并入唯一预加速卡片');
+assert(appJs.includes('S.prefs.preloadHome === false'), 'preloadHome 开关必须接入真实预热逻辑');
+assert(appJs.includes('S.prefs.preloadPan !== false'), 'preloadPan 开关必须接入真实预热逻辑');
+assert(appJs.includes('S.prefs.preloadActor !== false'), 'preloadActor 开关必须接入真实预热逻辑');
+assert(appJs.includes('S.prefs.prefetchAccel === true'), 'prefetchAccel 开关必须接入下一集预取逻辑');
+assert(appJs.includes("renderHotMagnetKeywords('#player-magnet-hot'"), '#player-magnet-hot 必须接入真实热搜词渲染');
+
 console.log('mini-player tests passed');

@@ -50,4 +50,5 @@
 
 | 时间 | 编号 | 提交哈希 | 改动摘要 | 验证结果 |
 | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-05 17:13 | P2-1 | pending | 彻底移除 `sync.rs` 云同步空转循环、`TOMBSTONES` 与 `sync:*`/`devices:*`/`remote:*`/`device:info` 死通道，成对清除前端 `shim.js`/`app.js`/`styles.css` 账号/投屏死代码与 `config::status`，同步双壳 UI | `sync::tests` 1/1、`immunity_tests` 5/5、前端 3/3 通过，`cargo check` 0 warning |
+| 2026-12-05 17:13 | P2-1 | `cc899f2` | 彻底移除 `sync.rs` 云同步空转循环、`TOMBSTONES` 与 `sync:*`/`devices:*`/`remote:*`/`device:info` 死通道，成对清除前端 `shim.js`/`app.js`/`styles.css` 账号/投屏死代码与 `config::status`，同步双壳 UI | `sync::tests` 1/1、`immunity_tests` 5/5、前端 3/3 通过，`cargo check` 0 warning |
+| 2026-12-05 17:14 | P2-2 | pending | 合并设置页重复预加速卡片，为 `preloadHome`/`preloadPan`/`preloadActor`/`prefetchAccel` 接入真实预热与下一集 HLS 预取逻辑，为 `#player-magnet-hot` 接入热搜词渲染并补回归断言，同步双壳 UI | `node --check` 双壳通过，前端 3/3 单测通过 |

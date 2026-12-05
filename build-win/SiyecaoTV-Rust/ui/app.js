@@ -260,6 +260,10 @@ async function boot() {
     await refreshConfig(false);
     await loadHome();
     populateSites();
+    // 按开关后台预热网盘首页数据（不阻塞首屏渲染）
+    if (S.prefs.preloadPan !== false && API.panHome) {
+      setTimeout(() => { API.panHome({ page: 1 }).catch(() => {}); }, 1200);
+    }
     API.onSearchProgress(onSearchProgress);
     API.onDetailPartial(onDetailPartial);
     if (API.onGstMissing) API.onGstMissing(onGstMissing);
@@ -551,7 +555,7 @@ function makeCard(item, opts = {}) {
     let timer = null;
     let done = false;
     card.addEventListener('pointerenter', () => {
-      if (done) return;
+      if (done || S.prefs.preloadHome === false) return;
       timer = setTimeout(() => {
         done = true;
         API.prefetchDetail({ video: item, sources: item.sources || null }).catch(() => {});
@@ -1681,7 +1685,7 @@ async function openDetail(video, sources) {
   if (S.prefs.preloadDetail !== false && video.name) {
     const cleanKw = String(video.name).replace(/[\[\(（【][^\]\)）】]*[\]\)）】]/g, '').trim();
     if (cleanKw) {
-      if (API.panSearch) API.panSearch({ keyword: cleanKw, provider: 'all' }).catch(() => {});
+      if (S.prefs.preloadPan !== false && API.panSearch) API.panSearch({ keyword: cleanKw, provider: 'all' }).catch(() => {});
       if (API.magnetSearch) API.magnetSearch({ keyword: cleanKw, enTitle: video.vodEn || video.enName || '', year: video.year || '' }).catch(() => {});
     }
   }
@@ -2412,6 +2416,17 @@ async function loadDetailActors(video, token) {
     }
     box.appendChild(frag);
     box.classList.remove('hidden');
+    if (S.prefs.preloadActor !== false) {
+      const avatars = r.actors.map(a => a && a.avatar).filter(Boolean).slice(0, 12);
+      if (avatars.length && S.prefs.preloadCovers !== false && API.prewarmCovers) {
+        API.prewarmCovers(avatars).catch(() => {});
+      }
+      if (API.actorWorks) {
+        for (const a of r.actors.slice(0, 2)) {
+          if (a && a.name) API.actorWorks({ name: a.name, id: a.id || '' }).catch(() => {});
+        }
+      }
+    }
   } catch (_) {}
 }
 
@@ -2512,6 +2527,17 @@ async function loadDetailPhotos(video, token) {
     });
     box.appendChild(frag);
     box.classList.remove('hidden');
+    if (S.prefs.preloadActor !== false) {
+      const avatars = r.actors.map(a => a && a.avatar).filter(Boolean).slice(0, 12);
+      if (avatars.length && S.prefs.preloadCovers !== false && API.prewarmCovers) {
+        API.prewarmCovers(avatars).catch(() => {});
+      }
+      if (API.actorWorks) {
+        for (const a of r.actors.slice(0, 2)) {
+          if (a && a.name) API.actorWorks({ name: a.name, id: a.id || '' }).catch(() => {});
+        }
+      }
+    }
   } catch (_) {}
 }
 
@@ -3988,6 +4014,16 @@ function bindPlayerControls() {
     $('#time-total').textContent = fmtTime(d);
     if (d > 0) $('#seek').value = String(Math.round((v.currentTime / d) * 1000));
     renderSeekVisuals();
+    // 播放过半时按需预取下一集 HLS 索引（由本地代理自动预热首段分片）
+    if (S.prefs.prefetchAccel === true && !P.live && d > 60 && v.currentTime / d >= 0.65) {
+      const line = P.lines && P.lines[P.lineIndex];
+      const nextEp = line && line.episodes && line.episodes[P.epIndex + 1];
+      const prefKey = `${P.lineIndex}:${P.epIndex + 1}:${nextEp ? nextEp.url : ''}`;
+      if (nextEp && nextEp.url && P._prefetchedNextKey !== prefKey && /\.m3u8(\?|$)/i.test(nextEp.url)) {
+        P._prefetchedNextKey = prefKey;
+        fetch(proxyUrl(nextEp.url, line.referer || '')).catch(() => {});
+      }
+    }
   });
   $('#seek').addEventListener('input', () => {
     const d = Number(v.duration) || 0;
@@ -4084,6 +4120,10 @@ function bindPlayerControls() {
     if (willOpen) {
       const inp = $('#player-magnet-input');
       if (inp && !inp.value.trim()) inp.value = P.title || '';
+      renderHotMagnetKeywords('#player-magnet-hot', kw => {
+        if (inp) inp.value = kw;
+        searchPlayerMagnets(kw);
+      });
       if (P.magnets && P.magnets.length) renderPlayerMagnetList(P.magnets);
       else if (inp && inp.value.trim()) searchPlayerMagnets(inp.value.trim());
     }
@@ -4571,6 +4611,7 @@ function syncSettingsUI() {
   if ($('#set-preload-detail')) $('#set-preload-detail').checked = S.prefs.preloadDetail !== false;
   if ($('#set-preload-actor')) $('#set-preload-actor').checked = S.prefs.preloadActor !== false;
   if ($('#set-preload-covers')) $('#set-preload-covers').checked = S.prefs.preloadCovers !== false;
+  if ($('#set-prefetch-accel')) $('#set-prefetch-accel').checked = S.prefs.prefetchAccel === true;
   if ($('#set-adult-filter')) $('#set-adult-filter').checked = S.prefs.adultFilter === true;
 }
 
@@ -4580,7 +4621,8 @@ function bindPreloadSettings() {
     ['#set-preload-pan', 'preloadPan', '网盘聚合预加载'],
     ['#set-preload-detail', 'preloadDetail', '详情页预聚合网盘与剧照'],
     ['#set-preload-actor', 'preloadActor', '演员头像与作品预加载'],
-    ['#set-preload-covers', 'preloadCovers', '全局封面并发预缓存']
+    ['#set-preload-covers', 'preloadCovers', '全局封面并发预缓存'],
+    ['#set-prefetch-accel', 'prefetchAccel', '播放时自动预取下一集']
   ];
   for (const [sel, key, label] of map) {
     const el = $(sel);
@@ -6024,27 +6066,6 @@ function bindNav() {
   if (settingsClearBtn) settingsClearBtn.addEventListener('click', clearAllVideoCache);
   const settingsRefreshBtn = $('#settings-refresh-cache');
   if (settingsRefreshBtn) settingsRefreshBtn.addEventListener('click', refreshSettingsCache);
-  // 预加速 / 封面预合开关（item 6）：持久化到 preferences，全局生效
-  const prefetchToggle = $('#settings-prefetch-toggle');
-  if (prefetchToggle) {
-    prefetchToggle.checked = S.prefs.prefetchAccel === true;
-    $('#settings-prefetch-state').textContent = prefetchToggle.checked ? '已开启' : '未开启';
-    prefetchToggle.addEventListener('change', () => {
-      savePrefs({ prefetchAccel: prefetchToggle.checked });
-      $('#settings-prefetch-state').textContent = prefetchToggle.checked ? '已开启' : '未开启';
-      toast(prefetchToggle.checked ? '预加速已开启：可见即后台预取' : '预加速已关闭');
-    });
-  }
-  const coverWarmToggle = $('#settings-cover-warm-toggle');
-  if (coverWarmToggle) {
-    coverWarmToggle.checked = S.prefs.coverWarm === true;
-    $('#settings-cover-warm-state').textContent = coverWarmToggle.checked ? '已开启' : '未开启';
-    coverWarmToggle.addEventListener('change', () => {
-      savePrefs({ coverWarm: coverWarmToggle.checked });
-      $('#settings-cover-warm-state').textContent = coverWarmToggle.checked ? '已开启' : '未开启';
-      toast(coverWarmToggle.checked ? '封面预合已开启：封面秒开' : '封面预合已关闭');
-    });
-  }
   const pickCacheDirBtn = $('#settings-pick-cache-dir');
   if (pickCacheDirBtn) pickCacheDirBtn.addEventListener('click', async () => {
     if (!API.cachePickDir) return;
