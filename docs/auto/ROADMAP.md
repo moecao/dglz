@@ -47,7 +47,7 @@
 - [x] **FEAT-3**：夸克/UC 云播深度完善与阿里云盘可用登录方案（云播临时目录自动容量/生命周期清理、多层子目录递归与分页、修复子目录视频转存 `pdir_fid`、阿里云盘支持通过 WebView `localStorage`/扫码接口提取 `refresh_token`）
 - [x] **FEAT-4**：Android 原生能力真实现（`MainActivity.kt` + WebView 桥接真实屏幕常亮 `FLAG_KEEP_SCREEN_ON`、Android Keystore 加密存储凭据、APK 更新改走 `FileProvider` + `ACTION_VIEW` 系统安装器与 `REQUEST_INSTALL_PACKAGES`）
 - [x] **FEAT-5**：Android TV 遥控器全链路适配（`LEANBACK_LAUNCHER` 与非触屏声明、卡片/频道/按钮 `tabindex` 与高对比焦点框、方向键二维空间焦点导航、播放器遥控器按键控制）
-- [ ] **FEAT-6**：弹幕与字幕源升级（B 站 Web 搜索接入实时 WBI 签名防 `-412`、OpenSubtitles 切换可用接口并支持 `.gz`/`.zip` 压缩字幕流内存解压）
+- [x] **FEAT-6**：弹幕与字幕源升级（B 站 Web 搜索接入实时 WBI 签名防 `-412`、OpenSubtitles 切换可用接口并支持 `.gz`/`.zip` 压缩字幕流内存解压）
 - [ ] **FEAT-7**：TVBox 源治理与 JS 源支持（清理内置纯 Spider 不可用源、修复 `count == 0` 告警可达性、评估并按可行性接入轻量纯 Rust JS 引擎运行 `drpy`/JS 源）
 - [ ] **FEAT-8**：其余网盘云播扩展（按公开协议可行性依次推进阿里云盘、天翼云盘、115、百度、迅雷、PikPak、移动云盘的分享解析与直链云播，每家配备本地 Mock 集成测试）
 

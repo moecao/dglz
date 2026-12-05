@@ -4747,6 +4747,7 @@ dependencies = [
  "base64 0.22.1",
  "cbc",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "librqbit",
  "log",

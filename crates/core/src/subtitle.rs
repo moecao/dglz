@@ -263,6 +263,96 @@ async fn fetch_xunlei_subtitles(query: &str) -> Vec<(String, String, String)> {
     out
 }
 
+const MAX_SUBTITLE_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_limited<R: std::io::Read>(mut r: R, limit: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = r.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > limit {
+            return None;
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn is_subtitle_ext(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.ends_with(".srt") || low.ends_with(".ass") || low.ends_with(".ssa") || low.ends_with(".vtt")
+}
+
+fn subtitle_name_rank(name: &str) -> u8 {
+    let low = name.to_lowercase();
+    if low.contains("chs") || low.contains("简") || low.contains("zh-cn") || low.contains("sc") {
+        0
+    } else if low.contains("cht") || low.contains("繁") || low.contains("zh") || low.contains("chi") || low.contains("中") {
+        1
+    } else {
+        2
+    }
+}
+
+/// 内存解压 `.gz` / `.zip` 字幕流（带 4MB 解压上限防炸弹）；明文字幕原样返回
+pub(crate) fn extract_subtitle_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 2 {
+        return None;
+    }
+    // GZIP 魔数 1F 8B
+    if raw[0] == 0x1f && raw[1] == 0x8b {
+        let dec = flate2::read::GzDecoder::new(raw);
+        return read_limited(dec, MAX_SUBTITLE_BYTES);
+    }
+    // ZIP Local File Header 魔数 50 4B 03 04
+    if raw.len() >= 30 && &raw[..4] == b"PK\x03\x04" {
+        let mut pos = 0usize;
+        let mut best: Option<(u8, Vec<u8>)> = None;
+        while pos + 30 <= raw.len() && &raw[pos..pos + 4] == b"PK\x03\x04" {
+            let flags = u16::from_le_bytes([raw[pos + 6], raw[pos + 7]]);
+            let method = u16::from_le_bytes([raw[pos + 8], raw[pos + 9]]);
+            let comp_size = u32::from_le_bytes([raw[pos + 18], raw[pos + 19], raw[pos + 20], raw[pos + 21]]) as usize;
+            let name_len = u16::from_le_bytes([raw[pos + 26], raw[pos + 27]]) as usize;
+            let extra_len = u16::from_le_bytes([raw[pos + 28], raw[pos + 29]]) as usize;
+            let name_start = pos + 30;
+            let data_start = name_start.saturating_add(name_len).saturating_add(extra_len);
+            if data_start > raw.len() {
+                break;
+            }
+            let name = String::from_utf8_lossy(&raw[name_start..name_start + name_len]).into_owned();
+            // data descriptor (bit 3) 且 comp_size == 0 时无法靠 local header 切边界，直接尝试对剩余流做 deflate
+            let data_end = if (flags & 0x08) != 0 && comp_size == 0 {
+                raw.len()
+            } else {
+                data_start.saturating_add(comp_size).min(raw.len())
+            };
+            let payload = &raw[data_start..data_end];
+            if is_subtitle_ext(&name) {
+                let decoded = match method {
+                    0 => (payload.len() <= MAX_SUBTITLE_BYTES && !payload.is_empty()).then(|| payload.to_vec()),
+                    8 => read_limited(flate2::read::DeflateDecoder::new(payload), MAX_SUBTITLE_BYTES),
+                    _ => None,
+                };
+                if let Some(buf) = decoded {
+                    let rank = subtitle_name_rank(&name);
+                    if best.as_ref().map(|(r, _)| rank < *r).unwrap_or(true) {
+                        best = Some((rank, buf));
+                    }
+                }
+            }
+            if data_end <= pos || ((flags & 0x08) != 0 && comp_size == 0) {
+                break;
+            }
+            pos = data_end;
+        }
+        return best.map(|(_, b)| b);
+    }
+    (raw.len() <= MAX_SUBTITLE_BYTES).then(|| raw.to_vec())
+}
+
 async fn fetch_opensubtitles_chinese(query: &str) -> Vec<(String, String, String)> {
     let enc: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
     let url = format!(
@@ -270,7 +360,10 @@ async fn fetch_opensubtitles_chinese(query: &str) -> Vec<(String, String, String
         enc
     );
     let opts = http::Opts {
-        headers: vec![("X-User-Agent".into(), "TemporaryUserAgent".into())],
+        headers: vec![
+            ("User-Agent".into(), "SiyecaoTV v6.4.0".into()),
+            ("X-User-Agent".into(), "SiyecaoTV v6.4.0".into()),
+        ],
         timeout_secs: 6,
         ..Default::default()
     };
@@ -278,14 +371,26 @@ async fn fetch_opensubtitles_chinese(query: &str) -> Vec<(String, String, String
     let Some(arr) = v.as_array() else { return vec![]; };
     let mut out = Vec::new();
     for it in arr.iter().take(10) {
-        let file_id = it["IDSubtitleFile"].as_str().unwrap_or("").trim();
         let fmt = it["SubFormat"].as_str().unwrap_or("").to_lowercase();
-        if file_id.is_empty() || !matches!(fmt.as_str(), "srt" | "ass" | "ssa" | "vtt") {
+        if !matches!(fmt.as_str(), "srt" | "ass" | "ssa" | "vtt") {
             continue;
         }
         let name = it["SubFileName"].as_str().unwrap_or("OpenSubtitles 中文字幕").to_string();
-        let dl = format!("https://dl.opensubtitles.org/en/download/subencoding-utf8/file/{}", file_id);
-        out.push((name, dl, "OpenSubtitles".to_string()));
+        let dl = it["SubDownloadLink"]
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .or_else(|| {
+                let file_id = it["IDSubtitleFile"].as_str().unwrap_or("").trim();
+                if file_id.is_empty() {
+                    None
+                } else {
+                    Some(format!("https://dl.opensubtitles.org/en/download/subencoding-utf8/file/{}", file_id))
+                }
+            });
+        if let Some(dl_url) = dl {
+            out.push((name, dl_url, "OpenSubtitles".to_string()));
+        }
     }
     out
 }
@@ -305,10 +410,11 @@ async fn download_and_register_vtt(name: &str, url: &str, source: &str) -> Optio
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
+    if bytes.is_empty() || bytes.len() > MAX_SUBTITLE_BYTES {
         return None;
     }
-    let vtt = to_vtt(&bytes)?;
+    let plain = extract_subtitle_bytes(&bytes)?;
+    let vtt = to_vtt(&plain)?;
     let vtt_url = proxy::register_subtitle(vtt);
     if vtt_url.is_empty() {
         return None;
@@ -395,5 +501,39 @@ mod tests {
         assert!(vtt.contains("00:00:01.200 --> 00:00:03.500"));
         assert!(vtt.contains("你好世界🎬"));
         assert!(!vtt.contains("坏行"));
+    }
+
+    #[test]
+    fn extract_subtitle_bytes_handles_gzip_and_zip() {
+        use std::io::Write;
+        let srt = "1\n00:00:01,000 --> 00:00:03,000\n中文字幕测试\n";
+        // GZIP 压缩往返
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(srt.as_bytes()).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let dec_gz = extract_subtitle_bytes(&gz_bytes).expect("gzip 解压成功");
+        assert!(to_vtt(&dec_gz).unwrap().contains("中文字幕测试"));
+
+        // ZIP (Deflate) 压缩往返
+        let mut def = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        def.write_all(srt.as_bytes()).unwrap();
+        let comp = def.finish().unwrap();
+        let fname = b"movie.chs.srt";
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version
+        zip.extend_from_slice(&0u16.to_le_bytes());  // flags
+        zip.extend_from_slice(&8u16.to_le_bytes());  // deflate
+        zip.extend_from_slice(&0u16.to_le_bytes());  // time
+        zip.extend_from_slice(&0u16.to_le_bytes());  // date
+        zip.extend_from_slice(&0u32.to_le_bytes());  // crc
+        zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(srt.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());  // extra len
+        zip.extend_from_slice(fname);
+        zip.extend_from_slice(&comp);
+        let dec_zip = extract_subtitle_bytes(&zip).expect("zip 解压成功");
+        assert!(to_vtt(&dec_zip).unwrap().contains("中文字幕测试"));
     }
 }

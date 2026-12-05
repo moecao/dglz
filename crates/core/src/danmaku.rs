@@ -167,10 +167,160 @@ async fn pick_cid_by_page(bvid: &str, target_ep: i64, title_match: bool) -> Opti
     pages[0]["cid"].as_i64()
 }
 
+const WBI_MIXIN_TAB: [usize; 32] = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+];
+
+static WBI_KEY_CACHE: Lazy<parking_lot::Mutex<Option<(std::time::Instant, String)>>> =
+    Lazy::new(|| parking_lot::Mutex::new(None));
+
+/// 标准 RFC 1321 MD5（纯 Rust，零外部依赖，用于 B 站 WBI `w_rid` 签名）
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
+        (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            let x = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(x.rotate_left(S[i]));
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for w in [a0, b0, c0, d0] {
+        for byte in w.to_le_bytes() {
+            out.push_str(&format!("{:02x}", byte));
+        }
+    }
+    out
+}
+
+fn wbi_stem(url: &str) -> &str {
+    let fname = url.rsplit('/').next().unwrap_or("");
+    fname.split('.').next().unwrap_or("")
+}
+
+pub(crate) fn wbi_mixin_key(img_url: &str, sub_url: &str) -> String {
+    let raw: Vec<char> = format!("{}{}", wbi_stem(img_url), wbi_stem(sub_url)).chars().collect();
+    WBI_MIXIN_TAB
+        .iter()
+        .filter_map(|&idx| raw.get(idx).copied())
+        .collect()
+}
+
+pub(crate) fn sign_wbi_query(params: &[(&str, &str)], mixin_key: &str, wts: u64) -> String {
+    let mut pairs: Vec<(String, String)> = params
+        .iter()
+        .map(|(k, v)| {
+            let filtered: String = v.chars().filter(|c| !matches!(c, '!' | '\'' | '(' | ')' | '*')).collect();
+            ((*k).to_string(), filtered)
+        })
+        .collect();
+    pairs.push(("wts".to_string(), wts.to_string()));
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let query = pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", crate::parse::encode_component(k), crate::parse::encode_component(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let w_rid = md5_hex(format!("{}{}", query, mixin_key).as_bytes());
+    format!("{}&w_rid={}", query, w_rid)
+}
+
+async fn get_wbi_mixin_key() -> Option<String> {
+    if let Some((at, key)) = WBI_KEY_CACHE.lock().as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(7200) && !key.is_empty() {
+            return Some(key.clone());
+        }
+    }
+    let nav = http::fetch_json("https://api.bilibili.com/x/web-interface/nav", &headers()).await.ok()?;
+    let img = nav["data"]["wbi_img"]["img_url"].as_str()?;
+    let sub = nav["data"]["wbi_img"]["sub_url"].as_str()?;
+    let key = wbi_mixin_key(img, sub);
+    if key.len() < 16 {
+        return None;
+    }
+    *WBI_KEY_CACHE.lock() = Some((std::time::Instant::now(), key.clone()));
+    Some(key)
+}
+
+async fn bili_search_type(search_type: &str, keyword: &str) -> Vec<Value> {
+    let opts = headers();
+    if let Some(mixin) = get_wbi_mixin_key().await {
+        let wts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let qs = sign_wbi_query(&[("search_type", search_type), ("keyword", keyword)], &mixin, wts);
+        let wbi_url = format!("https://api.bilibili.com/x/web-interface/wbi/search/type?{}", qs);
+        if let Ok(v) = http::fetch_json(&wbi_url, &opts).await {
+            let list = results(&v);
+            if !list.is_empty() {
+                return list;
+            }
+        }
+    }
+    let fallback_url = format!(
+        "https://api.bilibili.com/x/web-interface/search/type?search_type={}&keyword={}",
+        search_type,
+        crate::parse::encode_component(keyword)
+    );
+    http::fetch_json(&fallback_url, &opts)
+        .await
+        .map(|v| results(&v))
+        .unwrap_or_default()
+}
+
 async fn ugc_cid(title: &str, target_ep: i64) -> Option<i64> {
     let keyword = if target_ep > 0 { format!("{} 第{}集", title, target_ep) } else { title.to_string() };
-    let url = format!("https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword={}", crate::parse::encode_component(&keyword));
-    let list = results(&http::fetch_json(&url, &headers()).await.ok()?);
+    let list = bili_search_type("video", &keyword).await;
     let target = names::normalize_name(title, false);
     // (bvid, score, ep)
     let mut cands: Vec<(String, i64, i64)> = Vec::new();
@@ -215,8 +365,7 @@ async fn ugc_cid(title: &str, target_ep: i64) -> Option<i64> {
 }
 
 async fn bangumi_cid(title: &str, target_ep: i64) -> Option<i64> {
-    let url = format!("https://api.bilibili.com/x/web-interface/search/type?search_type=media_bangumi&keyword={}", crate::parse::encode_component(title));
-    let list = results(&http::fetch_json(&url, &headers()).await.ok()?);
+    let list = bili_search_type("media_bangumi", title).await;
     let target = names::normalize_name(title, false);
     let season = list.iter().find_map(|i| {
         let n = names::normalize_name(&strip_html(i["title"].as_str().unwrap_or("")), false);
@@ -321,5 +470,21 @@ mod tests {
         assert_eq!(c.len(), 1, "非有限 time 的弹幕应被丢弃");
         assert_eq!(c[0]["text"], "好");
         assert!(c[0]["time"].as_f64().unwrap().is_finite());
+    }
+
+    #[test]
+    fn md5_and_wbi_signing_match_spec() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(md5_hex(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
+
+        let mixin = wbi_mixin_key(
+            "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+            "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+        );
+        assert_eq!(mixin, "ea1db124af3c7062474693fa704f4ff8");
+        let signed = sign_wbi_query(&[("foo", "114"), ("bar", "514"), ("baz", "1919810")], &mixin, 1702204169);
+        assert!(signed.contains("bar=514&baz=1919810&foo=114&wts=1702204169&w_rid="));
+        assert_eq!(signed.split("w_rid=").nth(1).unwrap().len(), 32);
     }
 }
