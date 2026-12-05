@@ -823,7 +823,7 @@ async fn handle_hls_cache_playlist(
     if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
         return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
     }
-    if id.contains('/') || id.contains('\\') || id.contains("..") {
+    if crate::cache::safe_cache_id(&id).is_none() {
         return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap_or_default();
     }
     let Some(m3u8) = crate::cache::serve_hls_playlist(&id).await else {
@@ -849,7 +849,7 @@ async fn handle_hls_cache_seg(
     if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
         return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
     }
-    if id.contains('/') || id.contains('\\') || id.contains("..") {
+    if crate::cache::safe_cache_id(&id).is_none() {
         return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap_or_default();
     }
     match crate::cache::serve_hls_segment(&id, idx).await {
@@ -878,7 +878,8 @@ async fn handle_local_cache(
     if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
         return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
     }
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
+    // 只接受 `<安全ID>.<媒体扩展名>`：挡住 `..`、分隔符，以及 Windows 下会替换前缀的 `C:x` 盘符相对路径
+    if !crate::cache::safe_cache_file_name(&name) {
         return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap_or_default();
     }
     let media_dir = crate::state::cache_root_dir().join("media_cache");

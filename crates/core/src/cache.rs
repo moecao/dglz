@@ -80,7 +80,29 @@ fn scan_hls_dir_state(dir: &std::path::Path, total: usize) -> (Vec<bool>, u64, u
     (mask, done, bytes)
 }
 
+/// 缓存 ID 安全校验（来自前端 IPC / 本地代理路径参数，一律视为不可信输入）。
+/// 合法 ID 只由 ASCII 字母数字、`-`、`_` 组成，长度 1..=128：
+/// 天然排除 `..`、`/`、`\`、盘符 `C:`、UNC、NTFS ADS 与绝对路径，
+/// 保证 `cache_dir().join(id)` 永远落在缓存目录的直接子级。
+pub(crate) fn safe_cache_id(id: &str) -> Option<&str> {
+    if id.is_empty() || id.len() > 128 {
+        return None;
+    }
+    if id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// 本地缓存文件名校验：`<安全ID>.<受支持扩展名>`，供 `/local-cache/:name` 路由使用。
+pub(crate) fn safe_cache_file_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else { return false; };
+    safe_cache_id(stem).is_some() && matches!(ext, "ts" | "mp4" | "mkv" | "mov" | "m3u8")
+}
+
 fn load_or_init_hls_session(key: &str) -> Option<(Arc<HlsSession>, u64, u64)> {
+    safe_cache_id(key)?;
     if let Some(sess) = HLS_SESSIONS.lock().get(key).cloned() {
         let done = sess.cached_mask.lock().iter().filter(|b| **b).count() as u64;
         let bytes = JOBS.lock().get(key).map(|e| e.bytes).unwrap_or_else(|| dir_bytes(&sess.dir));
@@ -340,11 +362,15 @@ fn cache_dir() -> PathBuf {
     dir
 }
 
+/// 缓存 ID：URL 的 SHA256 前 16 字节。注意：历史上以 `{:064x}` 格式化 u128（前补 32 个 0，共 64 字符），
+/// 这只是“稳定标识符”而非摘要比对，改动格式会让用户磁盘上已有的缓存全部失联，因此刻意保持不变。
 fn key_of(url: &str) -> String {
     let mut h = Sha256::new();
     h.update(url.as_bytes());
     let digest = h.finalize();
-    format!("{:064x}", u128::from_be_bytes(digest[..16].try_into().unwrap()))
+    let mut first = [0u8; 16];
+    first.copy_from_slice(&digest[..16]);
+    format!("{:064x}", u128::from_be_bytes(first))
 }
 
 fn sv(v: &Value) -> String {
@@ -1147,14 +1173,40 @@ pub fn remove(args: &Value) -> Value {
     if id.is_empty() {
         return json!({ "ok": false, "error": "缺少缓存 ID" });
     }
+    if safe_cache_id(&id).is_none() {
+        log::warn!("[cache] 拒绝非法缓存 ID 删除请求（长度 {}）", id.len());
+        return json!({ "ok": false, "error": "非法的缓存 ID" });
+    }
     JOBS.lock().remove(&id);
     HLS_SESSIONS.lock().remove(&id);
-    let dir = cache_dir();
-    let _ = std::fs::remove_dir_all(dir.join(&id));
-    for ext in ["ts", "mp4", "mkv", "mov", "part", "meta.json", "segs.json"] {
-        let _ = std::fs::remove_file(dir.join(format!("{}.{}", id, ext)));
+    match remove_in(&cache_dir(), &id) {
+        Ok(()) => json!({ "ok": true }),
+        Err(e) => json!({ "ok": false, "error": e }),
     }
-    json!({ "ok": true })
+}
+
+/// 在 `base` 下删除某个缓存 ID 对应的分片目录与单文件。
+/// 双重防线：① ID 字符白名单；② canonicalize 后目标必须是 `base` 的直接子级（挡符号链接/联接点逃逸）。
+fn remove_in(base: &std::path::Path, id: &str) -> Result<(), String> {
+    let id = safe_cache_id(id).ok_or_else(|| "非法的缓存 ID".to_string())?;
+    let base_canon = std::fs::canonicalize(base).map_err(|e| format!("缓存目录不可用: {}", e))?;
+    let target = base.join(id);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            // 符号链接/联接点只删链接本身，绝不跟随删除其指向的目录
+            let _ = std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir(&target));
+        } else if meta.is_dir() {
+            let canon = std::fs::canonicalize(&target).map_err(|e| format!("解析缓存路径失败: {}", e))?;
+            if canon.parent() != Some(base_canon.as_path()) {
+                return Err("缓存路径越界，已拒绝删除".into());
+            }
+            std::fs::remove_dir_all(&canon).map_err(|e| format!("删除缓存目录失败: {}", e))?;
+        }
+    }
+    for ext in ["ts", "mp4", "mkv", "mov", "part", "meta.json", "segs.json"] {
+        let _ = std::fs::remove_file(base.join(format!("{}.{}", id, ext)));
+    }
+    Ok(())
 }
 
 fn normalize_cache_title(s: &str) -> String {
@@ -1211,6 +1263,7 @@ fn canonical_media_key(title: &str) -> String {
 }
 
 fn find_ready_file_for_id(id: &str) -> Option<(String, u64)> {
+    safe_cache_id(id)?;
     if hls_manifest_path(id).exists() {
         if let Some((sess, done, bytes)) = load_or_init_hls_session(id) {
             let total = sess.manifest.segs.len() as u64;
@@ -1369,6 +1422,9 @@ pub fn play_url(args: &Value) -> Value {
     let id = sv(&args["id"]).trim().to_string();
     if id.is_empty() {
         return json!({ "ok": false, "error": "缺少缓存 ID" });
+    }
+    if safe_cache_id(&id).is_none() {
+        return json!({ "ok": false, "error": "非法的缓存 ID" });
     }
     if hls_manifest_path(&id).exists() {
         if let Some(stream_url) = proxy::hls_cache_playlist_url(&id) {
@@ -1587,5 +1643,79 @@ pub async fn save(app: &tauri::AppHandle, args: &Value) -> Value {
             }
         }
         json!({ "ok": false, "error": "保存到本地目录失败" })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("siyecao-cache-test-{}-{}-{}", tag, std::process::id(), uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("media_cache")).unwrap();
+        d
+    }
+
+    #[test]
+    fn cache_id_whitelist_rejects_traversal_and_absolute_paths() {
+        for bad in [
+            "", "..", ".", "../..", "..\\..", "a/b", "a\\b", "/etc", "\\\\server\\share",
+            "C:", "C:x", "C:\\Windows", "D:/data", "a.b", "a:stream", "中文", "😀", "a b",
+            &"a".repeat(129),
+        ] {
+            assert!(safe_cache_id(bad).is_none(), "应拒绝: {:?}", bad);
+        }
+        for good in ["00000000000000000000000000000000ba7816bf8f01cfea414140de5dae2223", "abc-DEF_123"] {
+            assert_eq!(safe_cache_id(good), Some(good));
+        }
+        assert!(safe_cache_file_name("abc.ts"));
+        assert!(safe_cache_file_name("abc.m3u8"));
+        assert!(!safe_cache_file_name("C:abc.ts"));
+        assert!(!safe_cache_file_name("..ts"));
+        assert!(!safe_cache_file_name("abc.exe"));
+        assert!(!safe_cache_file_name("abc"));
+    }
+
+    /// 回归：修复前 `remove({"id":"../victim"})` 会 remove_dir_all 掉缓存目录之外的兄弟目录。
+    #[test]
+    fn remove_in_never_escapes_base_dir() {
+        let root = temp_base("escape");
+        let base = root.join("media_cache");
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), b"keep").unwrap();
+        let abs = victim.to_string_lossy().to_string();
+        for bad in ["../victim", "..\\victim", abs.as_str(), "..", "."] {
+            assert!(remove_in(&base, bad).is_err(), "应拒绝: {}", bad);
+        }
+        assert!(victim.join("keep.txt").exists(), "缓存目录外的文件绝不能被删除");
+        assert!(base.exists(), "缓存根目录本身不能被删除");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_in_deletes_only_matching_entries() {
+        let root = temp_base("ok");
+        let base = root.join("media_cache");
+        let id = "abc123";
+        std::fs::create_dir_all(base.join(id)).unwrap();
+        std::fs::write(base.join(id).join("seg_000000.ts"), b"x").unwrap();
+        std::fs::write(base.join(format!("{}.meta.json", id)), b"{}").unwrap();
+        std::fs::write(base.join(format!("{}.mp4", id)), b"x").unwrap();
+        std::fs::write(base.join("other.mp4"), b"x").unwrap();
+        assert!(remove_in(&base, id).is_ok());
+        assert!(!base.join(id).exists());
+        assert!(!base.join(format!("{}.meta.json", id)).exists());
+        assert!(!base.join(format!("{}.mp4", id)).exists());
+        assert!(base.join("other.mp4").exists(), "其他缓存不受影响");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_remove_and_play_reject_malicious_ids() {
+        for bad in ["../..", "C:\\Windows", "/"] {
+            assert_eq!(remove(&json!({ "id": bad }))["ok"], json!(false));
+            assert_eq!(play_url(&json!({ "id": bad }))["ok"], json!(false));
+        }
     }
 }
