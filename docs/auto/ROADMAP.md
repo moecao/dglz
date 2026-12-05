@@ -26,7 +26,7 @@
 - [x] **P1-2**：修复前端 `ui/app.js` 播放器缓存抽屉误传本地代理地址导致进度归零及「另存到本地」锁死、4 处内联 `onerror=` 违反 CSP、`makeCard` 误传 `<div>`、`S.aggregateSections` 拼写错误、`.ep-btn` 样式缺失、启动恢复主窗口 `alwaysOnTop` 及 `cover-queue.test.js` 单测对齐（同步双壳 UI）
 - [x] **P1-3**：修复 `crates/core/src/logx.rs` 日志脱敏条件写反（默认脱敏用户目录路径）与短密钥/提取码漏脱敏问题，恢复 `logx::tests::redacts_secrets`
 - [x] **P1-4**：安全与跨平台凭据/网络加固：`panCookies` 迁入 `cred.rs` 系统凭据库（落盘抹除明文，macOS 避免命令行暴露密钥）、`http.rs` 首跳与重定向统一接入异步防 SSRF 私网拦截（消除同步阻塞 `to_socket_addrs`）、Linux `power.rs` 消除 `DISPLAY` shell 注入并在停止时恢复 DPMS
-- [ ] **P1-5**：修复 `crates/core/src/lib.rs`、`state.rs`、`sync.rs` 跨平台与异步阻塞问题：`pick_file`/`pick_folder` 移入 `spawn_blocking` 且补齐移动端 `#[cfg]`、恢复四平台 + iOS 设备名与 `DEVICE_TYPE`、默认缓存目录改用标准 `data_dir` 避免污染程序同级目录（兼容已有缓存目录平滑读取）
+- [x] **P1-5**：修复 `crates/core/src/lib.rs`、`state.rs`、`sync.rs` 跨平台与异步阻塞问题：`pick_file`/`pick_folder` 移入 `spawn_blocking` 且补齐移动端 `#[cfg]`、恢复四平台 + iOS 设备名与 `DEVICE_TYPE`、默认缓存目录改用标准 `data_dir` 避免污染程序同级目录（兼容已有缓存目录平滑读取）
 - [ ] **P1-6**：修复 `detail.rs`（当前源首排与测速协同）、`live.rs`（分组归一与 `parses_m3u_group_titles_and_ipv4_first` 单测）、`danmaku.rs`（两位及以上中文数字集数解析）、`parse.rs`（兼容 `http://` 解析流）、`proxy.rs`（无 `.m3u8` 后缀子播放列表不误入 `SEGS`、200 响应保留 `Content-Length` 与流式体积保护）、`magnet.rs`（移除成人站 Sukebei、修复 YTS JSON 类型、兼容 ArchiveOrg 直链、波次超时 `abort` 子任务）
 - [ ] **P1-7**：对齐并加固守护性测试 `crates/core/src/immunity_tests.rs`：扩展源码扫描覆盖全部 `crates/core/src/*.rs` 模块，满足反自毁与时钟白名单约束，确保 `cargo test -p siyecao-core` 100% 全绿
 

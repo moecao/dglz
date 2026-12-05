@@ -19,6 +19,9 @@ use tauri::{AppHandle, Emitter, Manager};
 #[cfg(target_os = "macos")] const DEVICE_TYPE: &str = "mac";
 #[cfg(target_os = "linux")] const DEVICE_TYPE: &str = "linux";
 #[cfg(target_os = "android")] const DEVICE_TYPE: &str = "android";
+#[cfg(target_os = "ios")] const DEVICE_TYPE: &str = "ios";
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android", target_os = "ios")))]
+const DEVICE_TYPE: &str = "unknown";
 const HEARTBEAT: Duration = Duration::from_secs(2);
 const PULL_EVERY: Duration = Duration::from_secs(60);
 

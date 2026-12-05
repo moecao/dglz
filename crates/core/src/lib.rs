@@ -67,7 +67,12 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 use tauri_plugin_dialog::DialogExt;
-                let p = app.dialog().file().set_title("选择本地 TVBox 源目录").blocking_pick_folder();
+                let app_handle = app.clone();
+                let p = tokio::task::spawn_blocking(move || {
+                    app_handle.dialog().file().set_title("选择本地 TVBox 源目录").blocking_pick_folder()
+                })
+                .await
+                .map_err(|e| format!("目录选择器执行失败: {}", e))?;
                 Ok(p.map(|f| json!(f.to_string())).unwrap_or(Value::Null))
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -145,9 +150,26 @@ pub async fn dispatch(app: tauri::AppHandle, channel: String, args: Value) -> Re
             Ok(Value::Null)
         }
         "config:pick-file" => {
-            use tauri_plugin_dialog::DialogExt;
-            let p = app.dialog().file().set_title("选择配置 JSON 文件").add_filter("JSON", &["json", "txt"]).blocking_pick_file();
-            Ok(p.map(|f| json!(f.to_string())).unwrap_or(Value::Null))
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                use tauri_plugin_dialog::DialogExt;
+                let app_handle = app.clone();
+                let p = tokio::task::spawn_blocking(move || {
+                    app_handle
+                        .dialog()
+                        .file()
+                        .set_title("选择配置 JSON 文件")
+                        .add_filter("JSON", &["json", "txt"])
+                        .blocking_pick_file()
+                })
+                .await
+                .map_err(|e| format!("文件选择器执行失败: {}", e))?;
+                Ok(p.map(|f| json!(f.to_string())).unwrap_or(Value::Null))
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                Ok(Value::Null)
+            }
         }
         "search:cancel" => Ok(search::cancel()),
         "search:all" => Ok(search::ipc_search_all(&app, &args).await),

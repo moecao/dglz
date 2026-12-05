@@ -23,6 +23,55 @@ fn android_arch() -> &'static str {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64", target_arch = "x86")))] { "unknown" }
 }
 
+fn default_device_name() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Windows 设备".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("HOST"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "macOS 设备".into())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("HOSTNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::fs::read_to_string("/etc/hostname")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "Linux 设备".into())
+    }
+    #[cfg(target_os = "android")]
+    {
+        format!("Android {}", android_arch())
+    }
+    #[cfg(target_os = "ios")]
+    {
+        "iOS 设备".into()
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "ios"
+    )))]
+    {
+        "桌面设备".into()
+    }
+}
+
 fn default_state() -> Value {
     json!({
         "preferences": {
@@ -87,8 +136,7 @@ pub fn init(dir: PathBuf) {
         st["preferences"]["deviceId"] = json!(uuid::Uuid::new_v4().to_string());
     }
     if st["preferences"]["deviceName"].as_str().unwrap_or("").is_empty() {
-        let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows 设备".into());
-        st["preferences"]["deviceName"] = json!(name);
+        st["preferences"]["deviceName"] = json!(default_device_name());
     }
     // syncToken：优先取凭据库；state.json 里的旧明文迁入凭据库后立即重写文件抹掉
     let file_tok = st["preferences"]["syncToken"].as_str().unwrap_or("").to_string();
@@ -220,19 +268,36 @@ fn is_dir_writable(dir: &std::path::Path) -> bool {
     }
 }
 
-/// 默认缓存根目录：优先使用应用安装所在目录（可执行文件所在目录），不可写时回退到 app_data_dir。
+const LEGACY_CACHE_SUBDIRS: [&str; 4] = ["covercache", "media_cache", "p2p_cache", "sources_cache"];
+
+/// 纯函数解析默认缓存根目录：优先使用标准 app_data_dir，避免污染桌面/下载/安装目录；
+/// 仅当可执行文件同级目录已存在旧版缓存子目录且可写时，平滑沿用旧目录。
+fn resolve_default_cache_root(exe_parent: Option<&std::path::Path>, app_data: PathBuf) -> PathBuf {
+    if let Some(parent) = exe_parent {
+        let has_legacy = LEGACY_CACHE_SUBDIRS.iter().any(|sub| parent.join(sub).is_dir());
+        if has_legacy && is_dir_writable(parent) {
+            return parent.to_path_buf();
+        }
+    }
+    app_data
+}
+
+/// 默认缓存根目录：默认落盘在 app_data_dir；若旧版本已在安装同级目录生成缓存则平滑兼容。
 pub fn default_cache_root_dir() -> PathBuf {
     DEFAULT_CACHE_ROOT
         .get_or_init(|| {
+            let app_data = data_dir();
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(parent) = exe.parent() {
-                    if is_dir_writable(parent) {
-                        return parent.to_path_buf();
-                    }
-                }
+            {
+                let exe_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
+                return resolve_default_cache_root(exe_dir.as_deref(), app_data);
             }
-            data_dir()
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                app_data
+            }
         })
         .clone()
 }
@@ -523,6 +588,32 @@ mod cred_tests {
         assert_eq!(out["preferences"]["panCookies"]["quark"], json!(PAN_CRED_SENTINEL));
         assert!(!out.to_string().contains("secret-quark-cookie"));
         assert_eq!(out["preferences"]["panCookies"]["baidu"], json!("BDUSS=secret-baidu-cookie"));
+    }
+
+    #[test]
+    fn default_cache_dir_avoids_polluting_clean_exe_dir_and_migrates_existing() {
+        let base = std::env::temp_dir().join(format!("siyecao-p1-5-{}", std::process::id()));
+        let clean_exe = base.join("clean_exe");
+        let legacy_exe = base.join("legacy_exe");
+        let app_data = base.join("app_data");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&clean_exe).unwrap();
+        std::fs::create_dir_all(legacy_exe.join("media_cache")).unwrap();
+        std::fs::create_dir_all(&app_data).unwrap();
+
+        assert_eq!(
+            resolve_default_cache_root(Some(&clean_exe), app_data.clone()),
+            app_data,
+            "干净的可执行文件目录不应被缓存目录污染"
+        );
+        assert_eq!(
+            resolve_default_cache_root(Some(&legacy_exe), app_data.clone()),
+            legacy_exe,
+            "已存在旧版缓存目录的安装目录应平滑沿用"
+        );
+        assert!(!default_device_name().trim().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #14 回归：保持现有成人过滤语义——loadState 强制 false、setState 仍可改写、

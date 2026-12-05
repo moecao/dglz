@@ -35,4 +35,5 @@
 | 2026-12-05 16:51 | P1-1 | `38f51e4` | 修复 `cover.rs` `with_width` 覆盖原签名且拼出 `??w=`/`?&w=` 的缺陷，已有 `w` 参数不重复追加 | `cover::tests` 7/7 通过，`cargo check` 0 warning |
 | 2026-12-05 16:52 | P1-2 | `abd53ac` | 修复 `app.js` 缓存抽屉查错 URL、清除 4 处内联 `onerror=` 满足 CSP、修 `makeCard`/`aggregateClasses`/`.ep`、启动恢复 `alwaysOnTop`、对齐 `cover-queue.test.js` 并同步双壳 UI | `cargo check` 0 warning、前端 3/3 单测通过 |
 | 2026-12-05 16:53 | P1-3 | `0d17160` | 修复 `logx.rs` `SIYECAO_LOG_KEEP_PATHS` 反转条件与短密钥/提取码/Unix 路径脱敏漏判 | `logx::tests` 3/3 通过，`cargo check` 0 warning |
-| 2026-12-05 16:59 | P1-4 | pending | `panCookies` 迁入 `cred.rs`（Win 自动分片/macOS stdin 防暴露/落盘抹除明文）、`http.rs`/`pan.rs` 统一异步首跳+重定向+`SafeResolver` 防 SSRF、Linux `power.rs` 去 `sh -c` 并恢复 DPMS（Linux/macOS 目标待 CI 验证） | `cred`/`state`/`http`/`power`/`update` 27/27 单测通过，`cargo check` 0 warning |
+| 2026-12-05 16:59 | P1-4 | `3661bae` | `panCookies` 迁入 `cred.rs`（Win 自动分片/macOS stdin 防暴露/落盘抹除明文）、`http.rs`/`pan.rs` 统一异步首跳+重定向+`SafeResolver` 防 SSRF、Linux `power.rs` 去 `sh -c` 并恢复 DPMS（Linux/macOS 目标待 CI 验证） | `cred`/`state`/`http`/`power`/`update` 27/27 单测通过，`cargo check` 0 warning |
+| 2026-12-05 17:02 | P1-5 | pending | `lib.rs` 文件/目录选择器移入 `spawn_blocking` 并补移动端 `#[cfg]`；`state.rs` 恢复全平台 `default_device_name` 与 `data_dir` 默认缓存（兼容旧同级缓存目录）；`sync.rs` 补 iOS `DEVICE_TYPE` | `state::cred_tests` 8/8 通过，`cargo check` 0 warning |
