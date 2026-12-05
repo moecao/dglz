@@ -313,9 +313,9 @@ async fn stream_download_verified(
     dest: &std::path::Path,
     expect_sha256: &str,
     max_bytes: usize,
+    opts: http::Opts,
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
-    let opts = http::Opts { timeout_secs: 600, ..Default::default() };
     let mut res = http::send(url, &opts).await?;
     let status = res.status().as_u16();
     if !(200..400).contains(&status) {
@@ -410,7 +410,8 @@ pub async fn download(args: &Value) -> Value {
     };
     if let Err(e) = std::fs::create_dir_all(&dir) { return json!({ "ok": false, "error": format!("创建下载目录失败: {}", e) }); }
     let dest = dir.join(&name);
-    if let Err(e) = stream_download_verified(url, &dest, &expect, MAX_DOWNLOAD).await {
+    let opts = http::Opts { timeout_secs: 600, ..Default::default() };
+    if let Err(e) = stream_download_verified(url, &dest, &expect, MAX_DOWNLOAD, opts).await {
         return json!({ "ok": false, "error": e });
     }
     *VERIFIED.lock() = Some((dest.clone(), expect.clone()));
@@ -565,19 +566,21 @@ mod tests {
         let url = format!("http://127.0.0.1:{}/setup.exe", port);
         let dest = dir.join("setup.exe");
 
+        let test_opts = http::Opts { timeout_secs: 30, allow_local_in_tests: true, ..Default::default() };
+
         // 1. 正常流式下载 + SHA256 校验通过
-        assert!(stream_download_verified(&url, &dest, &expected_hash, 1024).await.is_ok());
+        assert!(stream_download_verified(&url, &dest, &expected_hash, 1024, test_opts.clone()).await.is_ok());
         assert_eq!(std::fs::read(&dest).unwrap().as_slice(), payload);
 
         // 2. 哈希不匹配必须拒绝且不落盘
         let bad_dest = dir.join("bad.exe");
         let wrong_hash = "0".repeat(64);
-        assert!(stream_download_verified(&url, &bad_dest, &wrong_hash, 1024).await.is_err());
+        assert!(stream_download_verified(&url, &bad_dest, &wrong_hash, 1024, test_opts.clone()).await.is_err());
         assert!(!bad_dest.exists());
 
         // 3. 超过体积上限必须拦截
         let big_dest = dir.join("big.exe");
-        assert!(stream_download_verified(&url, &big_dest, &expected_hash, 10).await.is_err());
+        assert!(stream_download_verified(&url, &big_dest, &expected_hash, 10, test_opts).await.is_err());
         assert!(!big_dest.exists());
 
         let _ = std::fs::remove_dir_all(&dir);

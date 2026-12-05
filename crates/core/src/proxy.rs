@@ -275,7 +275,7 @@ pub(crate) async fn lookup_cached(host: &str) -> std::io::Result<Vec<std::net::S
 }
 
 /// 连接时的 DNS 解析器：只返回公网地址，实际连接用的就是校验过的 IP（挡 DNS 重绑定）
-struct SafeResolver;
+pub(crate) struct SafeResolver;
 
 /// 只保留公网地址；全是内网地址时返回空
 pub(crate) fn public_only(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {

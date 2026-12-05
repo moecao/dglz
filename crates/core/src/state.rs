@@ -101,6 +101,8 @@ pub fn init(dir: PathBuf) {
     // #3：同步服务已下线，旧明文令牌迁入凭据库后在内存中一律清除，
     // 这样即便凭据库不可用（CRED_OK=false），后续 for_disk 也不会把明文写回 state.json。
     *STATE.lock() = clear_legacy_sync_token(st);
+    // panCookies：迁移 state.json 里的旧明文 Cookie 到系统凭据库，并回读已保存的凭据
+    load_pan_cookies_from_cred();
     // #10：读取/权限失败时不要在启动时用默认状态覆盖磁盘上的原文件
     if !skip_initial_persist { persist(); }
 }
@@ -161,6 +163,9 @@ fn apply_save_patch(patch: &Value) -> Value {
     }
     if let Some(t) = patch.get("preferences").and_then(|p| p.get("syncToken")).and_then(|v| v.as_str()) {
         CRED_OK.store(crate::cred::set(crate::cred::SYNC_TOKEN, t), std::sync::atomic::Ordering::Relaxed);
+    }
+    if patch.get("preferences").and_then(|p| p.get("panCookies")).and_then(|v| v.as_object()).is_some() {
+        sync_pan_cookies_to_cred();
     }
     snapshot()
 }
@@ -379,10 +384,98 @@ pub fn save_now(patch: &Value) -> Value {
 
 /// 令牌已安全存入凭据库时为 true；此时落盘内容里不再包含 syncToken
 static CRED_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 已被系统凭据库安全接管的网盘 provider 集合；落盘时替换为哨兵 `"__cred__"` 抹除明文
+static PAN_CRED_KEYS: Lazy<Mutex<std::collections::HashSet<String>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+const PAN_CRED_SENTINEL: &str = "__cred__";
+
+fn load_pan_cookies_from_cred() {
+    let cur = pan_cookies();
+    let mut resolved = serde_json::Map::new();
+    let mut backed = std::collections::HashSet::new();
+
+    for (provider, val) in &cur {
+        let s = val.as_str().unwrap_or("").trim();
+        let Some(ckey) = crate::cred::pan_key(provider) else { continue; };
+        if s == PAN_CRED_SENTINEL {
+            if let Some(secret) = crate::cred::get(&ckey) {
+                resolved.insert(provider.clone(), json!(secret));
+                backed.insert(provider.clone());
+            }
+        } else if !s.is_empty() {
+            // 历史明文 Cookie：迁入系统凭据库，成功则标记落盘时抹除
+            if crate::cred::set(&ckey, s) {
+                backed.insert(provider.clone());
+            }
+            resolved.insert(provider.clone(), json!(s));
+        }
+    }
+    // 兜底检查标准网盘 provider（即使 state.json 曾经丢失了键名）
+    for provider in crate::cred::PAN_PROVIDERS {
+        if !resolved.contains_key(provider) {
+            if let Some(ckey) = crate::cred::pan_key(provider) {
+                if let Some(secret) = crate::cred::get(&ckey) {
+                    resolved.insert(provider.to_string(), json!(secret));
+                    backed.insert(provider.to_string());
+                }
+            }
+        }
+    }
+
+    *PAN_CRED_KEYS.lock() = backed;
+    STATE.lock()["preferences"]["panCookies"] = Value::Object(resolved);
+}
+
+fn sync_pan_cookies_to_cred() {
+    let cur = pan_cookies();
+    let mut backed = PAN_CRED_KEYS.lock();
+    let mut stale = Vec::new();
+    for prev in backed.iter() {
+        let empty_or_missing = cur.get(prev).and_then(|v| v.as_str()).map(|s| s.trim().is_empty()).unwrap_or(true);
+        if empty_or_missing {
+            stale.push(prev.clone());
+        }
+    }
+    for p in stale {
+        if let Some(ckey) = crate::cred::pan_key(&p) {
+            let _ = crate::cred::set(&ckey, "");
+        }
+        backed.remove(&p);
+    }
+    for (provider, val) in &cur {
+        let s = val.as_str().unwrap_or("").trim();
+        let Some(ckey) = crate::cred::pan_key(provider) else { continue; };
+        if s.is_empty() {
+            let _ = crate::cred::set(&ckey, "");
+            backed.remove(provider);
+        } else if s != PAN_CRED_SENTINEL {
+            if crate::cred::set(&ckey, s) {
+                backed.insert(provider.clone());
+            } else {
+                backed.remove(provider);
+            }
+        }
+    }
+}
 
 fn strip_token(mut v: Value, cred_ok: bool) -> Value {
     if cred_ok {
         v["preferences"]["syncToken"] = json!("");
+    }
+    v
+}
+
+fn strip_pan_cookies(mut v: Value, backed: &std::collections::HashSet<String>) -> Value {
+    if let Some(obj) = v
+        .get_mut("preferences")
+        .and_then(|p| p.get_mut("panCookies"))
+        .and_then(|c| c.as_object_mut())
+    {
+        for k in backed {
+            if obj.get(k).and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+                obj.insert(k.clone(), json!(PAN_CRED_SENTINEL));
+            }
+        }
     }
     v
 }
@@ -397,7 +490,9 @@ fn clear_legacy_sync_token(mut v: Value) -> Value {
 }
 
 fn for_disk() -> Value {
-    strip_token(snapshot(), CRED_OK.load(std::sync::atomic::Ordering::Relaxed))
+    let v = strip_token(snapshot(), CRED_OK.load(std::sync::atomic::Ordering::Relaxed));
+    let backed = PAN_CRED_KEYS.lock().clone();
+    strip_pan_cookies(v, &backed)
 }
 
 #[cfg(test)]
@@ -410,6 +505,24 @@ mod cred_tests {
         let v = json!({ "preferences": { "syncToken": "secret-value" } });
         assert!(!strip_token(v.clone(), true).to_string().contains("secret-value"));
         assert!(strip_token(v, false).to_string().contains("secret-value"));
+    }
+
+    #[test]
+    fn pan_cookies_are_stripped_from_disk_when_stored_in_cred() {
+        let v = json!({
+            "preferences": {
+                "panCookies": {
+                    "quark": "__puus=secret-quark-cookie",
+                    "baidu": "BDUSS=secret-baidu-cookie"
+                }
+            }
+        });
+        let mut backed = std::collections::HashSet::new();
+        backed.insert("quark".to_string());
+        let out = strip_pan_cookies(v, &backed);
+        assert_eq!(out["preferences"]["panCookies"]["quark"], json!(PAN_CRED_SENTINEL));
+        assert!(!out.to_string().contains("secret-quark-cookie"));
+        assert_eq!(out["preferences"]["panCookies"]["baidu"], json!("BDUSS=secret-baidu-cookie"));
     }
 
     /// #14 回归：保持现有成人过滤语义——loadState 强制 false、setState 仍可改写、

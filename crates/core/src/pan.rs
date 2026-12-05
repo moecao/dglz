@@ -1067,8 +1067,12 @@ fn pan_quality_label(name: &str) -> &'static str {
 }
 
 async fn pan_json_post(url: &str, body: &Value, cookie: &str, referer: &str, ua: &str) -> Result<Value, String> {
+    let parsed = url::Url::parse(url).map_err(|_| "无效的 URL".to_string())?;
+    if proxy::blocked(&parsed).await {
+        return Err("目标地址被安全策略拦截".into());
+    }
     let mut rb = http::CLIENT
-        .post(url)
+        .post(parsed.as_str())
         .timeout(Duration::from_secs(10))
         .header("Referer", referer)
         .header("User-Agent", ua)
@@ -1082,8 +1086,12 @@ async fn pan_json_post(url: &str, body: &Value, cookie: &str, referer: &str, ua:
 }
 
 async fn pan_json_get(url: &str, cookie: &str, referer: &str, ua: &str) -> Result<Value, String> {
+    let parsed = url::Url::parse(url).map_err(|_| "无效的 URL".to_string())?;
+    if proxy::blocked(&parsed).await {
+        return Err("目标地址被安全策略拦截".into());
+    }
     let mut rb = http::CLIENT
-        .get(url)
+        .get(parsed.as_str())
         .timeout(Duration::from_secs(10))
         .header("Referer", referer)
         .header("User-Agent", ua)

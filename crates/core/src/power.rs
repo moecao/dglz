@@ -120,36 +120,99 @@ mod imp {
     }
 }
 
+/// 校验 X11 DISPLAY 环境变量，拒绝空格/分号/引号/命令替换符等 Shell 注入字符
+#[cfg(any(all(target_os = "linux", not(target_os = "android")), test))]
+fn sanitize_x11_display(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-')) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 mod imp {
+    use super::sanitize_x11_display;
     use std::process::{Child, Command};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
     static CHILD: Mutex<Option<Child>> = Mutex::new(None);
+    static GEN: AtomicU64 = AtomicU64::new(0);
+    static XSET_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    fn start_inhibit() -> Option<Child> {
-        // systemd-inhibit 优先（不依赖 X11）；失败则回退 xset
-        if let Ok(c) = Command::new("systemd-inhibit")
-            .args(["--what=idle:sleep", "--why=四叶草TV播放中", "--mode=block", "sleep", "2147483647"])
-            .spawn() { return Some(c); }
-        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-        Command::new("sh")
-            .arg("-c")
-            .arg(format!("while true; do xset -display {} s reset s off dpms s off; sleep 60; done", display))
-            .spawn().ok()
+    fn x11_display() -> Option<String> {
+        let raw = std::env::var("DISPLAY").ok()?;
+        sanitize_x11_display(&raw)
+    }
+
+    fn restore_dpms() {
+        if !XSET_USED.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(disp) = x11_display() {
+            let _ = Command::new("xset").args(["-display", &disp, "s", "on", "+dpms"]).status();
+            log::info!("[power] linux xset screensaver & DPMS restored");
+        }
+    }
+
+    fn spawn_xset_loop(gen: u64, disp: String) {
+        XSET_USED.store(true, Ordering::Release);
+        let _ = std::thread::Builder::new().name("power-xset".into()).spawn(move || {
+            while GEN.load(Ordering::Acquire) == gen {
+                // 直接传参调用 xset，不经过 sh -c，彻底杜绝 DISPLAY 环境变量命令注入
+                let _ = Command::new("xset")
+                    .args(["-display", &disp, "s", "reset", "s", "off", "dpms", "s", "off"])
+                    .status();
+                for _ in 0..120 {
+                    if GEN.load(Ordering::Acquire) != gen {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+            restore_dpms();
+        });
     }
 
     pub fn apply(on: bool) {
-        let mut g = CHILD.lock().unwrap();
+        let gen = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut g = CHILD.lock().unwrap_or_else(|e| e.into_inner());
         if on {
-            if g.is_none() { *g = start_inhibit(); log::info!("[power] linux inhibit started={}", g.is_some()); }
-        } else if let Some(mut c) = g.take() {
-            let _ = c.kill(); let _ = c.wait();
+            if g.is_none() {
+                if let Ok(c) = Command::new("systemd-inhibit")
+                    .args(["--what=idle:sleep", "--why=四叶草TV播放中", "--mode=block", "sleep", "2147483647"])
+                    .spawn()
+                {
+                    *g = Some(c);
+                    log::info!("[power] linux systemd-inhibit started");
+                    return;
+                }
+                if let Some(disp) = x11_display() {
+                    spawn_xset_loop(gen, disp);
+                    log::info!("[power] linux xset guard started");
+                }
+            }
+        } else {
+            if let Some(mut c) = g.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            restore_dpms();
         }
     }
 
     pub fn shutdown() {
-        if let Some(mut c) = CHILD.lock().unwrap().take() { let _ = c.kill(); let _ = c.wait(); }
+        GEN.fetch_add(1, Ordering::AcqRel);
+        if let Some(mut c) = CHILD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        restore_dpms();
     }
 }
 
@@ -200,5 +263,14 @@ mod tests {
         assert!(!set_playing(true));
         assert!(set_playing(false));
         assert!(!set_playing(false));
+    }
+
+    #[test]
+    fn sanitize_x11_display_blocks_shell_injection() {
+        assert_eq!(sanitize_x11_display(":0").as_deref(), Some(":0"));
+        assert_eq!(sanitize_x11_display("localhost:10.0").as_deref(), Some("localhost:10.0"));
+        assert_eq!(sanitize_x11_display(":0; rm -rf /"), None);
+        assert_eq!(sanitize_x11_display("$(id)"), None);
+        assert_eq!(sanitize_x11_display(""), None);
     }
 }

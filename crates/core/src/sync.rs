@@ -276,7 +276,7 @@ async fn request(path: &str, method_post: bool, body: Option<Value>, auth: bool)
         if t.is_empty() { return Err("请先登录账号".into()); }
         headers.push(("Authorization".into(), format!("Bearer {}", t)));
     }
-    let opts = http::Opts { headers, timeout_secs: 12, post_body: if method_post { Some(body.map(|b| b.to_string()).unwrap_or_else(|| "{}".into())) } else { None } };
+    let opts = http::Opts { headers, timeout_secs: 12, post_body: if method_post { Some(body.map(|b| b.to_string()).unwrap_or_else(|| "{}".into())) } else { None }, ..Default::default() };
     let r = http::request(&format!("{}{}", base(), path), &opts).await?;
     let data: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
     if !r.ok() || data["ok"] != true {

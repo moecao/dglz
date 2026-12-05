@@ -6,11 +6,16 @@ mod imp {
     use windows::core::PCWSTR;
     use windows::Win32::Security::Credentials::{CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC};
 
+    /// Windows Credential Manager 单条限制 2560 字节；留足余量按 1800 字节分片，
+    /// 保证超长网盘 Cookie 也能完整保存在系统凭据库而不失败。
+    const CHUNK_THRESHOLD: usize = 1800;
+    const CHUNK_MARKER: &str = "__syc_chunks__:";
+
     fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 
-    pub fn write(target: &str, secret: &str) -> bool {
+    fn write_raw(target: &str, bytes: &[u8]) -> bool {
         let mut t = wide(target);
-        let mut blob = secret.as_bytes().to_vec();
+        let mut blob = bytes.to_vec();
         let cred = CREDENTIALW {
             Type: CRED_TYPE_GENERIC,
             TargetName: windows::core::PWSTR(t.as_mut_ptr()),
@@ -22,7 +27,7 @@ mod imp {
         unsafe { CredWriteW(&cred, 0).is_ok() }
     }
 
-    pub fn read(target: &str) -> Option<String> {
+    fn read_raw(target: &str) -> Option<Vec<u8>> {
         let t = wide(target);
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
         unsafe {
@@ -30,25 +35,91 @@ mod imp {
             if p.is_null() { return None; }
             let c = &*p;
             let out = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
-                Some(String::new())
+                Vec::new()
             } else {
-                String::from_utf8(std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()).ok()
+                std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
             };
             CredFree(p as *const _);
-            out
+            Some(out)
         }
     }
 
-    pub fn delete(target: &str) -> bool {
+    fn delete_raw(target: &str) -> bool {
         let t = wide(target);
-        // #10：删除失败不能静默当成功，否则调用方（state::save）会误判敏感值已清除
         unsafe { CredDeleteW(PCWSTR(t.as_ptr()), CRED_TYPE_GENERIC, None).is_ok() }
+    }
+
+    fn delete_chunks(target: &str, count: usize) {
+        for i in 0..count {
+            let _ = delete_raw(&format!("{}#{}", target, i));
+        }
+    }
+
+    pub fn write(target: &str, secret: &str) -> bool {
+        let bytes = secret.as_bytes();
+        // 先清理旧分片记录
+        if let Some(prev) = read_raw(target).and_then(|b| String::from_utf8(b).ok()) {
+            if let Some(n) = prev.strip_prefix(CHUNK_MARKER).and_then(|s| s.parse::<usize>().ok()) {
+                delete_chunks(target, n);
+            }
+        }
+        if bytes.len() <= CHUNK_THRESHOLD {
+            return write_raw(target, bytes);
+        }
+        let chunks: Vec<&[u8]> = bytes.chunks(CHUNK_THRESHOLD).collect();
+        for (i, ch) in chunks.iter().enumerate() {
+            if !write_raw(&format!("{}#{}", target, i), ch) {
+                delete_chunks(target, i);
+                return false;
+            }
+        }
+        let marker = format!("{}{}", CHUNK_MARKER, chunks.len());
+        if !write_raw(target, marker.as_bytes()) {
+            delete_chunks(target, chunks.len());
+            return false;
+        }
+        true
+    }
+
+    pub fn read(target: &str) -> Option<String> {
+        let raw = read_raw(target)?;
+        if let Ok(s) = std::str::from_utf8(&raw) {
+            if let Some(n) = s.strip_prefix(CHUNK_MARKER).and_then(|x| x.parse::<usize>().ok()) {
+                let mut merged = Vec::new();
+                for i in 0..n {
+                    let part = read_raw(&format!("{}#{}", target, i))?;
+                    merged.extend_from_slice(&part);
+                }
+                return String::from_utf8(merged).ok();
+            }
+            return Some(s.to_string());
+        }
+        None
+    }
+
+    pub fn delete(target: &str) -> bool {
+        if let Some(prev) = read_raw(target).and_then(|b| String::from_utf8(b).ok()) {
+            if let Some(n) = prev.strip_prefix(CHUNK_MARKER).and_then(|s| s.parse::<usize>().ok()) {
+                delete_chunks(target, n);
+            }
+        }
+        // #10：删除失败不能静默当成功，否则调用方（state::save）会误判敏感值已清除
+        delete_raw(target)
     }
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use base64::Engine;
     use std::process::Command;
+
+    const B64_PREFIX: &str = "syc-b64:";
+
+    fn sanitize_keychain_arg(s: &str) -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+            .collect()
+    }
 
     fn run(args: &[&str], input: Option<&str>) -> Option<String> {
         let mut c = Command::new("security");
@@ -68,17 +139,43 @@ mod imp {
     }
 
     pub fn write(target: &str, secret: &str) -> bool {
-        // 先删后加，保证更新
-        let _ = run(&["delete-generic-password", "-a", target, "-s", "SiyecaoTV"], None);
-        run(&["add-generic-password", "-a", target, "-s", "SiyecaoTV", "-w", secret], None).is_some()
+        // 通过 `security -i` 经 stdin 传参，绝不在进程命令行 `-w` 中暴露密钥（防 `ps` 窃取）；
+        // 并做 Base64 包装，保证含引号/分号/换行符的 Cookie 不会破坏交互语法。
+        let safe_target = sanitize_keychain_arg(target);
+        if safe_target.is_empty() {
+            return false;
+        }
+        let encoded = format!(
+            "{}{}",
+            B64_PREFIX,
+            base64::engine::general_purpose::STANDARD.encode(secret.as_bytes())
+        );
+        let cmd_line = format!(
+            "add-generic-password -U -a \"{}\" -s \"SiyecaoTV\" -w \"{}\"\n",
+            safe_target, encoded
+        );
+        run(&["-i"], Some(&cmd_line)).is_some()
     }
 
     pub fn read(target: &str) -> Option<String> {
-        run(&["find-generic-password", "-a", target, "-s", "SiyecaoTV", "-w"], None)
+        let safe_target = sanitize_keychain_arg(target);
+        if safe_target.is_empty() {
+            return None;
+        }
+        let raw = run(&["find-generic-password", "-a", &safe_target, "-s", "SiyecaoTV", "-w"], None)?;
+        if let Some(b64) = raw.strip_prefix(B64_PREFIX) {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+            return String::from_utf8(bytes).ok();
+        }
+        Some(raw)
     }
 
     pub fn delete(target: &str) -> bool {
-        run(&["delete-generic-password", "-a", target, "-s", "SiyecaoTV"], None).is_some()
+        let safe_target = sanitize_keychain_arg(target);
+        if safe_target.is_empty() {
+            return false;
+        }
+        run(&["delete-generic-password", "-a", &safe_target, "-s", "SiyecaoTV"], None).is_some()
     }
 }
 
@@ -154,6 +251,24 @@ pub const SYNC_TOKEN: &str = "SiyecaoTV/syncToken";
 #[cfg(test)]
 pub const SYNC_TOKEN: &str = "SiyecaoTV/syncToken-TEST";
 
+#[cfg(not(test))]
+const PAN_PREFIX: &str = "SiyecaoTV/pan/";
+#[cfg(test)]
+const PAN_PREFIX: &str = "SiyecaoTV/pan-TEST/";
+
+pub const PAN_PROVIDERS: [&str; 9] = [
+    "quark", "aliyun", "uc", "baidu", "pan115", "thunder", "tianyi", "pikpak", "pan139",
+];
+
+/// 为网盘 provider 生成安全的凭据库键名；拒绝非 ASCII 字母数字/下划线/短横线
+pub fn pan_key(provider: &str) -> Option<String> {
+    let p = provider.trim();
+    if p.is_empty() || p.len() > 32 || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return None;
+    }
+    Some(format!("{}{}", PAN_PREFIX, p))
+}
+
 pub fn set(target: &str, secret: &str) -> bool {
     if secret.is_empty() {
         let ok = imp::delete(target);
@@ -177,5 +292,17 @@ mod tests {
         assert_eq!(get(t).as_deref(), Some("tok-中文-123"));
         assert!(set(t, ""));
         assert!(get(t).is_none());
+    }
+
+    /// P1-4 回归：超长网盘 Cookie（>2560B）超出 Windows CRED_MAX_CREDENTIAL_BLOB_SIZE，
+    /// 必须自动分片透明读写并完整清理。
+    #[test]
+    fn large_pan_cookie_roundtrip_on_windows() {
+        let k = pan_key("quark-big").unwrap();
+        let big = format!("__puus={}; extra={}", "x".repeat(2200), "y".repeat(2200));
+        assert!(set(&k, &big));
+        assert_eq!(get(&k).as_deref(), Some(big.as_str()));
+        assert!(set(&k, ""));
+        assert!(get(&k).is_none());
     }
 }

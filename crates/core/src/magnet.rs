@@ -1000,6 +1000,7 @@ async fn query_site(site: SearchSite, kw: &str, imdb_id: &str) -> Vec<Value> {
                 headers: vec![("Content-Type".into(), "application/json".into())],
                 timeout_secs: 3,
                 post_body: Some(body.to_string()),
+                ..Default::default()
             };
             let Ok(v) = http::fetch_json(&url, &p_opts).await else {
                 mark_site_cooldown(site.name, false);

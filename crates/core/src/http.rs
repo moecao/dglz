@@ -13,8 +13,9 @@ pub static CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
         .user_agent(USER_AGENT)
         // #19：关闭 reqwest 自动重定向——它对 Location 的 host/IP 不做任何校验，
         // 恶意源可用 302 把请求引向 127.0.0.1 / 169.254.169.254 造成 SSRF。
-        // 改由 request() 手动逐跳校验后跟随。
+        // 改由 send() 手动逐跳校验后跟随，并用 SafeResolver 挡连接期 DNS 重绑定。
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(crate::proxy::SafeResolver))
         .connect_timeout(Duration::from_secs(8))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(30))
@@ -27,9 +28,22 @@ pub static CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
             // #10：构建失败会丢掉 UA/超时/重定向/keepalive 全部保护配置，必须留痕
             log::error!("[http] 构建客户端失败，回退到默认客户端: {}", e);
             // #19：即便兜底也不能启用自动重定向，否则仍可被 302 引导 SSRF
-            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(std::sync::Arc::new(crate::proxy::SafeResolver))
+                .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
+});
+
+#[cfg(test)]
+static TEST_LOCAL_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
 });
 
 /// 从站点 api 地址提取去重后的源站（scheme://host:port），最多 max 个，仅 http/https
@@ -74,10 +88,13 @@ pub struct Opts {
     pub headers: Vec<(String, String)>,
     pub timeout_secs: u64,
     pub post_body: Option<String>,
+    #[cfg(test)]
+    pub allow_local_in_tests: bool,
 }
 
 /// #19：判断 IP 是否为不可作为重定向目标的地址（环回/私网/链路本地/云元数据/CGNAT/组播/保留）。
 /// 字面 IPv4-mapped IPv6 先拆成 v4 再判定，避免绕过。
+#[cfg(test)]
 fn ip_is_unsafe(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr::{V4, V6};
     match ip {
@@ -99,10 +116,10 @@ fn ip_is_unsafe(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// #19：校验并解析一条重定向 Location。
-/// 规则：scheme 仅 http/https、拒 userinfo；与初始 origin 相同则信任（用户显式配置的源，
-/// 含本地/局域网测试源）；跨 origin 时目标 host 解析出的所有 IP 必须是公网地址。
-fn redirect_target_ok(base: &url::Url, initial_origin: &str, location: &str) -> Result<url::Url, String> {
+/// #19：校验首跳及重定向目标地址（纯异步，不阻塞 Tokio worker）。
+/// 规则：scheme 仅 http/https、拒 userinfo、拒字面内网/保留/环回/云元数据 IP；
+/// 跨 origin 或首跳时异步解析 DNS，所有解析地址必须为公网地址。
+async fn redirect_target_ok(base: &url::Url, initial_origin: &str, location: &str) -> Result<url::Url, String> {
     let next = base.join(location).map_err(|_| "无效的重定向地址".to_string())?;
     match next.scheme() {
         "http" | "https" => {}
@@ -111,21 +128,34 @@ fn redirect_target_ok(base: &url::Url, initial_origin: &str, location: &str) -> 
     if !next.username().is_empty() || next.password().is_some() {
         return Err("重定向地址包含用户信息".into());
     }
+    if crate::proxy::blocked_literal(&next) {
+        return Err("重定向目标为内网/保留地址".into());
+    }
     if next.origin().ascii_serialization() == initial_origin {
         return Ok(next);
     }
-    let host = next.host_str().ok_or_else(|| "重定向地址缺少主机".to_string())?;
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if ip_is_unsafe(ip) { return Err("重定向目标为内网/保留地址".into()); }
-    } else {
-        use std::net::ToSocketAddrs;
-        let port = next.port_or_known_default().unwrap_or(80);
-        let addrs = (host, port).to_socket_addrs().map_err(|_| "重定向目标域名解析失败".to_string())?;
-        if addrs.into_iter().any(|sa| ip_is_unsafe(sa.ip())) {
-            return Err("重定向目标解析到内网/保留地址".into());
-        }
+    if crate::proxy::blocked(&next).await {
+        return Err("重定向目标解析到内网/保留地址或不可达".into());
     }
     Ok(next)
+}
+
+async fn validate_first_hop(u: &url::Url, _opts: &Opts) -> Result<(), String> {
+    match u.scheme() {
+        "http" | "https" => {}
+        _ => return Err("不支持的协议".into()),
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("URL 包含用户信息".into());
+    }
+    #[cfg(test)]
+    if _opts.allow_local_in_tests {
+        return Ok(());
+    }
+    if crate::proxy::blocked(u).await {
+        return Err("目标地址为内网/保留地址或域名不可达".into());
+    }
+    Ok(())
 }
 
 /// 最大手动重定向跳数，与原先 reqwest::Policy::limited(10) 保持一致
@@ -162,12 +192,14 @@ pub async fn send(url: &str, opts: &Opts) -> Result<reqwest::Response, String> {
 
     for hop in 0..=MAX_REDIRECTS {
         let parsed = url::Url::parse(&current).map_err(|_| "无效的 URL".to_string())?;
-        match parsed.scheme() {
-            "http" | "https" => {}
-            _ => return Err("不支持的协议".into()),
+        if hop == 0 {
+            validate_first_hop(&parsed, opts).await?;
         }
-        // #19：初始 URL 由调用方/用户配置提供（信任域内），后续每一跳都经 redirect_target_ok 校验
-        let mut rb = if post_body.is_some() { CLIENT.post(current.as_str()) } else { CLIENT.get(current.as_str()) };
+        #[cfg(test)]
+        let client: &reqwest::Client = if opts.allow_local_in_tests { &TEST_LOCAL_CLIENT } else { &CLIENT };
+        #[cfg(not(test))]
+        let client: &reqwest::Client = &CLIENT;
+        let mut rb = if post_body.is_some() { client.post(current.as_str()) } else { client.get(current.as_str()) };
         for (k, v) in &opts.headers {
             rb = rb.header(k.as_str(), v.as_str());
         }
@@ -185,7 +217,14 @@ pub async fn send(url: &str, opts: &Opts) -> Result<reqwest::Response, String> {
         if (300..400).contains(&status) {
             if let Some(loc) = res.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
                 if hop < MAX_REDIRECTS {
-                    let next = redirect_target_ok(&parsed, &initial_origin, loc)?;
+                    #[cfg(test)]
+                    let next = if opts.allow_local_in_tests {
+                        parsed.join(loc).map_err(|_| "无效的重定向地址".to_string())?
+                    } else {
+                        redirect_target_ok(&parsed, &initial_origin, loc).await?
+                    };
+                    #[cfg(not(test))]
+                    let next = redirect_target_ok(&parsed, &initial_origin, loc).await?;
                     log::debug!("[http] 跟随重定向 {} -> {}", current, next);
                     current = next.to_string();
                     post_body = None; // 重定向后转 GET，避免原始 POST 内容泄露到新目标
@@ -343,25 +382,27 @@ mod prewarm_tests {
         assert!(out.contains("中"), "应按 meta charset=gbk 解码，实际: {}", out);
     }
 
-    /// #19 回归：重定向目标校验必须拒绝内网/元数据/userinfo/非 http(s)，
+    /// #19 回归：首跳与重定向目标校验必须拒绝内网/元数据/userinfo/非 http(s)，
     /// 放行同 origin 与跨 origin 的公网字面 IP。用字面 IP 避免测试依赖 DNS。
-    #[test]
-    fn redirect_target_validation_blocks_ssrf() {
+    #[tokio::test]
+    async fn redirect_target_validation_blocks_ssrf() {
         let base = url::Url::parse("http://example.com/api").unwrap();
         let origin = "http://example.com";
         // 同 origin 放行
-        assert!(redirect_target_ok(&base, origin, "/other").is_ok());
+        assert!(redirect_target_ok(&base, origin, "/other").await.is_ok());
         // 跨 origin 公网字面 IP 放行
-        assert!(redirect_target_ok(&base, origin, "http://8.8.8.8/x").is_ok());
-        // 内网 / 云元数据 / 环回 / CGNAT 拒绝
+        assert!(redirect_target_ok(&base, origin, "http://8.8.8.8/x").await.is_ok());
+        // 内网 / 云元数据 / 环回 / CGNAT 拒绝（含首跳）
         for loc in ["http://127.0.0.1:9222/json", "http://169.254.169.254/latest/meta-data/",
-                    "http://10.0.0.1/x", "http://192.168.1.1/x", "http://100.64.0.1/x", "http://0.0.0.0/x"] {
-            assert!(redirect_target_ok(&base, origin, loc).is_err(), "应拒绝内网目标: {}", loc);
+                    "http://10.0.0.1/x", "http://192.168.1.1/x", "http://100.64.0.1/x", "http://0.0.0.0/x",
+                    "http://localhost/x", "http://[::1]/x"] {
+            assert!(redirect_target_ok(&base, origin, loc).await.is_err(), "应拒绝内网重定向目标: {}", loc);
+            assert!(request(loc, &Opts::default()).await.is_err(), "首跳应拒绝内网目标: {}", loc);
         }
         // userinfo 与非 http(s) 协议拒绝
-        assert!(redirect_target_ok(&base, origin, "http://user@8.8.8.8/x").is_err());
-        assert!(redirect_target_ok(&base, origin, "ftp://8.8.8.8/x").is_err());
-        assert!(redirect_target_ok(&base, origin, "file:///etc/passwd").is_err());
+        assert!(redirect_target_ok(&base, origin, "http://user@8.8.8.8/x").await.is_err());
+        assert!(redirect_target_ok(&base, origin, "ftp://8.8.8.8/x").await.is_err());
+        assert!(redirect_target_ok(&base, origin, "file:///etc/passwd").await.is_err());
     }
 
     /// #19：IP 分类覆盖 IPv4-mapped IPv6、CGNAT、ULA、组播等绕过向量
