@@ -52,4 +52,5 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-05 17:13 | P2-1 | `cc899f2` | 彻底移除 `sync.rs` 云同步空转循环、`TOMBSTONES` 与 `sync:*`/`devices:*`/`remote:*`/`device:info` 死通道，成对清除前端 `shim.js`/`app.js`/`styles.css` 账号/投屏死代码与 `config::status`，同步双壳 UI | `sync::tests` 1/1、`immunity_tests` 5/5、前端 3/3 通过，`cargo check` 0 warning |
 | 2026-12-05 17:14 | P2-2 | `49b334c` | 合并设置页重复预加速卡片，为 `preloadHome`/`preloadPan`/`preloadActor`/`prefetchAccel` 接入真实预热与下一集 HLS 预取逻辑，为 `#player-magnet-hot` 接入热搜词渲染并补回归断言，同步双壳 UI | `node --check` 双壳通过，前端 3/3 单测通过 |
-| 2026-12-05 17:15 | P2-3 | pending | 删除双壳 `src-tauri/src/` 42 个未引用旧 `.rs`、2 个子 `Cargo.lock`、旧版 `douban_catalog.json` 及各 13+ 冗余依赖（改用 `version.workspace = true`），补齐 Win 壳 `opener:default`，全量同步双壳 `ui/` 至零差异 | `cargo check --workspace` 0 warning，双壳前端 3/3 单测通过 |
+| 2026-12-05 17:15 | P2-3 | `335128c` | 删除双壳 `src-tauri/src/` 42 个未引用旧 `.rs`、2 个子 `Cargo.lock`、旧版 `douban_catalog.json` 及各 13+ 冗余依赖（改用 `version.workspace = true`），补齐 Win 壳 `opener:default`，全量同步双壳 `ui/` 至零差异 | `cargo check --workspace` 0 warning，双壳前端 3/3 单测通过 |
+| 2026-12-05 17:16 | P2-4 | pending | 新增 `scripts/sync-version.mjs` 以根 `Cargo.toml` `6.4.0` 为唯一真源同步 `package.json`/`tauri.conf.json`/`release.yml`，修复 `build-android.sh` 覆盖 `MainActivity.kt`、`build-linux/macos.sh` 产物路径及 `build-windows-installer.bat` 外部 `CARGO_TARGET_DIR` | `node scripts/sync-version.mjs --check` 通过 |

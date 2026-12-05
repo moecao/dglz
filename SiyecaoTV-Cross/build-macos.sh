@@ -14,4 +14,6 @@ echo "== [3/4] 构建 macOS 版本 =="
 npx tauri build --target "$(rustc -vV | sed -n 's/^host: //p')" --bundles dmg,app
 
 echo "== [4/4] 产物 =="
-ls -lh src-tauri/target/release/bundle/macos/ src-tauri/target/release/bundle/dmg/ 2>/dev/null || true
+TARGET_ROOT="${CARGO_TARGET_DIR:-../target}"
+HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+ls -lh "$TARGET_ROOT/$HOST_TRIPLE"/release/bundle/macos/ "$TARGET_ROOT/$HOST_TRIPLE"/release/bundle/dmg/ 2>/dev/null || true

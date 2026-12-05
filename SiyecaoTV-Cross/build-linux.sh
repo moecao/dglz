@@ -28,4 +28,5 @@ echo "== [4/5] 构建 Linux 版本 =="
 npx tauri build --bundles deb,appimage
 
 echo "== [5/5] 产物 =="
-ls -lh src-tauri/target/release/bundle/deb/ src-tauri/target/release/bundle/appimage/ 2>/dev/null || true
+TARGET_ROOT="${CARGO_TARGET_DIR:-../target}"
+ls -lh "$TARGET_ROOT"/release/bundle/deb/ "$TARGET_ROOT"/release/bundle/appimage/ 2>/dev/null || true

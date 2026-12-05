@@ -26,7 +26,8 @@ fi
 echo "== [5/8] 覆盖 Android 定制文件 =="
 cp -f android-overlay/app/src/main/AndroidManifest.xml src-tauri/gen/android/app/src/main/AndroidManifest.xml
 cp -f android-overlay/app/src/main/res/values/styles.xml src-tauri/gen/android/app/src/main/res/values/styles.xml
-# 注意：不覆盖 MainActivity（Tauri 默认生成 Kotlin 版，重复添加 Java 版会导致 Redeclaration）
+mkdir -p src-tauri/gen/android/app/src/main/java/com/siyecao/tv
+cp -f android-overlay/app/src/main/java/com/siyecao/tv/MainActivity.kt src-tauri/gen/android/app/src/main/java/com/siyecao/tv/MainActivity.kt
 
 echo "== [6/8] 确保 release 签名配置 =="
 # 根因：没有固定的 release 签名时，tauri android build 产出的 APK 要么是未签名/

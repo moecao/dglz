@@ -1,7 +1,7 @@
 {
   "name": "siyecao-tv-cross",
   "private": true,
-  "version": "6.1.4",
+  "version": "6.4.0",
   "description": "四叶草TV 跨平台客户端（macOS / Linux / Android）",
   "scripts": {
     "tauri": "tauri",
