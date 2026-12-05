@@ -372,18 +372,30 @@ pub fn rewrite_playlist(text: &str, base_url: &str, referer: &str, proxy_base: &
 // ------------------------------------------------------------ 处理器
 
 /// 允许访问的 WebView origin。Tauri 2 Windows 默认 http://tauri.localhost；
-/// 同时兼容 ipc.localhost（CSP connect-src 使用）与 https/dev 变体，避免因版本差异破坏图片/视频加载。
+/// 同时兼容 Windows/Android（http(s)://tauri.localhost）、macOS/Linux（tauri://localhost）
+/// 以及 ipc.localhost / localhost / 127.0.0.1 变体，避免因平台 WebView 差异破坏图片/视频/字幕加载。
 /// 绝不返回 `*`，避免任意外部网页脚本读取本地代理响应。
-const ALLOWED_ORIGINS: [&str; 6] = [
-    "http://tauri.localhost", "https://tauri.localhost",
-    "http://ipc.localhost", "https://ipc.localhost",
-    "http://localhost", "http://127.0.0.1",
+const ALLOWED_ORIGINS: [&str; 7] = [
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
+    "http://ipc.localhost",
+    "https://ipc.localhost",
+    "http://localhost",
+    "http://127.0.0.1",
 ];
 
-fn cors(mut b: axum::http::response::Builder) -> axum::http::response::Builder {
-    // 浏览器只在 ACAO 与请求 Origin 精确匹配时才放行；回显固定的白名单 origin，
-    // 既满足应用自身 WebView 的跨域读取，又不像 `*` 那样允许任意网页脚本读取。
-    b = b.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, ALLOWED_ORIGINS[0]);
+fn cors_for(headers: Option<&HeaderMap>, mut b: axum::http::response::Builder) -> axum::http::response::Builder {
+    // 浏览器只在 ACAO 与请求 Origin 精确匹配时才放行；仅当请求 Origin 命中白名单时才回显，
+    // 既满足 Windows (http://tauri.localhost) 与 macOS/Linux (tauri://localhost) 的跨域读取，
+    // 又绝不放行任意网页脚本。
+    let req_origin = headers
+        .and_then(|h| h.get(header::ORIGIN))
+        .and_then(|v| v.to_str().ok())
+        .filter(|o| ALLOWED_ORIGINS.contains(o))
+        .unwrap_or(ALLOWED_ORIGINS[0]);
+    b = b.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, req_origin);
+    b = b.header(header::VARY, "Origin");
     b = b.header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS");
     b.header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range")
 }
@@ -410,11 +422,29 @@ fn request_allowed(headers: &HeaderMap) -> bool {
     origin_ok(headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()))
 }
 
-fn plain(status: StatusCode, msg: impl Into<String>) -> Response {
-    cors(Response::builder().status(status))
+fn plain(headers: Option<&HeaderMap>, status: StatusCode, msg: impl Into<String>) -> Response {
+    cors_for(headers, Response::builder().status(status))
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(msg.into()))
         .unwrap_or_default()
+}
+
+/// 全部代理路由统一入口守卫：常量时间 Token 校验 + Host/Origin 防 DNS Rebinding + OPTIONS 预检 + 方法白名单。
+fn guard_route(method: &Method, token: &str, headers: &HeaderMap) -> Option<Response> {
+    if !token_ok(token) || !request_allowed(headers) {
+        return Some(plain(Some(headers), StatusCode::FORBIDDEN, "forbidden"));
+    }
+    if *method == Method::OPTIONS {
+        return Some(
+            cors_for(Some(headers), Response::builder().status(StatusCode::NO_CONTENT))
+                .body(Body::empty())
+                .unwrap_or_default(),
+        );
+    }
+    if *method != Method::GET && *method != Method::HEAD {
+        return Some(plain(Some(headers), StatusCode::METHOD_NOT_ALLOWED, "method not allowed"));
+    }
+    None
 }
 
 /// 仅当环境变量 SI_PROXY_TRACE 指向文件时才记录：dns 校验耗时与上游首字节耗时（诊断用，默认关闭）
@@ -440,34 +470,32 @@ fn token_ok(t: &str) -> bool {
     diff == 0
 }
 
-async fn health(Path(token): Path<String>, headers: HeaderMap) -> Response {
-    if !token_ok(&token) || !request_allowed(&headers) {
-        return plain(StatusCode::FORBIDDEN, "forbidden");
+async fn health(method: Method, Path(token): Path<String>, headers: HeaderMap) -> Response {
+    if let Some(resp) = guard_route(&method, &token, &headers) {
+        return resp;
     }
-    cors(Response::builder()).header(header::CONTENT_TYPE, "application/json").body(Body::from("{\"ok\":true}")).unwrap_or_default()
+    let b = cors_for(Some(&headers), Response::builder()).header(header::CONTENT_TYPE, "application/json");
+    if method == Method::HEAD {
+        return b.body(Body::empty()).unwrap_or_default();
+    }
+    b.body(Body::from("{\"ok\":true}")).unwrap_or_default()
 }
 
 async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
-    if !token_ok(&token) || !request_allowed(&headers) {
-        return plain(StatusCode::FORBIDDEN, "forbidden");
-    }
-    if method == Method::OPTIONS {
-        return cors(Response::builder().status(204)).body(Body::empty()).unwrap_or_default();
-    }
-    if method != Method::GET && method != Method::HEAD {
-        return plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    if let Some(resp) = guard_route(&method, &token, &headers) {
+        return resp;
     }
     let target = q.get("url").cloned().unwrap_or_default();
     let referer = q.get("ref").cloned().unwrap_or_default();
     let url = match Url::parse(&target) {
         Ok(u) if u.scheme() == "http" || u.scheme() == "https" => u,
-        _ => return plain(StatusCode::BAD_REQUEST, "bad url"),
+        _ => return plain(Some(&headers), StatusCode::BAD_REQUEST, "bad url"),
     };
     let t_start = std::time::Instant::now();
     let is_blocked = blocked(&url).await;
     let dns_ms = t_start.elapsed().as_millis();
     if is_blocked {
-        return plain(StatusCode::FORBIDDEN, "target not allowed");
+        return plain(Some(&headers), StatusCode::FORBIDDEN, "target not allowed");
     }
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     let is_head = method == Method::HEAD;
@@ -476,7 +504,7 @@ async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashM
     if want_cache {
         let hit = IMAGES.lock().map.get(&cache_key).cloned();
         if let Some(h) = hit {
-            return cors(Response::builder().status(200))
+            return cors_for(Some(&headers), Response::builder().status(200))
                 .header(header::CONTENT_TYPE, h.1.clone())
                 .header(header::CACHE_CONTROL, "public, max-age=86400")
                 .body(Body::from(h.0.clone()))
@@ -486,7 +514,7 @@ async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashM
     if want_cache {
         let hit = SEGS.lock().map.get(&cache_key).cloned();
         if let Some(h) = hit {
-            return cors(Response::builder().status(200))
+            return cors_for(Some(&headers), Response::builder().status(200))
                 .header(header::CONTENT_TYPE, h.1.clone())
                 .header(header::CACHE_CONTROL, "public, max-age=120")
                 .body(Body::from(h.0.clone()))
@@ -504,7 +532,7 @@ async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashM
     trace_line(&target, dns_ms, t_send.elapsed().as_millis());
     let up = match up_res {
         Ok(r) => r,
-        Err(e) => return plain(StatusCode::BAD_GATEWAY, format!("upstream error: {}", e)),
+        Err(e) => return plain(Some(&headers), StatusCode::BAD_GATEWAY, format!("upstream error: {}", e)),
     };
     let status = up.status().as_u16();
     let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
@@ -517,13 +545,13 @@ async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashM
                 if !buf.is_empty() && buf.len() <= IMAGE_MAX_ONE {
                     cache_put(cache_key, buf.clone(), ct.clone());
                 }
-                cors(Response::builder().status(200))
+                cors_for(Some(&headers), Response::builder().status(200))
                     .header(header::CONTENT_TYPE, ct)
                     .header(header::CACHE_CONTROL, "public, max-age=86400")
                     .body(Body::from(buf))
                     .unwrap_or_default()
             }
-            Err(e) => plain(StatusCode::BAD_GATEWAY, format!("image read error: {}", e)),
+            Err(e) => plain(Some(&headers), StatusCode::BAD_GATEWAY, format!("image read error: {}", e)),
         };
     }
 
@@ -531,21 +559,21 @@ async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashM
     if is_playlist && !is_head {
         let text = match up.text().await {
             Ok(t) if t.len() <= PLAYLIST_MAX => t,
-            Ok(_) => return plain(StatusCode::BAD_GATEWAY, "playlist too large"),
-            Err(e) => return plain(StatusCode::BAD_GATEWAY, format!("playlist rewrite error: {}", e)),
+            Ok(_) => return plain(Some(&headers), StatusCode::BAD_GATEWAY, "playlist too large"),
+            Err(e) => return plain(Some(&headers), StatusCode::BAD_GATEWAY, format!("playlist rewrite error: {}", e)),
         };
         let base = BASE.get().cloned().unwrap_or_default();
         let out = rewrite_playlist(&text, &final_url, &referer, &base);
         prefetch_segments(segment_targets(&text, &final_url, SEG_PREFETCH), referer.clone());
         let st = if status == 206 { 200 } else { status };
-        return cors(Response::builder().status(st))
+        return cors_for(Some(&headers), Response::builder().status(st))
             .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(out))
             .unwrap_or_default();
     }
 
-    let mut b = cors(Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY)))
+    let mut b = cors_for(Some(&headers), Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY)))
         .header(header::CONTENT_TYPE, ct)
         .header(header::ACCEPT_RANGES, up.headers().get(header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()).unwrap_or("bytes"))
         .header(header::CACHE_CONTROL, "public, max-age=120");
@@ -617,14 +645,11 @@ async fn handle_p2p(
     Path((token, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if method == Method::OPTIONS {
-        return cors(Response::builder().status(StatusCode::NO_CONTENT)).body(Body::empty()).unwrap_or_default();
-    }
-    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
-        return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
+    if let Some(resp) = guard_route(&method, &token, &headers) {
+        return resp;
     }
     let Some(entry) = crate::magnet::get_stream(&id) else {
-        return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+        return cors_for(Some(&headers), Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
     };
     let total = entry.file_len;
     let ct = p2p_content_type(&entry.file_name);
@@ -633,7 +658,7 @@ async fn handle_p2p(
         Some(r) => match parse_range_hdr(r, total) {
             Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
             None => {
-                return cors(Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE))
+                return cors_for(Some(&headers), Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE))
                     .header(header::CONTENT_RANGE, format!("bytes */{}", total))
                     .body(Body::empty())
                     .unwrap_or_default();
@@ -642,7 +667,7 @@ async fn handle_p2p(
         None => (StatusCode::OK, 0, total.saturating_sub(1)),
     };
     let len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
-    let mut b = cors(Response::builder().status(status))
+    let mut b = cors_for(Some(&headers), Response::builder().status(status))
         .header(header::CONTENT_TYPE, ct)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, len.to_string())
@@ -654,11 +679,11 @@ async fn handle_p2p(
         return b.body(Body::empty()).unwrap_or_default();
     }
     let Ok(mut stream) = entry.handle.clone().stream(entry.file_id).await else {
-        return cors(Response::builder().status(StatusCode::BAD_GATEWAY)).body(Body::empty()).unwrap_or_default();
+        return cors_for(Some(&headers), Response::builder().status(StatusCode::BAD_GATEWAY)).body(Body::empty()).unwrap_or_default();
     };
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     if start > 0 && stream.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-        return cors(Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE)).body(Body::empty()).unwrap_or_default();
+        return cors_for(Some(&headers), Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE)).body(Body::empty()).unwrap_or_default();
     }
     let body_stream = futures_util::stream::unfold((stream, len), |(mut st, rem)| async move {
         if rem == 0 {
@@ -713,21 +738,18 @@ async fn handle_authed(
     Path((token, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if method == Method::OPTIONS {
-        return cors(Response::builder().status(StatusCode::NO_CONTENT)).body(Body::empty()).unwrap_or_default();
-    }
-    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
-        return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
+    if let Some(resp) = guard_route(&method, &token, &headers) {
+        return resp;
     }
     let entry = { AUTHED_STREAMS.lock().0.get(&id).cloned() };
     let Some(entry) = entry else {
-        return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+        return cors_for(Some(&headers), Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
     };
     let Ok(url) = Url::parse(&entry.url) else {
-        return plain(StatusCode::BAD_REQUEST, "bad url");
+        return plain(Some(&headers), StatusCode::BAD_REQUEST, "bad url");
     };
     if blocked(&url).await {
-        return plain(StatusCode::FORBIDDEN, "target not allowed");
+        return plain(Some(&headers), StatusCode::FORBIDDEN, "target not allowed");
     }
     let is_head = method == Method::HEAD;
     let mut rb = if is_head { CLIENT.head(url.as_str()) } else { CLIENT.get(url.as_str()) };
@@ -740,7 +762,7 @@ async fn handle_authed(
     }
     let up = match rb.send().await {
         Ok(r) => r,
-        Err(e) => return plain(StatusCode::BAD_GATEWAY, format!("upstream error: {}", e)),
+        Err(e) => return plain(Some(&headers), StatusCode::BAD_GATEWAY, format!("upstream error: {}", e)),
     };
     let status = up.status().as_u16();
     let raw_ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -749,7 +771,7 @@ async fn handle_authed(
     } else {
         raw_ct.to_string()
     };
-    let mut b = cors(Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY)))
+    let mut b = cors_for(Some(&headers), Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY)))
         .header(header::CONTENT_TYPE, ct)
         .header(header::ACCEPT_RANGES, up.headers().get(header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()).unwrap_or("bytes"))
         .header(header::CACHE_CONTROL, "no-store");
@@ -816,20 +838,18 @@ pub fn hls_cache_seg_url(id: &str, idx: usize) -> Option<String> {
 async fn handle_hls_cache_playlist(
     method: Method,
     Path((token, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
-    if method == Method::OPTIONS {
-        return cors(Response::builder().status(StatusCode::NO_CONTENT)).body(Body::empty()).unwrap_or_default();
-    }
-    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
-        return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
+    if let Some(resp) = guard_route(&method, &token, &headers) {
+        return resp;
     }
     if crate::cache::safe_cache_id(&id).is_none() {
-        return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap_or_default();
+        return plain(Some(&headers), StatusCode::BAD_REQUEST, "bad id");
     }
     let Some(m3u8) = crate::cache::serve_hls_playlist(&id).await else {
-        return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+        return cors_for(Some(&headers), Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
     };
-    let b = cors(Response::builder().status(StatusCode::OK))
+    let b = cors_for(Some(&headers), Response::builder().status(StatusCode::OK))
         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8")
         .header(header::CONTENT_LENGTH, m3u8.len().to_string())
         .header(header::CACHE_CONTROL, "no-store");
@@ -842,19 +862,17 @@ async fn handle_hls_cache_playlist(
 async fn handle_hls_cache_seg(
     method: Method,
     Path((token, id, idx)): Path<(String, String, usize)>,
+    headers: HeaderMap,
 ) -> Response {
-    if method == Method::OPTIONS {
-        return cors(Response::builder().status(StatusCode::NO_CONTENT)).body(Body::empty()).unwrap_or_default();
-    }
-    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
-        return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
+    if let Some(resp) = guard_route(&method, &token, &headers) {
+        return resp;
     }
     if crate::cache::safe_cache_id(&id).is_none() {
-        return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap_or_default();
+        return plain(Some(&headers), StatusCode::BAD_REQUEST, "bad id");
     }
     match crate::cache::serve_hls_segment(&id, idx).await {
         Ok(bytes) => {
-            let b = cors(Response::builder().status(StatusCode::OK))
+            let b = cors_for(Some(&headers), Response::builder().status(StatusCode::OK))
                 .header(header::CONTENT_TYPE, "video/mp2t")
                 .header(header::CONTENT_LENGTH, bytes.len().to_string())
                 .header(header::CACHE_CONTROL, "public, max-age=3600");
@@ -863,7 +881,7 @@ async fn handle_hls_cache_seg(
             }
             b.body(Body::from(bytes)).unwrap_or_default()
         }
-        Err(e) => plain(StatusCode::BAD_GATEWAY, format!("hls cache seg error: {}", e)),
+        Err(e) => plain(Some(&headers), StatusCode::BAD_GATEWAY, format!("hls cache seg error: {}", e)),
     }
 }
 
@@ -872,15 +890,12 @@ async fn handle_local_cache(
     Path((token, name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if method == Method::OPTIONS {
-        return cors(Response::builder().status(StatusCode::NO_CONTENT)).body(Body::empty()).unwrap_or_default();
-    }
-    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
-        return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap_or_default();
+    if let Some(resp) = guard_route(&method, &token, &headers) {
+        return resp;
     }
     // 只接受 `<安全ID>.<媒体扩展名>`：挡住 `..`、分隔符，以及 Windows 下会替换前缀的 `C:x` 盘符相对路径
     if !crate::cache::safe_cache_file_name(&name) {
-        return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap_or_default();
+        return plain(Some(&headers), StatusCode::BAD_REQUEST, "bad name");
     }
     let media_dir = crate::state::cache_root_dir().join("media_cache");
     if let Some(stem) = name.strip_suffix(".m3u8") {
@@ -888,13 +903,13 @@ async fn handle_local_cache(
         let ts_name = format!("{}.ts", stem);
         let ts_path = media_dir.join(&ts_name);
         let Ok(raw_segs) = tokio::fs::read_to_string(&segs_path).await else {
-            return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+            return cors_for(Some(&headers), Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
         };
         if !ts_path.exists() {
-            return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+            return cors_for(Some(&headers), Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
         }
         let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw_segs) else {
-            return cors(Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR)).body(Body::empty()).unwrap_or_default();
+            return cors_for(Some(&headers), Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR)).body(Body::empty()).unwrap_or_default();
         };
         let ts_url = local_cache_url(&ts_name).unwrap_or(ts_name);
         let mut max_dur = 1.0_f64;
@@ -922,7 +937,7 @@ async fn handle_local_cache(
             }
         }
         m3u8.push_str("#EXT-X-ENDLIST\n");
-        let b = cors(Response::builder().status(StatusCode::OK))
+        let b = cors_for(Some(&headers), Response::builder().status(StatusCode::OK))
             .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
             .header(header::CONTENT_LENGTH, m3u8.len().to_string())
             .header(header::CACHE_CONTROL, "no-store");
@@ -933,7 +948,7 @@ async fn handle_local_cache(
     }
     let path = media_dir.join(&name);
     let Ok(meta) = tokio::fs::metadata(&path).await else {
-        return cors(Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
+        return cors_for(Some(&headers), Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
     };
     let total = meta.len();
     let ct = p2p_content_type(&name);
@@ -943,7 +958,7 @@ async fn handle_local_cache(
         None => (StatusCode::OK, 0, total.saturating_sub(1)),
     };
     let len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
-    let mut b = cors(Response::builder().status(status))
+    let mut b = cors_for(Some(&headers), Response::builder().status(status))
         .header(header::CONTENT_TYPE, ct)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, len.to_string())
@@ -955,11 +970,11 @@ async fn handle_local_cache(
         return b.body(Body::empty()).unwrap_or_default();
     }
     let Ok(mut file) = tokio::fs::File::open(&path).await else {
-        return cors(Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR)).body(Body::empty()).unwrap_or_default();
+        return cors_for(Some(&headers), Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR)).body(Body::empty()).unwrap_or_default();
     };
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-        return cors(Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE)).body(Body::empty()).unwrap_or_default();
+        return cors_for(Some(&headers), Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE)).body(Body::empty()).unwrap_or_default();
     }
     let body_stream = futures_util::stream::unfold((file, len), |(mut f, rem)| async move {
         if rem == 0 { return None; }
@@ -977,29 +992,24 @@ async fn handle_local_cache(
     b.body(Body::from_stream(body_stream)).unwrap_or_default()
 }
 
-async fn handle_subtitle(method: Method, Path((token, id)): Path<(String, String)>) -> Response {
-    if method == Method::OPTIONS {
-        return cors(Response::builder().status(StatusCode::NO_CONTENT))
-            .body(Body::empty())
-            .unwrap_or_default();
-    }
-    if TOKEN.get().map(|t| t.as_str()) != Some(token.as_str()) {
-        return Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(Body::empty())
-            .unwrap_or_default();
+async fn handle_subtitle(method: Method, Path((token, id)): Path<(String, String)>, headers: HeaderMap) -> Response {
+    if let Some(resp) = guard_route(&method, &token, &headers) {
+        return resp;
     }
     let content = SUBTITLES.lock().0.get(&id).cloned();
     let Some(vtt) = content else {
-        return cors(Response::builder().status(StatusCode::NOT_FOUND))
+        return cors_for(Some(&headers), Response::builder().status(StatusCode::NOT_FOUND))
             .body(Body::empty())
             .unwrap_or_default();
     };
-    cors(Response::builder().status(StatusCode::OK))
+    let b = cors_for(Some(&headers), Response::builder().status(StatusCode::OK))
         .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from(vtt))
-        .unwrap_or_default()
+        .header(header::CONTENT_LENGTH, vtt.len().to_string())
+        .header(header::CACHE_CONTROL, "no-store");
+    if method == Method::HEAD {
+        return b.body(Body::empty()).unwrap_or_default();
+    }
+    b.body(Body::from(vtt)).unwrap_or_default()
 }
 
 /// 单条流媒体地址探测：返回 (playable, is_m3u8, ms)
@@ -1139,6 +1149,18 @@ pub async fn probe_lines(args: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "ok": true, "results": results })
 }
 
+fn build_router() -> Router {
+    Router::new()
+        .route("/:token/proxy", any(handle))
+        .route("/:token/p2p/:id", any(handle_p2p))
+        .route("/:token/authed/:id", any(handle_authed))
+        .route("/:token/subtitle/:id", any(handle_subtitle))
+        .route("/:token/local-cache/:name", any(handle_local_cache))
+        .route("/:token/hls-cache/:id/index.m3u8", any(handle_hls_cache_playlist))
+        .route("/:token/hls-cache/:id/seg/:idx", any(handle_hls_cache_seg))
+        .route("/:token/health", any(health))
+}
+
 pub fn start() {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let _ = TOKEN.set(token.clone());
@@ -1163,15 +1185,7 @@ pub fn start() {
     if let Err(_) = BASE.set(format!("http://127.0.0.1:{}/{}", port, token)) {
         log::warn!("[proxy] BASE 已初始化，重复启动被忽略");
     }
-    let app = Router::new()
-        .route("/:token/proxy", any(handle))
-        .route("/:token/p2p/:id", any(handle_p2p))
-        .route("/:token/authed/:id", any(handle_authed))
-        .route("/:token/subtitle/:id", any(handle_subtitle))
-        .route("/:token/local-cache/:name", any(handle_local_cache))
-        .route("/:token/hls-cache/:id/index.m3u8", any(handle_hls_cache_playlist))
-        .route("/:token/hls-cache/:id/seg/:idx", any(handle_hls_cache_seg))
-        .route("/:token/health", any(health));
+    let app = build_router();
     tauri::async_runtime::spawn(async move {
         match tokio::net::TcpListener::from_std(std_l) {
             Ok(l) => {
@@ -1269,10 +1283,91 @@ mod tests {
         assert!(!host_ok("127.0.0.1:9090", 8080));
         assert!(origin_ok(None));
         assert!(origin_ok(Some("http://tauri.localhost")));
+        assert!(origin_ok(Some("https://tauri.localhost")));
+        assert!(origin_ok(Some("tauri://localhost")));
         assert!(origin_ok(Some("http://ipc.localhost")));
         assert!(origin_ok(Some("http://localhost")));
         assert!(!origin_ok(Some("https://evil.example")));
         assert!(!origin_ok(Some("http://evil.localhost.evil.com")));
+    }
+
+    #[tokio::test]
+    async fn all_proxy_routes_enforce_token_host_origin_and_echo_tauri_origin() {
+        let _ = TOKEN.set("test-proxy-tok".into());
+        let tok = TOKEN.get().unwrap().clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // 若此前其他测试未设 PORT 则写入真实监听端口；若已设 PORT 则复用已设端口测试 host_ok
+        let _ = PORT.set(port);
+        let expected_port = *PORT.get().unwrap();
+        let app = build_router();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let routes = [
+            format!("/{}/health", tok),
+            format!("/{}/proxy", tok),
+            format!("/{}/p2p/missing", tok),
+            format!("/{}/authed/missing", tok),
+            format!("/{}/subtitle/missing.vtt", tok),
+            format!("/{}/local-cache/missing.ts", tok),
+            format!("/{}/hls-cache/missing/index.m3u8", tok),
+            format!("/{}/hls-cache/missing/seg/0", tok),
+        ];
+
+        for path in &routes {
+            let url = format!("http://127.0.0.1:{}{}", port, path);
+            let host = format!("127.0.0.1:{}", expected_port);
+
+            // 1. macOS/Linux WebView Origin (tauri://localhost) 必须被放行（非 403）且回显相同 ACAO
+            let r_tauri = client
+                .request(reqwest::Method::OPTIONS, &url)
+                .header("Host", &host)
+                .header("Origin", "tauri://localhost")
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(r_tauri.status().as_u16(), 403, "route {} blocked tauri://localhost", path);
+            assert_eq!(
+                r_tauri.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+                Some("tauri://localhost"),
+                "route {} did not echo tauri://localhost",
+                path
+            );
+
+            // 2. DNS Rebinding（错误 Host）必须在全部 8 条路由都被 403 拒绝（含 OPTIONS）
+            let r_rebinding = client
+                .request(reqwest::Method::OPTIONS, &url)
+                .header("Host", format!("evil.com:{}", expected_port))
+                .header("Origin", "tauri://localhost")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_rebinding.status().as_u16(), 403, "route {} allowed evil Host", path);
+
+            // 3. 外部恶意 Origin 必须在全部 8 条路由都被 403 拒绝
+            let r_evil_origin = client
+                .get(&url)
+                .header("Host", &host)
+                .header("Origin", "https://evil.example")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_evil_origin.status().as_u16(), 403, "route {} allowed evil Origin", path);
+
+            // 4. 错误 token 必须被 403 拒绝
+            let bad_url = format!("http://127.0.0.1:{}{}", port, path.replacen(&tok, "wrong-tok", 1));
+            let r_bad_tok = client
+                .request(reqwest::Method::OPTIONS, &bad_url)
+                .header("Host", &host)
+                .header("Origin", "tauri://localhost")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_bad_tok.status().as_u16(), 403, "route {} allowed wrong token", path);
+        }
     }
 
     #[test]
