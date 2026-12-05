@@ -82,9 +82,21 @@ const ALL_CORE_FILES: [(&str, &str); 25] = [
     ("update.rs", include_str!("update.rs")),
 ];
 
-/// 仅扫描生产源码，排除文件末尾的 `#[cfg(test)]` 单测清理代码
+/// 仅扫描生产源码，排除文件末尾的内联 `#[cfg(test)] mod ... {` 单测块（不误切 `#[cfg(test)] mod immunity_tests;`）
 fn prod_code(src: &str) -> &str {
-    src.split("#[cfg(test)]").next().unwrap_or(src)
+    let mut idx = 0;
+    while let Some(pos) = src[idx..].find("#[cfg(test)]") {
+        let abs = idx + pos;
+        let rest = src[abs + "#[cfg(test)]".len()..].trim_start();
+        if let Some(after_mod) = rest.strip_prefix("mod ") {
+            let line = after_mod.lines().next().unwrap_or("");
+            if line.contains('{') {
+                return &src[..abs];
+            }
+        }
+        idx = abs + "#[cfg(test)]".len();
+    }
+    src
 }
 
 /// 回归防线：全仓生产源码中不得出现强制退出 / 任意删目录 / 杀进程 / shell 注入原语。

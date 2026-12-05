@@ -31,6 +31,14 @@ jobs:
       semver: ${{ steps.t.outputs.semver }}
     steps:
       - uses: actions/checkout@v4
+      - name: Quality gate (IPC contract, UI parity, version sync, JS tests)
+        run: |
+          node scripts/sync-version.mjs --check
+          node scripts/check-ipc-contract.mjs
+          node scripts/check-ui-parity.mjs
+          node --check SiyecaoTV-Cross/ui/app.js
+          node --check build-win/SiyecaoTV-Rust/ui/app.js
+          node --test SiyecaoTV-Cross/ui/cover-url.test.js SiyecaoTV-Cross/ui/cover-queue.test.js SiyecaoTV-Cross/ui/mini-player.test.js
       - id: t
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}

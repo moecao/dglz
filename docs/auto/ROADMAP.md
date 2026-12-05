@@ -37,7 +37,7 @@
 - [x] **P2-2**：合并设置页重复预加速卡片，消除 4 个假开关（为 `preloadHome` / `preloadPan` / `preloadActor` / `prefetchAccel` 接入真实预热与下一集预取逻辑），并为播放器 `#player-magnet-hot` 接入真实热搜词渲染
 - [x] **P2-3**：核验资源无遗漏后，删除双壳 `src-tauri/src/` 下 42 个未引用旧 `.rs` 文件、冗余依赖、子级 `[profile.release]` 与子级 `Cargo.lock`，消除 `cargo check --workspace` 全部 warning，对齐双壳 `capabilities` 与 `tauri.conf.json`
 - [x] **P2-4**：统一版本号（以 Cargo Workspace `6.4.0` 为唯一真源），编写版本同步脚本同步 `package.json`、`tauri.conf.json`、`.bat` 构建脚本、`release.yml` 及 `build-*.sh` 产物路径与 `MainActivity.kt` 覆盖逻辑
-- [ ] **P2-5**：编写可重复执行的自动化门禁脚本（IPC 前后端契约一致性校验脚本 + 双壳 `ui/` 零差异同步校验脚本），入库并接入 `.github/workflows/release.yml` CI 门禁
+- [x] **P2-5**：编写可重复执行的自动化门禁脚本（IPC 前后端契约一致性校验脚本 + 双壳 `ui/` 零差异同步校验脚本），入库并接入 `.github/workflows/release.yml` CI 门禁
 
 ---
 
