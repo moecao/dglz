@@ -229,7 +229,11 @@ mod imp {
     pub fn write(target: &str, secret: &str) -> bool {
         let p = file(target);
         if let Some(d) = p.parent() { if std::fs::create_dir_all(d).is_err() { return false; } }
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(p.parent().unwrap(), std::fs::Permissions::from_mode(0o700)); }
+        #[cfg(unix)]
+        if let Some(d) = p.parent() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+        }
         std::fs::write(&p, secret.as_bytes()).is_ok()
     }
 

@@ -946,12 +946,11 @@ fn relevance_score(torrent_title: &str, query_variants: &[String], target_year: 
         for qt in &q_tokens {
             if t_set.contains(qt.as_str()) || t_low.contains(qt.as_str()) {
                 matched += 1;
-            } else if qt.len() >= 5 && qt.is_ascii() {
-                if t_tokens.iter().any(|tt| tt.len() >= 4 && edit_distance(qt, tt) <= 1) {
+            } else if qt.len() >= 5 && qt.is_ascii()
+                && t_tokens.iter().any(|tt| tt.len() >= 4 && edit_distance(qt, tt) <= 1) {
                     matched += 1;
                     fuzzy_penalty += 8;
                 }
-            }
         }
         if matched == 0 {
             continue;
@@ -1048,12 +1047,11 @@ async fn query_site(site: SearchSite, kw: &str, imdb_id: &str) -> Vec<Value> {
         }
         SiteKind::BangumiMoe => {
             let body = json!({ "query": kw, "limit": 20 });
-            let p_opts = http::Opts {
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                timeout_secs: 3,
-                post_body: Some(body.to_string()),
-                ..Default::default()
-            };
+            let p_opts = http::Opts::new(
+                vec![("Content-Type".into(), "application/json".into())],
+                3,
+                Some(body.to_string()),
+            );
             let Ok(v) = http::fetch_json(&url, &p_opts).await else {
                 mark_site_cooldown(site.name, false);
                 return vec![];
@@ -1407,19 +1405,32 @@ pub async fn search(app: &tauri::AppHandle, args: &Value) -> Value {
     search_with_app(Some(app), args).await
 }
 
+struct WaveCtx<'a> {
+    imdb_id: &'a str,
+    app: Option<&'a tauri::AppHandle>,
+    search_id: u64,
+    kw: &'a str,
+    query_variants: &'a [String],
+    target_year: Option<&'a str>,
+    media_info: &'a Value,
+}
+
 async fn run_wave_queries(
     sites: &[SearchSite],
     queries: &[String],
-    imdb_id: &str,
-    app: Option<&tauri::AppHandle>,
-    search_id: u64,
-    kw: &str,
-    query_variants: &[String],
-    target_year: Option<&str>,
-    media_info: &Value,
+    ctx: &WaveCtx<'_>,
     all_raw: &mut Vec<Value>,
     total_budget_ms: u64,
 ) {
+    let (imdb_id, app, search_id, kw, query_variants, target_year, media_info) = (
+        ctx.imdb_id,
+        ctx.app,
+        ctx.search_id,
+        ctx.kw,
+        ctx.query_variants,
+        ctx.target_year,
+        ctx.media_info,
+    );
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Value>>(64);
     let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut total_tasks = 0usize;
@@ -1582,20 +1593,16 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
 
     let mut all_raw: Vec<Value> = Vec::new();
     let wave1_sites: Vec<SearchSite> = MAGNET_SEARCH_SITES.iter().copied().filter(|s| s.wave == 1).collect();
-    run_wave_queries(
-        &wave1_sites,
-        &wave1_queries,
-        &imdb_id,
+    let wave_ctx = WaveCtx {
+        imdb_id: &imdb_id,
         app,
         search_id,
-        &kw_raw,
-        &query_variants,
-        target_year.as_deref(),
-        &media_info,
-        &mut all_raw,
-        2000,
-    )
-    .await;
+        kw: &kw_raw,
+        query_variants: &query_variants,
+        target_year: target_year.as_deref(),
+        media_info: &media_info,
+    };
+    run_wave_queries(&wave1_sites, &wave1_queries, &wave_ctx, &mut all_raw, 2000).await;
 
     let mut items = filter_and_rank(all_raw.clone(), &query_variants, target_year.as_deref(), &media_info);
 
@@ -1612,20 +1619,7 @@ async fn search_with_app(app: Option<&tauri::AppHandle>, args: &Value) -> Value 
             .filter(|s| s.wave >= 2)
             .take(32)
             .collect();
-        run_wave_queries(
-            &wave23_sites,
-            &fallback_queries,
-            &imdb_id,
-            app,
-            search_id,
-            &kw_raw,
-            &query_variants,
-            target_year.as_deref(),
-            &media_info,
-            &mut all_raw,
-            2000,
-        )
-        .await;
+        run_wave_queries(&wave23_sites, &fallback_queries, &wave_ctx, &mut all_raw, 2000).await;
         items = filter_and_rank(all_raw, &query_variants, target_year.as_deref(), &media_info);
     }
 
@@ -1768,13 +1762,15 @@ fn list_torrent_videos(handle: &Arc<ManagedTorrent>) -> Vec<(usize, String, u64)
                     .filter(|(_, n, _)| is_video_file(n))
                     .collect();
             }
-            videos.sort_by(|a, b| natural_sort_key(&a.1).cmp(&natural_sort_key(&b.1)));
+            videos.sort_by_key(|a| natural_sort_key(&a.1));
             videos
         })
         .unwrap_or_default()
 }
 
-fn pick_video_and_subs(handle: &Arc<ManagedTorrent>, episode_hint: &str) -> Option<(usize, String, u64, Vec<(usize, String, u64)>)> {
+type VideoSubPick = (usize, String, u64, Vec<(usize, String, u64)>);
+
+fn pick_video_and_subs(handle: &Arc<ManagedTorrent>, episode_hint: &str) -> Option<VideoSubPick> {
     pick_video_and_subs_with_id(handle, episode_hint, None)
 }
 
@@ -1782,7 +1778,7 @@ fn pick_video_and_subs_with_id(
     handle: &Arc<ManagedTorrent>,
     episode_hint: &str,
     explicit_file_id: Option<usize>,
-) -> Option<(usize, String, u64, Vec<(usize, String, u64)>)> {
+) -> Option<VideoSubPick> {
     let ep_num: Option<u32> = episode_hint
         .chars()
         .collect::<String>()
@@ -2073,11 +2069,7 @@ pub fn status(args: &Value) -> Value {
     };
     let st = entry.handle.stats();
     let total = st.total_bytes.max(entry.file_len);
-    let progress = if total > 0 {
-        ((st.progress_bytes.saturating_mul(100)) / total).min(100)
-    } else {
-        0
-    };
+    let progress = st.progress_bytes.saturating_mul(100).checked_div(total).unwrap_or(0).min(100);
     let down_mbps = st.live.as_ref().map(|l| l.download_speed.mbps).unwrap_or(0.0);
     let peers = st.live.as_ref().map(|l| l.snapshot.peer_stats.live).unwrap_or(0);
     let connecting_peers = st.live.as_ref().map(|l| l.snapshot.peer_stats.connecting).unwrap_or(0);
@@ -2270,11 +2262,7 @@ pub async fn list_downloads() -> Value {
             let (downloaded, total, progress, speed_mbps, peers, finished, paused) = if let Some(e) = entry {
                 let st = e.handle.stats();
                 let tot = st.total_bytes.max(e.file_len).max(t.total_bytes);
-                let prog = if tot > 0 {
-                    ((st.progress_bytes.saturating_mul(100)) / tot).min(100)
-                } else {
-                    0
-                };
+                let prog = st.progress_bytes.saturating_mul(100).checked_div(tot).unwrap_or(0).min(100);
                 let spd = st.live.as_ref().map(|l| l.download_speed.mbps).unwrap_or(0.0);
                 let live_peers = st.live.as_ref().map(|l| l.snapshot.peer_stats.live).unwrap_or(0);
                 (st.progress_bytes, tot, prog, spd, live_peers, st.finished, e.handle.is_paused())

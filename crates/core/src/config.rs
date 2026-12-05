@@ -446,11 +446,7 @@ fn github_mirror_candidates(url: &str) -> Vec<String> {
         Some(rest.to_string())
     } else if let Some(rest) = url.strip_prefix("https://ghfast.top/https://raw.githubusercontent.com/") {
         Some(rest.to_string())
-    } else if let Some(rest) = url.strip_prefix("https://gh-proxy.net/https://raw.githubusercontent.com/") {
-        Some(rest.to_string())
-    } else {
-        None
-    };
+    } else { url.strip_prefix("https://gh-proxy.net/https://raw.githubusercontent.com/").map(|rest| rest.to_string()) };
     if let Some(rest) = raw_target {
         let parts: Vec<&str> = rest.splitn(4, '/').collect();
         if parts.len() == 4 {
@@ -1032,7 +1028,7 @@ pub async fn ipc_sources_save(args: &Value) -> Value {
             }
             let display = if name.is_empty() {
                 if url.starts_with("http") {
-                    url.split('/').last().unwrap_or("自定义源").to_string()
+                    url.split('/').next_back().unwrap_or("自定义源").to_string()
                 } else {
                     std::path::Path::new(&local_path(&url))
                         .file_name()

@@ -292,7 +292,7 @@ pub fn default_cache_root_dir() -> PathBuf {
                 let exe_dir = std::env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
-                return resolve_default_cache_root(exe_dir.as_deref(), app_data);
+                resolve_default_cache_root(exe_dir.as_deref(), app_data)
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {

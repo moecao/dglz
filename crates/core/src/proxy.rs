@@ -814,7 +814,8 @@ struct AuthedStreamEntry {
     file_name: String,
 }
 
-static AUTHED_STREAMS: Lazy<Mutex<(HashMap<String, AuthedStreamEntry>, VecDeque<String>)>> =
+type AuthedStreamStore = (HashMap<String, AuthedStreamEntry>, VecDeque<String>);
+static AUTHED_STREAMS: Lazy<Mutex<AuthedStreamStore>> =
     Lazy::new(|| Mutex::new((HashMap::new(), VecDeque::new())));
 
 /// 注册需要携带 Cookie/Referer/UA 的网盘直链流，返回本地安全代理 URL（不向 URL 暴露凭据）
@@ -893,7 +894,8 @@ async fn handle_authed(
 
 // ------------------------------------------------------------ 字幕托管与线路探测
 
-static SUBTITLES: Lazy<Mutex<(HashMap<String, String>, VecDeque<String>)>> =
+type SubtitleStore = (HashMap<String, String>, VecDeque<String>);
+static SUBTITLES: Lazy<Mutex<SubtitleStore>> =
     Lazy::new(|| Mutex::new((HashMap::new(), VecDeque::new())));
 
 pub fn register_subtitle(vtt: String) -> String {
@@ -1285,8 +1287,8 @@ pub fn start() {
         Err(e) => { log::error!("[proxy] 获取监听端口失败: {}", e); return; }
     };
     if port == 0 { log::error!("[proxy] 分配到端口 0，代理不可用"); return; }
-    if let Err(_) = PORT.set(port) { log::warn!("[proxy] PORT 已初始化，重复启动被忽略"); }
-    if let Err(_) = BASE.set(format!("http://127.0.0.1:{}/{}", port, token)) {
+    if PORT.set(port).is_err() { log::warn!("[proxy] PORT 已初始化，重复启动被忽略"); }
+    if BASE.set(format!("http://127.0.0.1:{}/{}", port, token)).is_err() {
         log::warn!("[proxy] BASE 已初始化，重复启动被忽略");
     }
     let app = build_router();

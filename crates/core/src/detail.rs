@@ -582,7 +582,7 @@ pub async fn ipc_actors(args: &Value) -> Value {
     }
 
     if actors.is_empty() && !fallback_actor.is_empty() {
-        for part in fallback_actor.split(|c| c == ',' || c == '，' || c == '/' || c == '、') {
+        for part in fallback_actor.split([',', '，', '/', '、']) {
             let name = part.trim().to_string();
             if !name.is_empty() && seen.insert(name.clone()) {
                 actors.push(json!({ "id": "", "name": name, "avatar": "", "role": "主演" }));

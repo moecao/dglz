@@ -92,6 +92,18 @@ pub struct Opts {
     pub allow_local_in_tests: bool,
 }
 
+impl Opts {
+    pub fn new(headers: Vec<(String, String)>, timeout_secs: u64, post_body: Option<String>) -> Self {
+        Self {
+            headers,
+            timeout_secs,
+            post_body,
+            #[cfg(test)]
+            allow_local_in_tests: false,
+        }
+    }
+}
+
 /// #19：判断 IP 是否为不可作为重定向目标的地址（环回/私网/链路本地/云元数据/CGNAT/组播/保留）。
 /// 字面 IPv4-mapped IPv6 先拆成 v4 再判定，避免绕过。
 #[cfg(test)]
@@ -319,10 +331,7 @@ pub fn decode_body(body: &[u8], content_type: &str) -> String {
         }
     }
     // 4. UTF-8 严格解码
-    match std::str::from_utf8(body) {
-        Ok(s) => return s.to_string(),
-        Err(_) => {}
-    }
+    if let Ok(s) = std::str::from_utf8(body) { return s.to_string() }
     // 5. GBK 解码（GBK 是 GB2312/GB18030 常用子集，encoding_rs 的 GBK 可覆盖）
     let (s, _, had_errors) = encoding_rs::GBK.decode(body);
     if !had_errors { return s.into_owned(); }

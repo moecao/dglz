@@ -115,7 +115,7 @@ pub fn build_items_for(found: &[Value], keyword: &str) -> Vec<Value> {
             "name": first["name"], "pic": pic,
             "remarks": format!("{} 个源", videos.len()),
             "year": first["year"], "typeName": first["typeName"], "siteName": first["siteName"],
-            "sources": videos.iter().cloned().collect::<Vec<_>>(), "speedMs": found[list[0]]["speedMs"]
+            "sources": videos.to_vec(), "speedMs": found[list[0]]["speedMs"]
         }));
     }
     if keyword.trim().is_empty() {
@@ -199,7 +199,7 @@ async fn run_search(app: Option<&AppHandle>, keyword: &str, track: bool) -> Vec<
             }
         }
         if let Some(app) = app {
-            if found.len() != last_found || done == total || done % 4 == 0 {
+            if found.len() != last_found || done == total || done.is_multiple_of(4) {
                 last_found = found.len();
                 let items = build_items_for(&found, kw);
                 let _ = app.emit("search:progress", json!({ "done": done, "total": total, "found": found.len(), "items": items }));

@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
-static PAN_CACHE: Lazy<Mutex<HashMap<String, (Instant, Vec<Value>)>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+type PanCacheMap = HashMap<String, (Instant, Vec<Value>)>;
+static PAN_CACHE: Lazy<Mutex<PanCacheMap>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static COVER_CACHE: Lazy<Mutex<HashMap<String, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static COVER_DISK_LOADED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
@@ -204,7 +204,7 @@ fn write_pan_disk_cache(provider: &str, val: &Value) {
 fn clean_title_for_cover(raw: &str) -> String {
     let cleaned = RE_CLEAN_TITLE.replace_all(raw, " ");
     let first = cleaned
-        .split(|c| c == '/' || c == '|' || c == '+' || c == '｜')
+        .split(['/', '|', '+', '｜'])
         .next()
         .unwrap_or("")
         .split_whitespace()
@@ -424,7 +424,7 @@ async fn query_wogg_pan(kw_opt: Option<&str>, provider_filter: &str) -> Vec<Valu
     let mut cards: Vec<(String, String, String)> = Vec::new();
     let mut seen_href = HashSet::new();
     for html in pages_html {
-        let compact = html.replace('\n', " ").replace('\r', " ");
+        let compact = html.replace(['\n', '\r'], " ");
         for cap in RE_WOGG_CARD.captures_iter(&compact) {
             let href = cap[1].to_string();
             let title = cap[2].trim().to_string();
@@ -455,7 +455,7 @@ async fn query_wogg_pan(kw_opt: Option<&str>, provider_filter: &str) -> Vec<Valu
             let mut out = Vec::new();
             let mut seen_u = HashSet::new();
             for m in RE_PAN_URL.find_iter(&html) {
-                let u = m.as_str().trim_end_matches(|c: char| matches!(c, '\\' | '"' | '\'' | '<' | '>')).to_string();
+                let u = m.as_str().trim_end_matches(['\\', '"', '\'', '<', '>']).to_string();
                 if !seen_u.insert(u.clone()) { continue; }
                 let mut ctx_end = (m.end() + 120).min(html.len());
                 while ctx_end < html.len() && !html.is_char_boundary(ctx_end) {
@@ -1147,15 +1147,19 @@ pub(crate) fn extract_alipan_refresh_token(raw: &str) -> Option<String> {
     None
 }
 
+struct QuarkUcApi<'a> {
+    api: &'a str,
+    pr: &'a str,
+    referer: &'a str,
+    ua: &'a str,
+}
+
 async fn fetch_quark_uc_dir(
-    api: &str,
-    pr: &str,
+    ctx: &QuarkUcApi<'_>,
     pwd_id: &str,
     stoken: &str,
     pdir_fid: &str,
     cookie: &str,
-    referer: &str,
-    ua: &str,
 ) -> Result<Vec<Value>, String> {
     let enc_stoken: String = url::form_urlencoded::byte_serialize(stoken.as_bytes()).collect();
     let mut all = Vec::new();
@@ -1163,9 +1167,9 @@ async fn fetch_quark_uc_dir(
     for page in 1..=5 {
         let url = format!(
             "{}/1/clouddrive/share/sharepage/detail?pr={}&fr=pc&pwd_id={}&stoken={}&pdir_fid={}&force=0&_page={}&_size={}&_fetch_banner=0&_fetch_share=1&_fetch_total=1&_sort=file_type:asc,file_name:asc",
-            api, pr, pwd_id, enc_stoken, pdir_fid, page, PAGE_SIZE
+            ctx.api, ctx.pr, pwd_id, enc_stoken, pdir_fid, page, PAGE_SIZE
         );
-        let v = pan_json_get(&url, cookie, referer, ua).await?;
+        let v = pan_json_get(&url, cookie, ctx.referer, ctx.ua).await?;
         let list = v["data"]["list"].as_array().cloned().unwrap_or_default();
         let count = list.len();
         all.extend(list);
@@ -1205,12 +1209,7 @@ async fn pan_http_json(
     post_body: Option<&Value>,
     extra_headers: Vec<(String, String)>,
 ) -> Result<Value, String> {
-    let opts = http::Opts {
-        headers: extra_headers,
-        timeout_secs: 10,
-        post_body: post_body.map(|b| b.to_string()),
-        ..Default::default()
-    };
+    let opts = http::Opts::new(extra_headers, 10, post_body.map(|b| b.to_string()));
     http::fetch_json(url, &opts).await
 }
 
@@ -1653,7 +1652,8 @@ pub async fn ipc_list_share(args: &Value) -> Value {
             break;
         }
         scanned_dirs += 1;
-        let items = fetch_quark_uc_dir(api, pr, &pwd_id, &stoken, &cur_pdir, &cookie, referer, ua)
+        let qctx = QuarkUcApi { api, pr, referer, ua };
+        let items = fetch_quark_uc_dir(&qctx, &pwd_id, &stoken, &cur_pdir, &cookie)
             .await
             .unwrap_or_default();
         for item in items {

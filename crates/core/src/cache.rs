@@ -564,7 +564,7 @@ fn parse_iv_bytes(iv_hex: Option<&str>, seq: u64) -> [u8; 16] {
 fn decrypt_aes128_cbc(ciphertext: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
     use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
     type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
         return Err("AES-128 分片长度不是 16 字节倍数".into());
     }
     let mut buf = ciphertext.to_vec();
@@ -1155,10 +1155,8 @@ fn status_json(e: &CacheEntry) -> Value {
     let key = key_of(&e.url);
     let progress = if e.status == "ready" {
         100
-    } else if e.total > 0 {
-        ((e.done.saturating_mul(100)) / e.total).min(99)
     } else {
-        0
+        e.done.saturating_mul(100).checked_div(e.total).unwrap_or(0).min(99)
     };
     let is_hls_dir = hls_manifest_path(&key).exists();
     let stream_url = if is_hls_dir {
@@ -1279,7 +1277,7 @@ pub fn list() -> Value {
                 if let Some((sess, done, bytes)) = load_or_init_hls_session(&stem) {
                     let total = sess.manifest.segs.len() as u64;
                     let is_ready = total > 0 && done >= total;
-                    let progress = if is_ready { 100 } else if total > 0 { ((done.saturating_mul(100)) / total).min(99) } else { 0 };
+                    let progress = if is_ready { 100 } else { done.saturating_mul(100).checked_div(total).unwrap_or(0).min(99) };
                     let (mut title, mut url) = ("在线缓存影片".to_string(), String::new());
                     if let Ok(raw_m) = std::fs::read_to_string(meta_path_for(&stem)) {
                         if let Ok(mv) = serde_json::from_str::<Value>(&raw_m) {
@@ -1786,7 +1784,7 @@ pub async fn save(app: &tauri::AppHandle, args: &Value) -> Value {
         let key_c = key.clone();
         let ext = entry.ext.clone();
         let fname = filename.clone();
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let picked = app_c
                 .dialog()
                 .file()
@@ -1807,7 +1805,7 @@ pub async fn save(app: &tauri::AppHandle, args: &Value) -> Value {
             }
         })
         .await
-        .unwrap_or_else(|e| json!({ "ok": false, "error": format!("保存任务异常: {}", e) }));
+        .unwrap_or_else(|e| json!({ "ok": false, "error": format!("保存任务异常: {}", e) }))
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]

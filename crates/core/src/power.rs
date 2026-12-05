@@ -100,7 +100,7 @@ mod imp {
     static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
     pub fn apply(on: bool) {
-        let mut g = CHILD.lock().unwrap();
+        let mut g = CHILD.lock().unwrap_or_else(|e| e.into_inner());
         if on {
             if g.is_none() {
                 match Command::new("caffeinate").arg("-dims").spawn() {
@@ -116,7 +116,7 @@ mod imp {
     }
 
     pub fn shutdown() {
-        if let Some(mut c) = CHILD.lock().unwrap().take() { let _ = c.kill(); let _ = c.wait(); }
+        if let Some(mut c) = CHILD.lock().unwrap_or_else(|e| e.into_inner()).take() { let _ = c.kill(); let _ = c.wait(); }
     }
 }
 

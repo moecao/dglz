@@ -454,10 +454,8 @@ pub async fn auto_match_chinese(title: &str, file_name: &str) -> Vec<Value> {
     }
 
     let mut candidates: Vec<(String, String, String)> = Vec::new();
-    for res in join_all(search_futs).await {
-        if let Ok(list) = res {
-            candidates.extend(list);
-        }
+    for list in join_all(search_futs).await.into_iter().flatten() {
+        candidates.extend(list);
     }
     candidates.sort_by_key(|(name, _, _)| std::cmp::Reverse(subtitle_lang_score(name)));
     candidates.truncate(6);

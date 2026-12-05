@@ -54,7 +54,9 @@
 ---
 
 ## 阶段 5：持续精进循环（永不收工）
-- [ ] **OPT-LOOP**：全仓多维度二次深度审计（稳定性 / 安全 / 正确性 / 量化性能 / 体验 / 工程化），新发现项按 P0/P1/P2 入队持续迭代
+- [~] **OPT-LOOP**：全仓多维度二次深度审计（稳定性 / 安全 / 正确性 / 量化性能 / 体验 / 工程化），新发现项按 P0/P1/P2 入队持续迭代
+  - [x] **OPT-1（P1 稳定性）**：消除全仓生产源码中残留的 `.unwrap()` 潜在 panic 点（`cred.rs` `p.parent()`、macOS `power.rs` `CHILD.lock()`、`update.rs` `COM`/`LPT` 保留名校验）
+  - [x] **OPT-2（P2 工程化）**：清零全仓 32 条存量 `clippy::all` 警告，实现 `cargo clippy --workspace --no-deps -- -D warnings` 零警告通过
 
 ---
 

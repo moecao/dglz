@@ -30,8 +30,8 @@ fn is_windows_reserved(stem: &str) -> bool {
     if matches!(s.as_str(), "CON" | "PRN" | "AUX" | "NUL") { return true; }
     if s.len() == 4 {
         let digit = |c: char| matches!(c, '1'..='9');
-        if let Some(rest) = s.strip_prefix("COM") { if rest.len() == 1 && digit(rest.chars().next().unwrap()) { return true; } }
-        if let Some(rest) = s.strip_prefix("LPT") { if rest.len() == 1 && digit(rest.chars().next().unwrap()) { return true; } }
+        if let Some(rest) = s.strip_prefix("COM") { if rest.len() == 1 && rest.chars().next().is_some_and(digit) { return true; } }
+        if let Some(rest) = s.strip_prefix("LPT") { if rest.len() == 1 && rest.chars().next().is_some_and(digit) { return true; } }
     }
     false
 }
@@ -46,7 +46,10 @@ pub fn safe_file_name(name: &str) -> Option<String> {
     // 先匹配更长的复合扩展名（.app.tar.gz 优先于 .tar.gz），再逐一回退到短后缀
     let ext = [".app.tar.gz", ".appimage", ".tar.gz", ".zip", ".exe", ".dmg", ".deb", ".apk"]
         .iter().find(|e| lower.ends_with(**e));
-    let ext = match ext { Some(e) => *e, None => return None };
+    let ext = {
+        let e = ext?;
+        *e
+    };
     // 去掉扩展名后的主名不能是 Windows 保留设备名，也不能以点/空格结尾
     let stem = &base[..base.len() - ext.len()];
     if stem.is_empty() || stem.ends_with('.') || stem.ends_with(' ') || is_windows_reserved(stem) { return None; }
