@@ -370,6 +370,12 @@ async fn heartbeat() {
 /// 启动后台循环：设备心跳 2s、记录拉取 60s；登录态每个 tick 检查，登出后自动空转
 pub fn start(app: &AppHandle) {
     let _ = APP.set(app.clone());
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if state::snapshot()["preferences"]["alwaysOnTop"].as_bool() == Some(true) {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.set_always_on_top(true);
+        }
+    }
     tauri::async_runtime::spawn(async {
         if !token().is_empty() { let _ = upload().await; }
         let mut last_pull = Instant::now() - PULL_EVERY;

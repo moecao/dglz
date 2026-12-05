@@ -32,4 +32,5 @@
 
 | 时间 | 编号 | 提交哈希 | 改动摘要 | 验证结果 |
 | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-05 16:51 | P1-1 | pending | 修复 `cover.rs` `with_width` 覆盖原签名且拼出 `??w=`/`?&w=` 的缺陷，已有 `w` 参数不重复追加 | `cover::tests` 7/7 通过，`cargo check` 0 warning |
+| 2026-12-05 16:51 | P1-1 | `38f51e4` | 修复 `cover.rs` `with_width` 覆盖原签名且拼出 `??w=`/`?&w=` 的缺陷，已有 `w` 参数不重复追加 | `cover::tests` 7/7 通过，`cargo check` 0 warning |
+| 2026-12-05 16:52 | P1-2 | pending | 修复 `app.js` 缓存抽屉查错 URL、清除 4 处内联 `onerror=` 满足 CSP、修 `makeCard`/`aggregateClasses`/`.ep`、启动恢复 `alwaysOnTop`、对齐 `cover-queue.test.js` 并同步双壳 UI | `cargo check` 0 warning、前端 3/3 单测通过 |

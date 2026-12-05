@@ -16,4 +16,12 @@ assert(appJs.includes("url.includes('/authed/')"), '必须识别网盘认证流 
 const crossCap = JSON.parse(fs.readFileSync(path.resolve(uiDir, '../src-tauri/capabilities/default.json'), 'utf8'));
 assert(crossCap.permissions.includes('core:window:allow-set-always-on-top'), 'Cross default.json 缺少 allow-set-always-on-top');
 
+// 严格 CSP：任何 HTML / JS 模板中不得残留内联事件处理器（onerror= 等）
+for (const fname of ['index.html', 'mini.html', 'app.js', 'mini.js']) {
+  const txt = fs.readFileSync(path.join(uiDir, fname), 'utf8');
+  assert(!/\son(?:error|click|load|change|input)\s*=/i.test(txt), `${fname} 不得包含内联事件处理器`);
+}
+assert(!appJs.includes('S.aggregateSections'), '应使用 S.aggregateClasses 而非 S.aggregateSections');
+assert(!appJs.includes("'ep-btn'"), '磁力选集按钮应使用 .ep 类名');
+
 console.log('mini-player tests passed');

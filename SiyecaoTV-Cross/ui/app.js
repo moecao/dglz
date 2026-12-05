@@ -514,9 +514,6 @@ function makeCard(item, opts = {}) {
   if (!coverSrc) {
     showFallbackTitle();
     healCardCover();
-  } else if (S.prefs.coverWarm === true) {
-    // 封面预合开启时：卡片可见即后台预匹配封面进本地缓存，下次渲染秒开（item 6/7）
-    coverQueue.register(card);
   }
   const image = card.querySelector('img');
   if (image) {
@@ -875,7 +872,7 @@ async function loadAggregateCategory(tid, page, append) {  if (S.aggregateLoadin
       }
       return;
     }
-    const curSec = (S.aggregateSections || []).find(s => s.typeId === tid);
+    const curSec = (S.aggregateClasses || []).find(s => s.typeId === tid);
     const hkMode = isHKCategoryName(tid) || isHKCategoryName(curSec && curSec.typeName);
     const cleanList = hkMode ? filterHKCantonese(list) : list;
     let appendedFresh = [];
@@ -1971,7 +1968,7 @@ function renderMagnetHero(info) {
   S.magnetMediaInfo = info;
   const proxiedCover = info.cover ? coverUrl(info.cover, '', info.title || '') : '';
   const posterHtml = proxiedCover
-    ? `<div class="magnet-hero-poster"><img src="${escapeHtml(proxiedCover)}" alt="${escapeHtml(info.title || '')}" referrerpolicy="no-referrer" onerror="this.parentElement.style.display='none'" /></div>`
+    ? `<div class="magnet-hero-poster"><img src="${escapeHtml(proxiedCover)}" alt="${escapeHtml(info.title || '')}" referrerpolicy="no-referrer" /></div>`
     : '';
   const metaParts = [];
   if (info.enTitle) metaParts.push(escapeHtml(info.enTitle));
@@ -1993,6 +1990,12 @@ function renderMagnetHero(info) {
       ${info.summary ? `<p class="magnet-hero-summary">${escapeHtml(info.summary)}</p>` : ''}
       ${actorsHtml}
     </div>`;
+  const heroPosterImg = hero.querySelector('.magnet-hero-poster img');
+  if (heroPosterImg) {
+    heroPosterImg.addEventListener('error', () => {
+      if (heroPosterImg.parentElement) heroPosterImg.parentElement.style.display = 'none';
+    });
+  }
   hero.querySelectorAll('.actor-chip').forEach(btn => {
     btn.addEventListener('click', () => {
       const actor = btn.dataset.actor || '';
@@ -2059,7 +2062,7 @@ function renderMagnetSearchCards(items, mediaInfo) {
     const qTag = qLabel ? `<span class="status-pill downloading">${escapeHtml(qLabel)}</span>` : '';
     const fallbackBox = makeThumbFallbackHtml(info?.title || itemTitleOf(it), qLabel || it.source || 'BT');
     const thumbHtml = cover
-      ? `<img class="magnet-list-thumb" src="${escapeHtml(cover)}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML=this.dataset.fb" data-fb="${escapeHtml(fallbackBox)}" />`
+      ? `<img class="magnet-list-thumb" src="${escapeHtml(cover)}" alt="" referrerpolicy="no-referrer" />`
       : fallbackBox;
     el.innerHTML = `${thumbHtml}
       <div class="magnet-list-body">
@@ -2076,6 +2079,12 @@ function renderMagnetSearchCards(items, mediaInfo) {
         <button class="btn ghost small-btn mag-dl-btn" type="button">+ 离线</button>
         <button class="btn ghost small-btn mag-copy-btn" type="button">复制</button>
       </div>`;
+    const thumbImg = el.querySelector('.magnet-list-thumb');
+    if (thumbImg) {
+      thumbImg.addEventListener('error', () => {
+        thumbImg.outerHTML = fallbackBox;
+      });
+    }
     el.querySelector('.mag-play-btn').addEventListener('click', e => { e.stopPropagation(); playMagnet(it, it.title); });
     el.querySelector('.mag-dl-btn').addEventListener('click', e => { e.stopPropagation(); addMagnetOffline(it, it.title); });
     el.querySelector('.mag-copy-btn').addEventListener('click', e => { e.stopPropagation(); copyText(it.magnet, '已复制磁力链接'); });
@@ -2406,11 +2415,18 @@ async function loadDetailActors(video, token) {
       const card = document.createElement('div');
       card.className = 'actor-card';
       card.title = `${a.name}${a.role ? ' · ' + a.role : ''}（点击查看全部作品）`;
-      const initial = escapeHtml((a.name || '?').slice(0, 1));
+      const initialRaw = (a.name || '?').slice(0, 1);
+      const initial = escapeHtml(initialRaw);
       const avHtml = a.avatar
-        ? `<div class="actor-avatar"><img src="${escapeHtml(coverUrl(a.avatar, '', a.name))}" alt="${escapeHtml(a.name)}" referrerpolicy="no-referrer" onerror="this.parentElement.textContent='${initial}'" /></div>`
+        ? `<div class="actor-avatar"><img src="${escapeHtml(coverUrl(a.avatar, '', a.name))}" alt="${escapeHtml(a.name)}" referrerpolicy="no-referrer" /></div>`
         : `<div class="actor-avatar">${initial}</div>`;
       card.innerHTML = `${avHtml}<div class="actor-card-name">${escapeHtml(a.name)}</div>`;
+      const avImg = card.querySelector('.actor-avatar img');
+      if (avImg) {
+        avImg.addEventListener('error', () => {
+          if (avImg.parentElement) avImg.parentElement.textContent = initialRaw;
+        });
+      }
       card.addEventListener('click', () => openActorWorks(a.name, a.id || ''));
       frag.appendChild(card);
     }
@@ -2618,14 +2634,14 @@ async function searchAndAttachMagnets(title) {
   wrap.className = 'episodes';
   for (const it of r.items.slice(0, 12)) {
     const b = document.createElement('button');
-    b.className = 'ep-btn';
+    b.className = 'ep';
     b.title = it.title || '';
     b.textContent = `[P2P·做种${it.seeders || 0}] ${(it.title || '').slice(0, 18)} (${it.size || ''})`;
     b.addEventListener('click', () => playMagnet(it, S.detail?.video?.name || it.title));
     wrap.appendChild(b);
 
     const dlBtn = document.createElement('button');
-    dlBtn.className = 'ep-btn';
+    dlBtn.className = 'ep';
     dlBtn.title = '添加到离线缓存下载页';
     dlBtn.textContent = '+离线';
     dlBtn.addEventListener('click', () => addMagnetOffline(it, S.detail?.video?.name || it.title));
@@ -4115,10 +4131,14 @@ function bindPlayerControls() {
     $('#line-drawer').classList.add('hidden');
     $('#ep-drawer').classList.add('hidden');
     if (!cd.classList.contains('hidden')) {
+      const targetUrl = P.cacheSourceUrl || P.currentUrl || '';
+      const displayUrl = P.p2pStreamId ? (P.currentRaw || targetUrl) : targetUrl;
       const inp = $('#cache-url-input');
-      if (inp) inp.value = P.currentUrl || P.currentRaw || '';
-      if (P.currentUrl && API.cacheStatus) {
-        API.cacheStatus({ url: P.currentUrl }).then(updateCacheUI).catch(() => {});
+      if (inp) inp.value = displayUrl;
+      if (P.p2pStreamId && API.magnetStatus) {
+        API.magnetStatus({ streamId: P.p2pStreamId }).then(updateCacheUI).catch(() => {});
+      } else if (targetUrl && API.cacheStatus) {
+        API.cacheStatus({ url: targetUrl }).then(updateCacheUI).catch(() => {});
       }
     }
   });
@@ -4138,11 +4158,12 @@ function bindPlayerControls() {
     }
   });
   $('#cache-retry-btn').addEventListener('click', () => {
-    if (P.currentUrl) startMediaCache(P.currentUrl);
+    const targetUrl = P.cacheSourceUrl || P.currentUrl;
+    if (targetUrl) startMediaCache(targetUrl);
   });
   $('#cache-copy-btn').addEventListener('click', async () => {
     const inp = $('#cache-url-input');
-    const txt = (inp && inp.value) || P.currentUrl || P.currentRaw || '';
+    const txt = (inp && inp.value) || P.cacheSourceUrl || P.currentRaw || P.currentUrl || '';
     if (!txt) { toast('暂无可复制的下载地址'); return; }
     const ok = await copyText(txt, '已复制下载地址');
     if (!ok) toast('复制失败，请手动选中输入框复制');
@@ -5768,8 +5789,14 @@ async function openMagnetPreview(item) {
   if (posterBox) {
     const fb = makeThumbFallbackHtml(info.title || item.title, item.quality || 'PREVIEW', 'magnet-thumb-gen');
     posterBox.innerHTML = cover
-      ? `<img src="${escapeHtml(cover)}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML=this.dataset.fb" data-fb="${escapeHtml(fb)}" /><div class="poster-fallback hidden"></div>`
+      ? `<img src="${escapeHtml(cover)}" alt="" referrerpolicy="no-referrer" /><div class="poster-fallback hidden"></div>`
       : fb;
+    const prevImg = posterBox.querySelector('img');
+    if (prevImg) {
+      prevImg.addEventListener('error', () => {
+        posterBox.innerHTML = fb;
+      });
+    }
   }
   $('#mag-prev-title').textContent = item.title || '';
   $('#mag-prev-meta').textContent = [item.quality, item.size, `做种 ${Number(item.seeders || 0)}`, item.source].filter(Boolean).join(' · ');

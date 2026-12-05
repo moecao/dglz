@@ -23,7 +23,7 @@
 
 ## 阶段 2：P1 逻辑缺陷、安全隐私加固与存量单测全绿
 - [x] **P1-1**：修复 `crates/core/src/cover.rs` 中 `with_width` 查询串拼接错误（保留原签名 query、消除 `??w=480` / `?&w=480`）+ 补充回归测试
-- [ ] **P1-2**：修复前端 `ui/app.js` 播放器缓存抽屉误传本地代理地址导致进度归零及「另存到本地」锁死、4 处内联 `onerror=` 违反 CSP、`makeCard` 误传 `<div>`、`S.aggregateSections` 拼写错误、`.ep-btn` 样式缺失、启动恢复主窗口 `alwaysOnTop` 及 `cover-queue.test.js` 单测对齐（同步双壳 UI）
+- [x] **P1-2**：修复前端 `ui/app.js` 播放器缓存抽屉误传本地代理地址导致进度归零及「另存到本地」锁死、4 处内联 `onerror=` 违反 CSP、`makeCard` 误传 `<div>`、`S.aggregateSections` 拼写错误、`.ep-btn` 样式缺失、启动恢复主窗口 `alwaysOnTop` 及 `cover-queue.test.js` 单测对齐（同步双壳 UI）
 - [ ] **P1-3**：修复 `crates/core/src/logx.rs` 日志脱敏条件写反（默认脱敏用户目录路径）与短密钥/提取码漏脱敏问题，恢复 `logx::tests::redacts_secrets`
 - [ ] **P1-4**：安全与跨平台凭据/网络加固：`panCookies` 迁入 `cred.rs` 系统凭据库（落盘抹除明文，macOS 避免命令行暴露密钥）、`http.rs` 首跳与重定向统一接入异步防 SSRF 私网拦截（消除同步阻塞 `to_socket_addrs`）、Linux `power.rs` 消除 `DISPLAY` shell 注入并在停止时恢复 DPMS
 - [ ] **P1-5**：修复 `crates/core/src/lib.rs`、`state.rs`、`sync.rs` 跨平台与异步阻塞问题：`pick_file`/`pick_folder` 移入 `spawn_blocking` 且补齐移动端 `#[cfg]`、恢复四平台 + iOS 设备名与 `DEVICE_TYPE`、默认缓存目录改用标准 `data_dir` 避免污染程序同级目录（兼容已有缓存目录平滑读取）
