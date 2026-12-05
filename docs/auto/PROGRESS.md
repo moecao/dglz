@@ -14,4 +14,5 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-05 15:39 | INIT-1 | `60240ec` | 创建 `auto/optimize` 分支与 `docs/auto/` 治理文档，记录基线 | git 检查通过 |
 | 2026-12-05 15:41 | INIT-2 | `1072fa4` | 通过 `.drectve` 清单修复 Win 下 `cargo test` `0xc0000139`；删除双壳冗余 profile 消除 2 条 workspace warning | `cargo check` 0 warning；测试可原生执行 |
-| 2026-12-05 16:42 | P0-1 | pending | `cache.rs`/`proxy.rs` 新增 `safe_cache_id`/`safe_cache_file_name` 白名单与 `remove_in` `canonicalize` 防符号链接逃逸，拒绝路径穿越与盘符注入 | `cache::tests` 4/4 通过，`cargo check` 0 warning |
+| 2026-12-05 16:42 | P0-1 | `04e13f9` | `cache.rs`/`proxy.rs` 新增 `safe_cache_id`/`safe_cache_file_name` 白名单与 `remove_in` `canonicalize` 防符号链接逃逸，拒绝路径穿越与盘符注入 | `cache::tests` 4/4 通过，`cargo check` 0 warning |
+| 2026-12-05 16:44 | P0-2 | pending | 修复 `update.rs` SHA256 128位格式错、新增 `http::send` 流式验证下载突破 64MB 限制、修复多资产哈希误匹配与 macOS/多端按架构选包、`release.yml` 全资产生成 `.sha256` | `update::tests` 全通过，`cargo check` 0 warning |

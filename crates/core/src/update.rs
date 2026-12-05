@@ -56,29 +56,105 @@ pub fn safe_file_name(name: &str) -> Option<String> {
 /// 刚通过 SHA256 校验的安装包（路径 + 哈希）。install 只会启动它，且启动前重新校验。
 static VERIFIED: once_cell::sync::Lazy<parking_lot::Mutex<Option<(std::path::PathBuf, String)>>> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
 
-/// 按平台从发布资源里挑选安装包（排除 uninstall / sha256 文件）
+/// 按平台和 CPU 架构从发布资源里挑选安装包（排除 uninstall / sha256 / sig 文件）
 pub fn pick_asset(names: &[String]) -> Option<usize> {
+    pick_asset_for(names, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub fn pick_asset_for(names: &[String], os: &str, arch: &str) -> Option<usize> {
     let low: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
-    let pos = |f: &dyn Fn(&str) -> bool| low.iter().position(|n| f(n) && !n.ends_with(".sha256"));
-    #[cfg(windows)]
-    let pick = pos(&|n| n.ends_with(".exe") && !n.contains("uninstall"))
-        .or_else(|| pos(&|n| n.contains("windows") && (n.ends_with(".zip") || n.ends_with(".exe"))))
-        .or_else(|| pos(&|n| n.ends_with(".zip")));
-    #[cfg(target_os = "macos")]
-    let pick = pos(&|n| n.ends_with(".dmg") && !n.contains("windows") && !n.contains("linux"))
-        .or_else(|| pos(&|n| (n.contains("mac") || n.contains("macos") || n.contains("darwin") || n.contains("aarch64") || n.contains("apple")) && n.ends_with(".app.tar.gz")))
-        .or_else(|| pos(&|n| n.contains("mac") && n.ends_with(".zip")))
-        .or_else(|| pos(&|n| n.ends_with(".zip")));
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    let pick = pos(&|n| n.ends_with(".appimage"))
-        .or_else(|| pos(&|n| n.ends_with(".deb")))
-        .or_else(|| pos(&|n| (n.contains("linux") || n.contains("x86_64")) && n.ends_with(".tar.gz")))
-        .or_else(|| pos(&|n| n.ends_with(".zip")));
-    #[cfg(target_os = "android")]
-    let pick = pos(&|n| n.ends_with(".apk"));
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android")))]
-    let pick = pos(&|n| n.ends_with(".zip"));
-    pick
+    let pos = |f: &dyn Fn(&str) -> bool| {
+        low.iter()
+            .position(|n| f(n) && !n.ends_with(".sha256") && !n.ends_with(".sig"))
+    };
+    let is_arm = arch == "aarch64" || arch == "arm";
+    match os {
+        "windows" => {
+            let prefer_arm = |n: &str| n.contains("arm64") || n.contains("aarch64");
+            let prefer_x64 = |n: &str| n.contains("x64") || n.contains("x86_64") || n.contains("amd64");
+            pos(&|n| {
+                n.ends_with(".exe")
+                    && !n.contains("uninstall")
+                    && if is_arm { prefer_arm(n) } else { !prefer_arm(n) }
+            })
+            .or_else(|| pos(&|n| n.ends_with(".exe") && !n.contains("uninstall")))
+            .or_else(|| pos(&|n| n.contains("windows") && (n.ends_with(".zip") || n.ends_with(".exe"))))
+            .or_else(|| {
+                pos(&|n| {
+                    n.ends_with(".zip") && if is_arm { prefer_arm(n) } else { prefer_x64(n) || !prefer_arm(n) }
+                })
+            })
+            .or_else(|| pos(&|n| n.ends_with(".zip")))
+        }
+        "macos" => {
+            let mac_ok = |n: &str| !n.contains("windows") && !n.contains("linux");
+            let has_arm = |n: &str| n.contains("aarch64") || n.contains("arm64") || n.contains("apple");
+            let has_x64 = |n: &str| n.contains("x64") || n.contains("x86_64") || n.contains("intel");
+            pos(&|n| {
+                n.ends_with(".dmg")
+                    && mac_ok(n)
+                    && if is_arm { has_arm(n) } else { has_x64(n) }
+            })
+            .or_else(|| {
+                pos(&|n| {
+                    n.ends_with(".dmg")
+                        && mac_ok(n)
+                        && if is_arm { !has_x64(n) } else { !has_arm(n) }
+                })
+            })
+            .or_else(|| pos(&|n| n.ends_with(".dmg") && mac_ok(n)))
+            .or_else(|| {
+                pos(&|n| {
+                    (n.contains("mac") || n.contains("macos") || n.contains("darwin") || has_arm(n) || has_x64(n))
+                        && n.ends_with(".app.tar.gz")
+                        && if is_arm { !has_x64(n) } else { !has_arm(n) }
+                })
+            })
+            .or_else(|| pos(&|n| n.contains("mac") && n.ends_with(".zip")))
+            .or_else(|| pos(&|n| n.ends_with(".zip")))
+        }
+        "linux" => {
+            let has_arm = |n: &str| n.contains("aarch64") || n.contains("arm64");
+            let arch_ok = |n: &str| if is_arm { has_arm(n) } else { !has_arm(n) };
+            pos(&|n| n.ends_with(".appimage") && arch_ok(n))
+                .or_else(|| pos(&|n| n.ends_with(".appimage")))
+                .or_else(|| pos(&|n| n.ends_with(".deb") && arch_ok(n)))
+                .or_else(|| pos(&|n| n.ends_with(".deb")))
+                .or_else(|| pos(&|n| (n.contains("linux") || n.contains("x86_64") || n.contains("amd64")) && n.ends_with(".tar.gz")))
+                .or_else(|| pos(&|n| n.ends_with(".zip")))
+        }
+        "android" => {
+            let is_arm32 = arch == "arm";
+            pos(&|n| n.ends_with(".apk") && n.contains("universal"))
+                .or_else(|| {
+                    pos(&|n| {
+                        n.ends_with(".apk")
+                            && if is_arm32 {
+                                n.contains("armeabi") || n.contains("armv7") || n.contains("arm32")
+                            } else if arch == "aarch64" {
+                                n.contains("arm64") || n.contains("aarch64")
+                            } else {
+                                n.contains(arch)
+                            }
+                    })
+                })
+                .or_else(|| pos(&|n| n.ends_with(".apk")))
+        }
+        _ => pos(&|n| n.ends_with(".zip")),
+    }
+}
+
+fn is_installable_asset(name: &str) -> bool {
+    let low = name.to_lowercase();
+    if cfg!(windows) {
+        low.ends_with(".exe")
+    } else if cfg!(target_os = "macos") {
+        low.ends_with(".dmg")
+    } else if cfg!(target_os = "android") {
+        low.ends_with(".apk")
+    } else {
+        low.ends_with(".appimage") || low.ends_with(".deb")
+    }
 }
 
 /// 启动已校验安装包：Windows .exe 直接运行；macOS 挂载 dmg；Linux 运行 AppImage/deb；Android 调用 pm install。
@@ -111,8 +187,12 @@ pub fn install() -> Value {
     } else if cfg!(target_os = "android") {
         std::process::Command::new("pm").args(["install", "-r", &name]).spawn().map(|_| ()).map_err(|e| e.to_string())
     } else {
+        let lower = name.to_lowercase();
+        if lower.ends_with(".tar.gz") || lower.ends_with(".zip") {
+            return json!({ "ok": false, "error": "该更新包为压缩包，请手动解压覆盖安装" });
+        }
         let _ = std::process::Command::new("chmod").arg("+x").arg(&name).status();
-        if name.to_lowercase().ends_with(".deb") {
+        if lower.ends_with(".deb") {
             std::process::Command::new("pkexec").args(["dpkg", "-i", &name]).spawn().map(|_| ()).map_err(|e| e.to_string())
         } else {
             std::process::Command::new(&name).spawn().map(|_| ()).map_err(|e| e.to_string())
@@ -122,6 +202,43 @@ pub fn install() -> Value {
         Ok(_) => json!({ "ok": true }),
         Err(e) => json!({ "ok": false, "error": format!("启动安装程序失败: {}", e) }),
     }
+}
+
+/// 从多资产发布说明中精确匹配属于 `asset_name` 的 SHA256：
+/// 1) 优先从包含 `asset_name`（不区分大小写）的行中提取；
+/// 2) 仅当文本里总共只有唯一 1 个 64 位哈希时，才回退为全局首个哈希（防止多平台发布拿错他平台哈希）。
+pub fn find_sha256_for_asset(text: &str, asset_name: &str) -> Option<String> {
+    let needle = asset_name.trim().to_lowercase();
+    if !needle.is_empty() {
+        for line in text.lines() {
+            if line.to_lowercase().contains(&needle) {
+                if let Some(h) = find_sha256(line) {
+                    return Some(h);
+                }
+            }
+        }
+    }
+    let mut found: Vec<String> = Vec::new();
+    let lower = text.to_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 64 <= bytes.len() {
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_hexdigit();
+        let after_ok = i + 64 == bytes.len() || !bytes[i + 64].is_ascii_hexdigit();
+        if before_ok && after_ok && bytes[i..i + 64].iter().all(|b| b.is_ascii_hexdigit()) {
+            let h = lower[i..i + 64].to_string();
+            if !found.contains(&h) {
+                found.push(h);
+                if found.len() > 1 {
+                    return None;
+                }
+            }
+            i += 64;
+            continue;
+        }
+        i += 1;
+    }
+    found.into_iter().next()
 }
 
 /// 从发布说明中找 64 位十六进制 SHA256（可带 sha256 字样前缀）
@@ -142,10 +259,8 @@ pub fn find_sha256(text: &str) -> Option<String> {
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
-    let result = h.finalize();
-    let h128 = u128::from_be_bytes(result[..16].try_into().unwrap());
-    let h128b = u128::from_be_bytes(result[16..].try_into().unwrap());
-    format!("{:064x}{:064x}", h128, h128b)
+    // 逐字节两位小写十六进制：标准 64 字符 SHA256 摘要（此前误用 {:064x} 拼两个 u128，输出 128 字符恒校验失败）
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 /// 只允许 https 的 GitHub 发布下载地址，且仓库限定为 moecao/dglz。
@@ -185,9 +300,87 @@ pub async fn check() -> Value {
         let name = asset["name"].as_str().unwrap_or("").to_string();
         let sha_asset = assets.iter().find(|a| nm(a) == format!("{}.sha256", name.to_lowercase())).and_then(|a| a["browser_download_url"].as_str().map(|s| s.to_string()));
         let notes = rel["body"].as_str().unwrap_or("").to_string();
-        return json!({ "ok": true, "current": current, "latest": tag, "notes": notes, "url": asset["browser_download_url"], "name": name, "sha256": find_sha256(&notes), "sha256Url": sha_asset });
+        let note_sha = find_sha256_for_asset(&notes, &name);
+        return json!({ "ok": true, "current": current, "latest": tag, "notes": notes, "url": asset["browser_download_url"], "name": name, "sha256": note_sha, "sha256Url": sha_asset });
     }
     json!({ "ok": true, "current": current, "latest": "" })
+}
+
+/// 流式下载安装包到临时文件并边下载边计算 SHA256，校验通过后原子重命名到 `dest`。
+/// 绕过 `http::request` 的 64MB 内存上限（支持最大 `max_bytes` 安装包，且不占用整包内存）。
+async fn stream_download_verified(
+    url: &str,
+    dest: &std::path::Path,
+    expect_sha256: &str,
+    max_bytes: usize,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let opts = http::Opts { timeout_secs: 600, ..Default::default() };
+    let mut res = http::send(url, &opts).await?;
+    let status = res.status().as_u16();
+    if !(200..400).contains(&status) {
+        return Err(format!("下载失败 {}", status));
+    }
+    if let Some(cl) = res.content_length() {
+        if cl == 0 || cl as usize > max_bytes {
+            return Err(format!("下载体积超限或为空 ({} 字节)", cl));
+        }
+    }
+    let tmp = dest.with_extension(format!(
+        "{}.tmp-{}",
+        dest.extension().and_then(|e| e.to_str()).unwrap_or("part"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut file = match tokio::fs::File::create(&tmp).await {
+        Ok(f) => f,
+        Err(e) => return Err(format!("创建临时文件失败: {}", e)),
+    };
+    let mut hasher = Sha256::new();
+    let mut total: usize = 0;
+    loop {
+        match res.chunk().await {
+            Ok(Some(chunk)) => {
+                total = total.saturating_add(chunk.len());
+                if total > max_bytes {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err("下载文件超过最大体积限制".into());
+                }
+                hasher.update(&chunk);
+                if let Err(e) = file.write_all(&chunk).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(format!("写入失败: {}", e));
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!("下载读取失败: {}", e));
+            }
+        }
+    }
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("刷新写入失败: {}", e));
+    }
+    drop(file);
+    if total == 0 {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err("下载内容为空".into());
+    }
+    let got: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    if got != expect_sha256 {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err("SHA256 校验失败，已丢弃下载内容".into());
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, dest).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("落盘失败: {}", e));
+    }
+    Ok(())
 }
 
 pub async fn download(args: &Value) -> Value {
@@ -195,44 +388,38 @@ pub async fn download(args: &Value) -> Value {
     if !download_url_ok(url) { return json!({ "ok": false, "error": "下载地址不合法：只允许 https 的 GitHub moecao/dglz 发布资源" }); }
     let raw_name = args["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("siyecao-update.zip");
     let name = match safe_file_name(raw_name) { Some(n) => n, None => return json!({ "ok": false, "error": "文件名不合法" }) };
-    // 期望哈希：前端传入，或从同名 .sha256 资源取；都没有就拒绝，不执行未校验的包
-    let mut expect = args["sha256"].as_str().and_then(find_sha256);
+    // 期望哈希：先取精确匹配当前包的 sha256，否则从同名 .sha256 资源拉取；都没有就拒绝
+    let mut expect = args["sha256"].as_str().and_then(|s| find_sha256_for_asset(s, &name));
     if expect.is_none() {
         if let Some(su) = args["sha256Url"].as_str().filter(|u| download_url_ok(u)) {
             match http::fetch_text(su, &gh_opts()).await {
-                Ok(t) => expect = find_sha256(&t),
+                Ok(t) => expect = find_sha256_for_asset(&t, &name).or_else(|| find_sha256(&t)),
                 // #10：拉取校验文件失败此前静默，会导致明明有 SHA256 却报「未提供」而拒绝更新
                 Err(e) => log::warn!("[update] 拉取 SHA256 校验文件失败 {}: {}", su, e),
             }
         }
     }
     let expect = match expect { Some(h) => h, None => return json!({ "ok": false, "error": "该版本没有提供 SHA256，已拒绝下载" }) };
-    let opts = http::Opts { timeout_secs: 600, ..Default::default() };
-    let r = match http::request(url, &opts).await { Ok(r) => r, Err(e) => return json!({ "ok": false, "error": e }) };
-    if !r.ok() || r.body.is_empty() || r.body.len() > MAX_DOWNLOAD { return json!({ "ok": false, "error": format!("下载失败 {}", r.status) }); }
-    let got = sha256_hex(&r.body);
-    if got != expect { return json!({ "ok": false, "error": "SHA256 校验失败，已丢弃下载内容" }); }
-    // Windows 用 USERPROFILE，其余平台用 HOME，取不到则退回临时目录
     let dir = if cfg!(windows) {
         std::env::var("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Downloads")).unwrap_or_else(|_| std::env::temp_dir())
+    } else if cfg!(target_os = "android") {
+        let d = crate::state::data_dir();
+        if d.as_os_str().is_empty() { std::env::temp_dir() } else { d.join("updates") }
     } else {
         std::env::var("HOME").map(|p| std::path::PathBuf::from(p).join("Downloads")).unwrap_or_else(|_| std::env::temp_dir())
     };
     if let Err(e) = std::fs::create_dir_all(&dir) { return json!({ "ok": false, "error": format!("创建下载目录失败: {}", e) }); }
     let dest = dir.join(&name);
-    // 写到同目录下的唯一临时文件，成功后原子重命名；任何失败都清理临时文件，不留半成品。
-    let tmp = dest.with_extension(format!("{}.tmp-{}", name.rsplit_once('.').map(|(_, e)| e).unwrap_or("part"), uuid::Uuid::new_v4().simple()));
-    if let Err(e) = std::fs::write(&tmp, &r.body) {
-        let _ = std::fs::remove_file(&tmp);
-        return json!({ "ok": false, "error": format!("写入失败: {}", e) });
+    if let Err(e) = stream_download_verified(url, &dest, &expect, MAX_DOWNLOAD).await {
+        return json!({ "ok": false, "error": e });
     }
-    if let Err(e) = std::fs::rename(&tmp, &dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return json!({ "ok": false, "error": format!("落盘失败: {}", e) });
-    }
-    *VERIFIED.lock() = Some((dest.clone(), got.clone()));
-    // install() 现已支持四平台启动，所有通过校验的包都可交给它处理
-    json!({ "ok": true, "path": dest.to_string_lossy(), "sha256": got, "installable": true })
+    *VERIFIED.lock() = Some((dest.clone(), expect.clone()));
+    json!({
+        "ok": true,
+        "path": dest.to_string_lossy(),
+        "sha256": expect,
+        "installable": is_installable_asset(&name)
+    })
 }
 
 #[cfg(test)]
@@ -306,9 +493,93 @@ mod tests {
     #[test]
     fn sha256_helpers() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(sha256_hex(b"abc").len(), 64);
         let t = "SHA256: BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  a.zip";
         assert_eq!(find_sha256(t).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert!(find_sha256("no hash here").is_none());
         assert!(find_sha256(&"a".repeat(65)).is_none());
+    }
+
+    #[test]
+    fn macos_and_multiplatform_asset_picking_respects_arch() {
+        let assets = [
+            "SiyecaoTV_v6.4.0_macos_aarch64.dmg",
+            "SiyecaoTV_v6.4.0_macos_aarch64.dmg.sha256",
+            "SiyecaoTV_v6.4.0_macos_x64.dmg",
+            "SiyecaoTV_v6.4.0_macos_x64.dmg.sha256",
+            "SiyecaoTV_v6.4.0_windows_x64-setup.exe",
+            "SiyecaoTV_v6.4.0_linux_amd64.AppImage",
+            "SiyecaoTV_v6.4.0_android.apk",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+        assert_eq!(pick_asset_for(&assets, "macos", "aarch64"), Some(0));
+        assert_eq!(pick_asset_for(&assets, "macos", "x86_64"), Some(2));
+        assert_eq!(pick_asset_for(&assets, "windows", "x86_64"), Some(4));
+        assert_eq!(pick_asset_for(&assets, "linux", "x86_64"), Some(5));
+        assert_eq!(pick_asset_for(&assets, "android", "aarch64"), Some(6));
+    }
+
+    #[test]
+    fn multi_asset_notes_do_not_mismatch_sha256() {
+        let h_win = "1111111111111111111111111111111111111111111111111111111111111111";
+        let h_mac = "2222222222222222222222222222222222222222222222222222222222222222";
+        let notes = format!(
+            "SHA256:\n- SiyecaoTV_v6.4.0_windows_x64-setup.exe: {}\n- SiyecaoTV_v6.4.0_macos_x64.dmg: {}\n",
+            h_win, h_mac
+        );
+        assert_eq!(find_sha256_for_asset(&notes, "SiyecaoTV_v6.4.0_macos_x64.dmg").as_deref(), Some(h_mac));
+        // 若公告中未列出某个包名且存在多个哈希，不能拿其他平台的哈希张冠李戴
+        assert_eq!(find_sha256_for_asset(&notes, "SiyecaoTV_v6.4.0_android.apk"), None);
+        // 单一哈希文本仍允许回退
+        assert_eq!(find_sha256_for_asset(h_win, "any.exe").as_deref(), Some(h_win));
+    }
+
+    #[tokio::test]
+    async fn stream_download_verifies_sha256_and_enforces_max_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let payload = b"hello-siyecao-stream-update-payload-123456";
+        let expected_hash = sha256_hex(payload);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(payload).await;
+                    let _ = s.shutdown().await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("siyecao-upd-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let url = format!("http://127.0.0.1:{}/setup.exe", port);
+        let dest = dir.join("setup.exe");
+
+        // 1. 正常流式下载 + SHA256 校验通过
+        assert!(stream_download_verified(&url, &dest, &expected_hash, 1024).await.is_ok());
+        assert_eq!(std::fs::read(&dest).unwrap().as_slice(), payload);
+
+        // 2. 哈希不匹配必须拒绝且不落盘
+        let bad_dest = dir.join("bad.exe");
+        let wrong_hash = "0".repeat(64);
+        assert!(stream_download_verified(&url, &bad_dest, &wrong_hash, 1024).await.is_err());
+        assert!(!bad_dest.exists());
+
+        // 3. 超过体积上限必须拦截
+        let big_dest = dir.join("big.exe");
+        assert!(stream_download_verified(&url, &big_dest, &expected_hash, 10).await.is_err());
+        assert!(!big_dest.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,7 +12,7 @@
 
 ## 阶段 1：P0 致命缺陷与高危安全漏洞清零（最高优先级）
 - [x] **P0-1**：修复 `crates/core/src/cache.rs` 中 `cache::remove` 任意目录递归删除漏洞（路径穿越/绝对路径注入防护 + canonicalize 边界约束 + 恶意输入回归测试）
-- [ ] **P0-2**：修复 `crates/core/src/update.rs` 与 `cache.rs` 中 SHA256 格式化宽度错误（`{:064x}` → `{:032x}`）、`http::request` 64MB 下载上限阻断大体积安装包、多资产同名匹配 SHA256、macOS 按芯片架构（`aarch64`/`x86_64`）选包及 `.github/workflows/release.yml` 自动生成上传 `.sha256` 校验文件
+- [x] **P0-2**：修复 `crates/core/src/update.rs` 与 `cache.rs` 中 SHA256 格式化宽度错误（`{:064x}` → `{:032x}`）、`http::request` 64MB 下载上限阻断大体积安装包、多资产同名匹配 SHA256、macOS 按芯片架构（`aarch64`/`x86_64`）选包及 `.github/workflows/release.yml` 自动生成上传 `.sha256` 校验文件
 - [ ] **P0-3**：修复 `crates/core/src/proxy.rs` 跨域与防重绑定漏洞：白名单补齐 `tauri://localhost`，`cors()` 动态回显合法请求 `Origin`，为全部 8 条路由统一接入常量时间 Token 校验与 `request_allowed`（Host + Origin）校验
 - [ ] **P0-4**：修复 `crates/core/src/state.rs` 防抖持久化 `schedule_persist` 并发竞态死锁（`DIRTY` 永久卡死丢数据问题），明确循环写盘状态机不变量并补充多线程并发压测回归测试
 - [ ] **P0-5**：迁移完整版 8,275 字节 `douban_catalog.json` 至 `crates/core/assets/douban_catalog.json`（对比双壳 `assets/` 确认无遗漏），恢复豆瓣离线/限流兜底与单测

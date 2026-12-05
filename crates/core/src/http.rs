@@ -132,6 +132,27 @@ fn redirect_target_ok(base: &url::Url, initial_origin: &str, location: &str) -> 
 const MAX_REDIRECTS: usize = 10;
 
 pub async fn request(url: &str, opts: &Opts) -> Result<Response, String> {
+    let mut res = send(url, opts).await?;
+    let status = res.status().as_u16();
+    let content_type = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| format!("读取失败: {}", e))? {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Err("响应体过大".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Response { status, content_type, body })
+}
+
+/// 发起请求并手动逐跳跟随重定向（每跳 SSRF 校验），返回最终非重定向响应；响应体由调用方自行流式读取
+/// （大文件下载用它边读边写盘，避免受 `MAX_BODY` 内存上限约束）。
+pub async fn send(url: &str, opts: &Opts) -> Result<reqwest::Response, String> {
     let secs = if opts.timeout_secs == 0 { 12 } else { opts.timeout_secs };
     let initial_origin = url::Url::parse(url)
         .map(|u| u.origin().ascii_serialization())
@@ -153,7 +174,7 @@ pub async fn request(url: &str, opts: &Opts) -> Result<Response, String> {
         if let Some(b) = &post_body {
             rb = rb.body(b.clone());
         }
-        let mut res = rb
+        let res = rb
             .timeout(Duration::from_secs(secs))
             .send()
             .await
@@ -173,21 +194,7 @@ pub async fn request(url: &str, opts: &Opts) -> Result<Response, String> {
                 return Err("重定向次数过多".into());
             }
         }
-
-        let content_type = res
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let mut body = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(|e| format!("读取失败: {}", e))? {
-            if body.len() + chunk.len() > MAX_BODY {
-                return Err("响应体过大".into());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        return Ok(Response { status, content_type, body });
+        return Ok(res);
     }
     Err("重定向次数过多".into())
 }

@@ -138,7 +138,9 @@ jobs:
         run: |
           f=$(find target/release/bundle/nsis -maxdepth 1 -name '*-setup.exe' | head -1)
           [ -n "$f" ] || { echo "nsis exe not found"; exit 1; }
-          cp -f "$f" "SiyecaoTV_${TAG}_windows_x64-setup.exe"
+          out="SiyecaoTV_${TAG}_windows_x64-setup.exe"
+          cp -f "$f" "$out"
+          sha256sum "$out" > "${out}.sha256"
       - name: Upload Windows installer
         uses: softprops/action-gh-release@v2
         env:
@@ -147,7 +149,9 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           draft: false
           fail_on_unmatched_files: true
-          files: SiyecaoTV_${{ needs.prepare.outputs.tag }}_windows_x64-setup.exe
+          files: |
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_windows_x64-setup.exe
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_windows_x64-setup.exe.sha256
 
   macos:
     needs: [create-release, prepare]
@@ -186,7 +190,9 @@ jobs:
         run: |
           f=$(find "target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -1)
           [ -n "$f" ] || { echo "dmg not found"; exit 1; }
-          cp -f "$f" "SiyecaoTV_${TAG}_macos_${ARCH}.dmg"
+          out="SiyecaoTV_${TAG}_macos_${ARCH}.dmg"
+          cp -f "$f" "$out"
+          shasum -a 256 "$out" > "${out}.sha256"
       - name: Upload macOS DMG
         uses: softprops/action-gh-release@v2
         env:
@@ -195,7 +201,9 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           draft: false
           fail_on_unmatched_files: true
-          files: SiyecaoTV_${{ needs.prepare.outputs.tag }}_macos_*.dmg
+          files: |
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_macos_*.dmg
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_macos_*.dmg.sha256
 
   linux:
     needs: [create-release, prepare]
@@ -288,6 +296,13 @@ jobs:
           deb=$(find target/release/bundle/deb -maxdepth 1 -name '*.deb' | head -1)
           [ -n "$app" ] && cp -f "$app" "SiyecaoTV_${TAG}_linux_amd64.AppImage"
           [ -n "$deb" ] && cp -f "$deb" "SiyecaoTV_${TAG}_linux_amd64.deb"
+          for asset in \
+            "SiyecaoTV_${TAG}_linux_amd64.AppImage" \
+            "SiyecaoTV_${TAG}_linux_amd64.deb" \
+            "SiyecaoTV_${TAG}_linux_x86_64.tar.gz" \
+            "SiyecaoTV_${TAG}_arch_x86_64.pkg.tar.zst"; do
+            [ -f "$asset" ] && sha256sum "$asset" > "${asset}.sha256"
+          done
       - name: Upload Linux packages
         uses: softprops/action-gh-release@v2
         env:
@@ -298,9 +313,13 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_amd64.AppImage
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_amd64.AppImage.sha256
             SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_amd64.deb
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_amd64.deb.sha256
             SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_x86_64.tar.gz
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_linux_x86_64.tar.gz.sha256
             SiyecaoTV_${{ needs.prepare.outputs.tag }}_arch_x86_64.pkg.tar.zst
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_arch_x86_64.pkg.tar.zst.sha256
 
   android:
     needs: [create-release, prepare]
@@ -383,6 +402,7 @@ jobs:
           $bt/zipalign -f -p 4 "$apk" aligned.apk
           $bt/apksigner sign --ks ks.jks --ks-pass pass:"$KS_PASS" --ks-key-alias "$KS_ALIAS" --out "$out" aligned.apk
           $bt/apksigner verify --verbose "$out"
+          sha256sum "$out" > "${out}.sha256"
       - name: Upload APK to release
         uses: softprops/action-gh-release@v2
         env:
@@ -391,7 +411,9 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           draft: false
           fail_on_unmatched_files: true
-          files: SiyecaoTV_${{ needs.prepare.outputs.tag }}_android.apk
+          files: |
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_android.apk
+            SiyecaoTV_${{ needs.prepare.outputs.tag }}_android.apk.sha256
 
   publish-release:
     needs: [prepare, create-release, windows, macos, linux, android]
