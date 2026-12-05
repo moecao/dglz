@@ -55,7 +55,10 @@ mod imp {
         }
     }
 
+    static WIN_CRED_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     pub fn write(target: &str, secret: &str) -> bool {
+        let _guard = WIN_CRED_LOCK.lock();
         let bytes = secret.as_bytes();
         // 先清理旧分片记录
         if let Some(prev) = read_raw(target).and_then(|b| String::from_utf8(b).ok()) {
@@ -82,6 +85,7 @@ mod imp {
     }
 
     pub fn read(target: &str) -> Option<String> {
+        let _guard = WIN_CRED_LOCK.lock();
         let raw = read_raw(target)?;
         if let Ok(s) = std::str::from_utf8(&raw) {
             if let Some(n) = s.strip_prefix(CHUNK_MARKER).and_then(|x| x.parse::<usize>().ok()) {
@@ -98,6 +102,7 @@ mod imp {
     }
 
     pub fn delete(target: &str) -> bool {
+        let _guard = WIN_CRED_LOCK.lock();
         if let Some(prev) = read_raw(target).and_then(|b| String::from_utf8(b).ok()) {
             if let Some(n) = prev.strip_prefix(CHUNK_MARKER).and_then(|s| s.parse::<usize>().ok()) {
                 delete_chunks(target, n);

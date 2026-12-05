@@ -1176,7 +1176,384 @@ async fn fetch_quark_uc_dir(
     Ok(all)
 }
 
-/// 解析网盘分享内容：夸克/UC 原生拉取分享内全部视频文件清单，其它网盘执行测活与标题提取
+fn extract_provider_share_id(provider: &str, url: &str) -> Option<String> {
+    static RE_ALIPAN: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"(?i)(?:alipan|aliyundrive)\.com/s/([A-Za-z0-9_-]+)"));
+    static RE_TIANYI: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"(?i)cloud\.189\.cn/(?:t/|web/share\?code=)([A-Za-z0-9_-]+)"));
+    static RE_115: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"(?i)(?:115|115cdn)\.com/s/([A-Za-z0-9_-]+)"));
+    static RE_BAIDU: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"(?i)pan\.baidu\.com/s/([A-Za-z0-9_-]+)"));
+    static RE_THUNDER: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"(?i)pan\.xunlei\.com/s/([A-Za-z0-9_-]+)"));
+    static RE_PIKPAK: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"(?i)mypikpak\.com/s/([A-Za-z0-9_-]+)"));
+    static RE_139: Lazy<Regex> = Lazy::new(|| crate::logx::re(r"(?i)yun\.139\.com/.*?(?:/i/|linkID=)([A-Za-z0-9_-]+)"));
+    let re = match provider {
+        "aliyun" => &*RE_ALIPAN,
+        "tianyi" => &*RE_TIANYI,
+        "pan115" => &*RE_115,
+        "baidu" => &*RE_BAIDU,
+        "thunder" => &*RE_THUNDER,
+        "pikpak" => &*RE_PIKPAK,
+        "pan139" => &*RE_139,
+        _ => return None,
+    };
+    re.captures(url)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn pan_http_json(
+    url: &str,
+    post_body: Option<&Value>,
+    extra_headers: Vec<(String, String)>,
+) -> Result<Value, String> {
+    let opts = http::Opts {
+        headers: extra_headers,
+        timeout_secs: 10,
+        post_body: post_body.map(|b| b.to_string()),
+        ..Default::default()
+    };
+    http::fetch_json(url, &opts).await
+}
+
+fn pan_video_item(fid: String, name: String, size: u64, extra_token: &str) -> Value {
+    json!({
+        "fid": fid,
+        "pdirFid": "0",
+        "shareFidToken": extra_token,
+        "name": name,
+        "sizeBytes": size,
+        "size": format_pan_size(size),
+        "quality": pan_quality_label(&name),
+    })
+}
+
+async fn list_alipan_share_at(api_base: &str, share_id: &str, pwd: &str) -> Result<(String, String, Vec<Value>), String> {
+    let hdrs = vec![
+        ("Content-Type".into(), "application/json".into()),
+        ("Referer".into(), "https://www.alipan.com/".into()),
+    ];
+    let info = pan_http_json(
+        &format!("{}/adrive/v3/share_link/get_share_by_anonymous", api_base),
+        Some(&json!({ "share_id": share_id })),
+        hdrs.clone(),
+    )
+    .await?;
+    let title = info["share_name"].as_str().unwrap_or("").to_string();
+    let tok_res = pan_http_json(
+        &format!("{}/v2/share_link/get_share_token", api_base),
+        Some(&json!({ "share_id": share_id, "share_pwd": pwd })),
+        hdrs.clone(),
+    )
+    .await?;
+    let stoken = tok_res["share_token"].as_str().unwrap_or("").to_string();
+    if stoken.is_empty() {
+        return Err(tok_res["message"].as_str().unwrap_or("阿里云盘分享已失效或提取码错误").into());
+    }
+    let mut list_hdrs = hdrs;
+    list_hdrs.push(("x-share-token".into(), stoken.clone()));
+    let list_res = pan_http_json(
+        &format!("{}/adrive/v2/file/list_by_share", api_base),
+        Some(&json!({ "share_id": share_id, "parent_file_id": "root", "limit": 100 })),
+        list_hdrs,
+    )
+    .await?;
+    let mut videos = Vec::new();
+    for it in list_res["items"].as_array().into_iter().flatten() {
+        if it["type"].as_str() == Some("folder") {
+            continue;
+        }
+        let name = it["name"].as_str().unwrap_or("").to_string();
+        let fid = it["file_id"].as_str().unwrap_or("").to_string();
+        if !fid.is_empty() && (is_pan_video_name(&name) || it["category"].as_str() == Some("video")) {
+            videos.push(pan_video_item(fid, name, it["size"].as_u64().unwrap_or(0), ""));
+        }
+    }
+    Ok((title, stoken, videos))
+}
+
+async fn play_alipan_share_at(
+    api_base: &str,
+    share_id: &str,
+    stoken: &str,
+    file_id: &str,
+    cookie_or_rt: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let rt = extract_alipan_refresh_token(cookie_or_rt)
+        .ok_or_else(|| "请先登录阿里云盘获取 refresh_token".to_string())?;
+    let tok = pan_http_json(
+        &format!("{}/v2/account/token", api_base),
+        Some(&json!({ "grant_type": "refresh_token", "refresh_token": rt })),
+        vec![("Content-Type".into(), "application/json".into())],
+    )
+    .await?;
+    let access_token = tok["access_token"].as_str().unwrap_or("").to_string();
+    if access_token.is_empty() {
+        return Err("阿里云盘 refresh_token 已过期，请重新登录".into());
+    }
+    let play_res = pan_http_json(
+        &format!("{}/v2/file/get_share_link_video_preview_play_info", api_base),
+        Some(&json!({
+            "share_id": share_id,
+            "file_id": file_id,
+            "category": "live_transcoding",
+            "get_subtitle_info": false
+        })),
+        vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Authorization".into(), format!("Bearer {}", access_token)),
+            ("x-share-token".into(), stoken.to_string()),
+        ],
+    )
+    .await?;
+    let raw_url = play_res["video_preview_play_info"]["live_transcoding_task_list"]
+        .as_array()
+        .and_then(|arr| arr.iter().rev().find_map(|x| x["url"].as_str().filter(|u| !u.is_empty())))
+        .or_else(|| play_res["download_url"].as_str().filter(|u| !u.is_empty()))
+        .unwrap_or("")
+        .to_string();
+    if raw_url.is_empty() {
+        return Err("未能获取阿里云盘视频播放直链".into());
+    }
+    Ok((
+        raw_url,
+        vec![
+            ("Referer".into(), "https://www.alipan.com/".into()),
+            ("Authorization".into(), format!("Bearer {}", access_token)),
+        ],
+    ))
+}
+
+async fn list_other_pan_share_at(
+    provider: &str,
+    api_base: &str,
+    share_id: &str,
+    pwd: &str,
+    cookie: &str,
+) -> Result<(String, String, Vec<Value>), String> {
+    let mut hdrs = vec![("Accept".into(), "application/json".into())];
+    if !cookie.is_empty() {
+        hdrs.push(("Cookie".into(), cookie.to_string()));
+    }
+    match provider {
+        "tianyi" => {
+            let info = pan_http_json(
+                &format!("{}/api/open/share/getShareInfoByCodeV2.action?shareCode={}", api_base, share_id),
+                None,
+                hdrs.clone(),
+            )
+            .await?;
+            let sid = info["shareId"].as_str().map(|s| s.to_string()).or_else(|| info["shareId"].as_i64().map(|n| n.to_string())).unwrap_or_default();
+            let fid = info["fileId"].as_str().map(|s| s.to_string()).or_else(|| info["fileId"].as_i64().map(|n| n.to_string())).unwrap_or_else(|| "-11".into());
+            let title = info["fileName"].as_str().unwrap_or("").to_string();
+            let dir = pan_http_json(
+                &format!("{}/api/open/share/listShareDir.action?shareId={}&fileId={}&pageNum=1&pageSize=100", api_base, sid, fid),
+                None,
+                hdrs,
+            )
+            .await?;
+            let mut videos = Vec::new();
+            for it in dir["fileListAO"]["fileList"].as_array().into_iter().flatten() {
+                let name = it["name"].as_str().unwrap_or("").to_string();
+                let id = it["id"].as_str().map(|s| s.to_string()).or_else(|| it["id"].as_i64().map(|n| n.to_string())).unwrap_or_default();
+                if !id.is_empty() && is_pan_video_name(&name) {
+                    videos.push(pan_video_item(id, name, it["size"].as_u64().unwrap_or(0), &sid));
+                }
+            }
+            Ok((title, sid, videos))
+        }
+        "pan115" => {
+            let snap = pan_http_json(
+                &format!("{}/webapi/share/snap?share_code={}&receive_code={}&limit=100&offset=0", api_base, share_id, pwd),
+                None,
+                hdrs,
+            )
+            .await?;
+            let title = snap["data"]["shareinfo"]["share_title"].as_str().unwrap_or("").to_string();
+            let mut videos = Vec::new();
+            for it in snap["data"]["list"].as_array().into_iter().flatten() {
+                let name = it["n"].as_str().unwrap_or("").to_string();
+                let fid = it["fid"].as_str().unwrap_or("").to_string();
+                if !fid.is_empty() && is_pan_video_name(&name) {
+                    videos.push(pan_video_item(fid, name, it["s"].as_u64().unwrap_or(0), pwd));
+                }
+            }
+            Ok((title, pwd.to_string(), videos))
+        }
+        "baidu" => {
+            let res = pan_http_json(
+                &format!("{}/share/list?shorturl={}&root=1&page=1&num=100", api_base, share_id),
+                None,
+                hdrs,
+            )
+            .await?;
+            let mut videos = Vec::new();
+            for it in res["list"].as_array().into_iter().flatten() {
+                let name = it["server_filename"].as_str().unwrap_or("").to_string();
+                let fsid = it["fs_id"].as_u64().map(|n| n.to_string()).or_else(|| it["fs_id"].as_str().map(|s| s.to_string())).unwrap_or_default();
+                if !fsid.is_empty() && is_pan_video_name(&name) {
+                    videos.push(pan_video_item(fsid, name, it["size"].as_u64().unwrap_or(0), ""));
+                }
+            }
+            Ok((String::new(), share_id.to_string(), videos))
+        }
+        "thunder" => {
+            hdrs.push(("Content-Type".into(), "application/json".into()));
+            let res = pan_http_json(
+                &format!("{}/drive/v1/share", api_base),
+                Some(&json!({ "share_id": share_id, "pass_code": pwd, "limit": 100 })),
+                hdrs,
+            )
+            .await?;
+            let title = res["title"].as_str().unwrap_or("").to_string();
+            let mut videos = Vec::new();
+            for it in res["files"].as_array().into_iter().flatten() {
+                let name = it["name"].as_str().unwrap_or("").to_string();
+                let id = it["id"].as_str().unwrap_or("").to_string();
+                if !id.is_empty() && is_pan_video_name(&name) {
+                    let sz = it["size"].as_u64().or_else(|| it["size"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+                    videos.push(pan_video_item(id, name, sz, ""));
+                }
+            }
+            Ok((title, share_id.to_string(), videos))
+        }
+        "pikpak" => {
+            let res = pan_http_json(
+                &format!("{}/drive/v1/share/detail?share_id={}&pass_code={}&limit=100", api_base, share_id, pwd),
+                None,
+                hdrs,
+            )
+            .await?;
+            let title = res["title"].as_str().unwrap_or("").to_string();
+            let mut videos = Vec::new();
+            for it in res["files"].as_array().into_iter().flatten() {
+                let name = it["name"].as_str().unwrap_or("").to_string();
+                let id = it["id"].as_str().unwrap_or("").to_string();
+                if !id.is_empty() && is_pan_video_name(&name) {
+                    let sz = it["size"].as_u64().or_else(|| it["size"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+                    videos.push(pan_video_item(id, name, sz, ""));
+                }
+            }
+            Ok((title, share_id.to_string(), videos))
+        }
+        "pan139" => {
+            hdrs.push(("Content-Type".into(), "application/json".into()));
+            let res = pan_http_json(
+                &format!("{}/orchestration/personalCloud-rebuild/outlink/v1.0/getOutLinkInfoV6", api_base),
+                Some(&json!({ "getOutLinkInfoReq": { "linkID": share_id, "passwd": pwd, "pageSize": 100 } })),
+                hdrs,
+            )
+            .await?;
+            let mut videos = Vec::new();
+            for it in res["data"]["coLst"].as_array().into_iter().flatten() {
+                let name = it["coName"].as_str().unwrap_or("").to_string();
+                let id = it["coID"].as_str().unwrap_or("").to_string();
+                if !id.is_empty() && is_pan_video_name(&name) {
+                    videos.push(pan_video_item(id, name, it["coSize"].as_u64().unwrap_or(0), ""));
+                }
+            }
+            Ok((String::new(), share_id.to_string(), videos))
+        }
+        _ => Err("不支持的网盘类型".into()),
+    }
+}
+
+async fn play_other_pan_share_at(
+    provider: &str,
+    api_base: &str,
+    share_id: &str,
+    stoken: &str,
+    fid: &str,
+    cookie: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let mut hdrs = vec![("Accept".into(), "application/json".into())];
+    if !cookie.is_empty() {
+        hdrs.push(("Cookie".into(), cookie.to_string()));
+    }
+    match provider {
+        "tianyi" => {
+            let res = pan_http_json(
+                &format!("{}/api/portal/getFileDownloadUrl.action?fileId={}&dt=1&shareId={}", api_base, fid, stoken),
+                None,
+                hdrs,
+            )
+            .await?;
+            let url = res["fileDownloadUrl"].as_str().unwrap_or("").to_string();
+            if url.is_empty() { return Err("未能获取天翼云盘直链".into()); }
+            Ok((url, vec![("Cookie".into(), cookie.to_string()), ("Referer".into(), "https://cloud.189.cn/".into())]))
+        }
+        "pan115" => {
+            let res = pan_http_json(
+                &format!("{}/webapi/share/downurl?share_code={}&receive_code={}&file_id={}", api_base, share_id, stoken, fid),
+                None,
+                hdrs,
+            )
+            .await?;
+            let url = res["data"]["url"]["url"].as_str().or_else(|| res["data"]["download_url"].as_str()).unwrap_or("").to_string();
+            if url.is_empty() { return Err("未能获取 115 网盘直链".into()); }
+            Ok((url, vec![("Cookie".into(), cookie.to_string()), ("Referer".into(), "https://115.com/".into())]))
+        }
+        "baidu" => {
+            let res = pan_http_json(
+                &format!("{}/rest/2.0/xpan/multimedia?method=filemetas&fsids=[{}]&dlink=1", api_base, fid),
+                None,
+                hdrs,
+            )
+            .await?;
+            let url = res["list"].as_array().and_then(|a| a.first()).and_then(|x| x["dlink"].as_str()).unwrap_or("").to_string();
+            if url.is_empty() { return Err("未能获取百度网盘直链".into()); }
+            Ok((url, vec![("Cookie".into(), cookie.to_string()), ("User-Agent".into(), "pan.baidu.com".into())]))
+        }
+        "thunder" => {
+            let res = pan_http_json(
+                &format!("{}/drive/v1/share/detail?share_id={}&file_id={}", api_base, share_id, fid),
+                None,
+                hdrs,
+            )
+            .await?;
+            let url = res["web_content_link"].as_str().unwrap_or("").to_string();
+            if url.is_empty() { return Err("未能获取迅雷云盘直链".into()); }
+            Ok((url, vec![("Cookie".into(), cookie.to_string()), ("Referer".into(), "https://pan.xunlei.com/".into())]))
+        }
+        "pikpak" => {
+            let res = pan_http_json(
+                &format!("{}/drive/v1/files/{}", api_base, fid),
+                None,
+                hdrs,
+            )
+            .await?;
+            let url = res["web_content_link"].as_str().unwrap_or("").to_string();
+            if url.is_empty() { return Err("未能获取 PikPak 直链".into()); }
+            Ok((url, vec![("Cookie".into(), cookie.to_string()), ("Referer".into(), "https://mypikpak.com/".into())]))
+        }
+        "pan139" => {
+            hdrs.push(("Content-Type".into(), "application/json".into()));
+            let res = pan_http_json(
+                &format!("{}/orchestration/personalCloud-rebuild/outlink/v1.0/getDownloadUrl", api_base),
+                Some(&json!({ "linkID": share_id, "contentID": fid })),
+                hdrs,
+            )
+            .await?;
+            let url = res["data"]["downloadUrl"].as_str().unwrap_or("").to_string();
+            if url.is_empty() { return Err("未能获取移动云盘直链".into()); }
+            Ok((url, vec![("Cookie".into(), cookie.to_string()), ("Referer".into(), "https://yun.139.com/".into())]))
+        }
+        _ => Err("不支持的网盘类型".into()),
+    }
+}
+
+fn default_other_pan_api(provider: &str) -> Option<&'static str> {
+    match provider {
+        "aliyun" => Some("https://api.alipan.com"),
+        "tianyi" => Some("https://cloud.189.cn"),
+        "pan115" => Some("https://webapi.115.com"),
+        "baidu" => Some("https://pan.baidu.com"),
+        "thunder" => Some("https://api-pan.xunlei.com"),
+        "pikpak" => Some("https://api-drive.mypikpak.com"),
+        "pan139" => Some("https://share-kd-njs.yun.139.com"),
+        _ => None,
+    }
+}
+
+/// 解析网盘分享内容：全 9 家网盘（夸克/UC/阿里/天翼/115/百度/迅雷/PikPak/移动）分享文件清单解析
 pub async fn ipc_list_share(args: &Value) -> Value {
     let share_url = args["url"].as_str().unwrap_or("").trim();
     let pwd = args["pwd"].as_str().unwrap_or("").trim();
@@ -1188,13 +1565,36 @@ pub async fn ipc_list_share(args: &Value) -> Value {
     let has_cookie = !cookie.trim().is_empty();
 
     let Some((is_uc, pwd_id)) = extract_share_pwd_id(share_url) else {
+        if let (Some(share_id), Some(api_base)) = (extract_provider_share_id(pk, share_url), default_other_pan_api(pk)) {
+            let res = if pk == "aliyun" {
+                list_alipan_share_at(api_base, &share_id, pwd).await
+            } else {
+                list_other_pan_share_at(pk, api_base, &share_id, pwd, &cookie).await
+            };
+            if let Ok((title, stoken, files)) = res {
+                if !files.is_empty() {
+                    return json!({
+                        "ok": true,
+                        "alive": true,
+                        "provider": pk,
+                        "providerLabel": pl,
+                        "hasCookie": has_cookie,
+                        "canCloudPlay": true,
+                        "pwdId": share_id,
+                        "stoken": stoken,
+                        "title": title,
+                        "files": files,
+                    });
+                }
+            }
+        }
         let probe = ipc_probe_with_cookie(&json!({ "url": share_url })).await;
         return json!({
             "ok": true,
             "provider": pk,
             "providerLabel": pl,
             "hasCookie": has_cookie,
-            "canCloudPlay": false,
+            "canCloudPlay": default_other_pan_api(pk).is_some(),
             "alive": probe["alive"].as_bool().unwrap_or(true),
             "pageTitle": probe["pageTitle"].as_str().unwrap_or(""),
             "files": [],
@@ -1371,12 +1771,53 @@ fn normalize_pdir_fid(raw: Option<&str>) -> &str {
     raw.map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("0")
 }
 
-/// 夸克 / UC 分享视频应用内直链云播：自动转存至临时目录 → 清理历史临时文件 → 获取直链 → 挂载至本地认证代理
+/// 全网盘分享视频应用内直链云播：支持夸克/UC 与阿里/天翼/115/百度/迅雷/PikPak/移动直链挂载本地认证代理
 pub async fn ipc_play_share(args: &Value) -> Value {
     let provider = args["provider"].as_str().unwrap_or("quark").trim().to_lowercase();
     let is_uc = provider == "uc";
     if provider != "quark" && !is_uc {
-        return json!({ "ok": false, "error": "当前仅支持夸克与 UC 网盘应用内直链云播，其它网盘请使用外部打开" });
+        let Some(api_base) = default_other_pan_api(&provider) else {
+            return json!({ "ok": false, "error": "不支持的网盘类型" });
+        };
+        let pwd_id = args["pwdId"].as_str().unwrap_or("").trim();
+        let stoken = args["stoken"].as_str().unwrap_or("").trim();
+        let fid = args["fid"].as_str().unwrap_or("").trim();
+        let file_name = args["fileName"].as_str().unwrap_or("video.mp4").trim();
+        if fid.is_empty() {
+            return json!({ "ok": false, "error": "缺少网盘文件参数" });
+        }
+        let cookie = state::pan_cookie(&provider);
+        let prov_label = provider_login_info(&provider).map(|x| x.0).unwrap_or("网盘");
+        if cookie.trim().is_empty() {
+            return json!({
+                "ok": false,
+                "needLogin": true,
+                "provider": provider,
+                "providerLabel": prov_label,
+                "error": format!("请先登录「{}」获取凭据，即可在应用内原画云播", prov_label),
+            });
+        }
+        let resolved = if provider == "aliyun" {
+            play_alipan_share_at(api_base, pwd_id, stoken, fid, &cookie).await
+        } else {
+            play_other_pan_share_at(&provider, api_base, pwd_id, stoken, fid, &cookie).await
+        };
+        return match resolved {
+            Ok((raw_url, auth_hdrs)) => {
+                let stream_url = proxy::register_authed_stream(raw_url, auth_hdrs, file_name.to_string());
+                if stream_url.is_empty() {
+                    return json!({ "ok": false, "error": "本地代理未就绪" });
+                }
+                json!({
+                    "ok": true,
+                    "streamUrl": stream_url,
+                    "fileName": file_name,
+                    "provider": provider,
+                    "providerLabel": prov_label,
+                })
+            }
+            Err(e) => json!({ "ok": false, "error": e }),
+        };
     }
     let pwd_id = args["pwdId"].as_str().unwrap_or("").trim();
     let stoken = args["stoken"].as_str().unwrap_or("").trim();
@@ -1574,5 +2015,84 @@ mod tests {
         assert_eq!(normalize_pdir_fid(None), "0");
         assert_eq!(normalize_pdir_fid(Some("  ")), "0");
         assert_eq!(normalize_pdir_fid(Some("sub_fid_42")), "sub_fid_42");
+    }
+
+    #[tokio::test]
+    async fn mock_integration_tests_for_all_7_pan_providers() {
+        use axum::{routing::{get, post}, Json, Router};
+        let _allow = crate::http::allow_local_mock_in_tests();
+
+        let app = Router::new()
+            // 1. Aliyun Drive
+            .route("/adrive/v3/share_link/get_share_by_anonymous", post(|| async { Json(json!({ "share_name": "阿里测试合集" })) }))
+            .route("/v2/share_link/get_share_token", post(|| async { Json(json!({ "share_token": "st_ali_1" })) }))
+            .route("/adrive/v2/file/list_by_share", post(|| async {
+                Json(json!({ "items": [{ "type": "file", "category": "video", "file_id": "ali_f1", "name": "Dune.2160p.mkv", "size": 1024 }] }))
+            }))
+            .route("/v2/account/token", post(|| async { Json(json!({ "access_token": "at_ali_1" })) }))
+            .route("/v2/file/get_share_link_video_preview_play_info", post(|| async {
+                Json(json!({ "video_preview_play_info": { "live_transcoding_task_list": [{ "url": "https://cdn.alipan.test/play.m3u8" }] } }))
+            }))
+            // 2. Tianyi
+            .route("/api/open/share/getShareInfoByCodeV2.action", get(|| async { Json(json!({ "shareId": "ty_s1", "fileId": "ty_root", "fileName": "天翼测试" })) }))
+            .route("/api/open/share/listShareDir.action", get(|| async { Json(json!({ "fileListAO": { "fileList": [{ "id": "ty_f1", "name": "Movie.1080p.mp4", "size": 2048 }] } })) }))
+            .route("/api/portal/getFileDownloadUrl.action", get(|| async { Json(json!({ "fileDownloadUrl": "https://cdn.189.test/v.mp4" })) }))
+            // 3. 115
+            .route("/webapi/share/snap", get(|| async { Json(json!({ "data": { "shareinfo": { "share_title": "115测试" }, "list": [{ "fid": "f115", "n": "Ep01.mkv", "s": 3000 }] } })) }))
+            .route("/webapi/share/downurl", get(|| async { Json(json!({ "data": { "url": { "url": "https://cdn.115.test/ep1.mkv" } } })) }))
+            // 4. Baidu
+            .route("/share/list", get(|| async { Json(json!({ "list": [{ "fs_id": 9988, "server_filename": "Baidu.mp4", "size": 4096 }] })) }))
+            .route("/rest/2.0/xpan/multimedia", get(|| async { Json(json!({ "list": [{ "dlink": "https://d.pcs.baidu.test/v.mp4" }] })) }))
+            // 5. Thunder
+            .route("/drive/v1/share", post(|| async { Json(json!({ "title": "迅雷测试", "files": [{ "id": "xl_f1", "name": "Thunder.4K.mp4", "size": "5000" }] })) }))
+            .route("/drive/v1/share/detail", get(|| async {
+                // 同时兼容 PikPak list (files) 与 Thunder play (web_content_link)
+                Json(json!({
+                    "title": "PikPak测试",
+                    "files": [{ "id": "pp_f1", "name": "PikPak.1080p.mkv", "size": "6000" }],
+                    "web_content_link": "https://cdn.xunlei.test/v.mp4"
+                }))
+            }))
+            // 6. PikPak play
+            .route("/drive/v1/files/:id", get(|| async { Json(json!({ "web_content_link": "https://cdn.pikpak.test/v.mkv" })) }))
+            // 7. Pan139
+            .route("/orchestration/personalCloud-rebuild/outlink/v1.0/getOutLinkInfoV6", post(|| async {
+                Json(json!({ "data": { "coLst": [{ "coID": "m139_f1", "coName": "Mobile.mp4", "coSize": 7000 }] } }))
+            }))
+            .route("/orchestration/personalCloud-rebuild/outlink/v1.0/getDownloadUrl", post(|| async {
+                Json(json!({ "data": { "downloadUrl": "https://cdn.139.test/v.mp4" } }))
+            }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+        // 1. Aliyun
+        assert_eq!(extract_provider_share_id("aliyun", "https://www.alipan.com/s/abcXYZ").as_deref(), Some("abcXYZ"));
+        let (t, st, files) = list_alipan_share_at(&base, "abcXYZ", "1234").await.unwrap();
+        assert_eq!(t, "阿里测试合集");
+        assert_eq!(files.len(), 1);
+        let (u, _) = play_alipan_share_at(&base, "abcXYZ", &st, "ali_f1", "refresh_token=rt_0123456789abcdef").await.unwrap();
+        assert_eq!(u, "https://cdn.alipan.test/play.m3u8");
+
+        // 2..7. Tianyi, 115, Baidu, Thunder, PikPak, Pan139
+        let cases = [
+            ("tianyi", "https://cloud.189.cn/t/tycode1", "ty_f1", "https://cdn.189.test/v.mp4"),
+            ("pan115", "https://115.com/s/sw115abc", "f115", "https://cdn.115.test/ep1.mkv"),
+            ("baidu", "https://pan.baidu.com/s/1bdXYZ", "9988", "https://d.pcs.baidu.test/v.mp4"),
+            ("thunder", "https://pan.xunlei.com/s/xlXYZ", "xl_f1", "https://cdn.xunlei.test/v.mp4"),
+            ("pikpak", "https://mypikpak.com/s/ppXYZ", "pp_f1", "https://cdn.pikpak.test/v.mkv"),
+            ("pan139", "https://yun.139.com/shareweb/#/w/i/m139XYZ", "m139_f1", "https://cdn.139.test/v.mp4"),
+        ];
+        for (prov, share_url, expected_fid, expected_play) in cases {
+            let sid = extract_provider_share_id(prov, share_url).expect(prov);
+            let (_, st, files) = list_other_pan_share_at(prov, &base, &sid, "1234", "ck=1").await.expect(prov);
+            assert_eq!(files.len(), 1, "provider {} list", prov);
+            assert_eq!(files[0]["fid"], json!(expected_fid), "provider {} fid", prov);
+            let (play_url, _) = play_other_pan_share_at(prov, &base, &sid, &st, expected_fid, "ck=1").await.expect(prov);
+            assert_eq!(play_url, expected_play, "provider {} play", prov);
+        }
+
+        srv.abort();
     }
 }

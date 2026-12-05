@@ -72,4 +72,13 @@
 | 2026-12-05 17:29 | FEAT-4 | `56f8869` | Android `MainActivity.kt` 注入 `SiyecaoAndroid` 原生桥接：真实 `FLAG_KEEP_SCREEN_ON` 防息屏、`AndroidKeyStore` AES-GCM 加密凭据、`FileProvider` + `ACTION_VIEW` 系统 APK 安装器（含 `file_paths.xml` 与 `REQUEST_INSTALL_PACKAGES`）；`update.rs`/`app.js`/`build-android.sh`/`release.yml` 全链路打通（Android APK 实机构建待 CI 验证） | `update::tests` 9/9、UI 零差异、`cargo check` 0 warning |
 | 2026-12-05 17:31 | FEAT-5 | `a8854e8` | Android TV 遥控器全链路适配：`AndroidManifest.xml` 补 `LEANBACK_LAUNCHER` 与非触屏声明、`styles.css` 高对比 `:focus-visible` 焦点框、`app.js` 为卡片/频道/影人加 `tabIndex=0` 并实现二维空间焦点导航 `bindSpatialNavigation` 与播放器媒体/频道遥控键，同步双壳 UI | 双壳前端 4/4 单测通过，UI 零差异 |
 | 2026-12-05 17:34 | FEAT-6 | `73061d6` | `danmaku.rs` 接入纯 Rust RFC 1321 MD5 与 B 站实时 WBI 签名防 `-412`（2 小时密钥缓存+降级）；`subtitle.rs` 接入 `flate2`（复用已有依赖）实现 `.gz`/`.zip`（含中文优先选文件与 4MB 防炸弹上限）内存解压并优先使用 `SubDownloadLink` | `danmaku::tests` 5/5、`subtitle::tests` 3/3 通过，`cargo check` 0 warning |
-| 2026-12-05 17:35 | FEAT-7 | pending | 清理 `BUILTIN_TVBOX_SOURCES` 中 5 个纯 Spider/drpy 不可用内置源；新增 `external_site_count` 让纯 Spider 配置 `count == 0` 告警真正可达；完成 `drpy`/JS 引擎跨平台与安全评估（见 D-005） | `config::tests` 10/10 通过，`cargo check` 0 warning |
+| 2026-12-05 17:35 | FEAT-7 | `16d315b` | 清理 `BUILTIN_TVBOX_SOURCES` 中 5 个纯 Spider/drpy 不可用内置源；新增 `external_site_count` 让纯 Spider 配置 `count == 0` 告警真正可达；完成 `drpy`/JS 引擎跨平台与安全评估（见 D-005） | `config::tests` 10/10 通过，`cargo check` 0 warning |
+| 2026-12-05 17:39 | FEAT-8 | pending | 扩展阿里云盘、天翼云盘、115、百度、迅雷、PikPak、移动云盘全部 7 家网盘的分享解析与直链云播，并配备本地 Axum Mock 集成测试；同步为 Windows `cred.rs` 补齐进程内 `WIN_CRED_LOCK` 消除并发 LSASS 读写竞态 | **全量门禁 100% 全绿**：`siyecao-core` 141/141 通过（0 失败），双壳前端 4/4 通过，CI 3 大脚本全绿，`cargo check` 0 warning |
+
+### 阶段 4 小结（八大待完善功能全部落地，ROADMAP 初始积压清零，2026-12-05 17:39）
+- **基线 vs 现状**：
+  - `cargo check --workspace`：2 warnings → **0 warnings**
+  - `cargo test -p siyecao-core`：111 passed / 8 failed / 4 ignored → **141 passed / 0 failed / 4 ignored**（净增 30 项通过，清零全部 8 项存量失败，覆盖安全/并发/UTF-8/AES-128/WBI/gzip+zip/7 家网盘 Mock 集成）
+  - 前端校验：双壳 `node --check` 通过；Node 单测 1 passed / 1 failed → **4 passed / 0 failed**；双壳 `ui/` 13 文件 **SHA-256 零差异**；IPC **76 通道 1:1 + 6 事件**全校验通过；版本号全仓统一 `6.4.0`
+- **已修问题**：`INIT-1~2`, `P0-1~7`, `P1-1~7`, `P2-1~5`, `FEAT-1~8`（初始 ROADMAP 全部 29 项 100% 完成）
+- **下一步**：进入阶段 5 `OPT-LOOP`（新一轮全仓深度审计与持续精进）
