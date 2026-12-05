@@ -26,12 +26,14 @@ fn rx(p: &str) -> Option<Regex> {
     }
 }
 
-static KV: Lazy<Option<Regex>> = Lazy::new(|| rx(r#"(?i)\b(token|synctoken|password|passwd|pwd|secret|api_?key|access_?key|sign|authorization|cookie)\b(["']?\s*[=:]\s*["']?)[^\s&"',;}]{8,}"#));
+static KV: Lazy<Option<Regex>> = Lazy::new(|| {
+    rx(r#"(?i)\b(token|synctoken|stoken|password|passwd|pwd|passcode|pan_?pwd|secret|api_?key|access_?key|refresh_?token|access_?token|sign|authorization|cookie)\b(["']?\s*[=:]\s*["']?)[^\s&"',;}]+"#)
+});
 static BEARER: Lazy<Option<Regex>> = Lazy::new(|| rx(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"));
 static PROXY_TOKEN: Lazy<Option<Regex>> = Lazy::new(|| rx(r"(127\.0\.0\.1:\d+)/[A-Za-z0-9_-]{16,}"));
 static USER_DIR: Lazy<Option<Regex>> = Lazy::new(|| {
-    if std::env::var_os("SIYECAO_LOG_KEEP_PATHS").is_some() {
-        rx(r"(?i)([A-Z]:[/\x5C]Users[/\x5C])[^/\x5C\s]+")
+    if std::env::var_os("SIYECAO_LOG_KEEP_PATHS").is_none() {
+        rx(r"(?i)([A-Z]:[/\x5C]Users[/\x5C]|/(?:Users|home)/)[^/\x5C\s]+")
     } else {
         None
     }
@@ -184,6 +186,10 @@ mod tests {
         assert!(!r.contains("0123456789abcdef0123") && r.contains("/proxy"), "{}", r);
         let r = redact(r"写入失败 C:\Users\Administrator\AppData\x");
         assert!(!r.contains("Administrator"), "{}", r);
+        let r_unix = redact("写入失败 /home/alice/data /Users/bob/Library");
+        assert!(!r_unix.contains("alice") && !r_unix.contains("bob"), "{}", r_unix);
+        let r_pwd = redact("share?pwd=8a9B&stoken=abcd");
+        assert!(!r_pwd.contains("8a9B") && !r_pwd.contains("abcd"), "{}", r_pwd);
         assert_eq!(redact("[probe] site-a vod #3 matched=12"), "[probe] site-a vod #3 matched=12");
     }
 
