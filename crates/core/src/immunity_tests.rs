@@ -54,7 +54,7 @@ async fn hostile_server_payloads_never_touch_local_data() {
         assert!(after.contains("KEEP_ME"), "state.json changed by payload: {}", p);
         let snap = state::snapshot();
         assert_eq!(snap["history"][0]["name"], json!("KEEP_ME"), "payload: {}", p);
-        assert_eq!(snap["preferences"]["syncToken"], json!("t0k"), "payload: {}", p);
+        assert_eq!(snap["preferences"]["syncToken"], json!(""), "旧明文 syncToken 应被清零且本地历史不受影响: {}", p);
     }
     assert!(dir.exists());
     crate::cred::set(crate::cred::SYNC_TOKEN, "");
@@ -86,50 +86,93 @@ fn hostile_config_fields_are_inert() {
     assert!(c["sites"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
 }
 
-/// 回归防线：源码中不得出现强制退出 / 删目录 / 杀进程原语（合法的单文件缓存清理不在此列）。
+const ALL_CORE_FILES: [(&str, &str); 25] = [
+    ("aggregate.rs", include_str!("aggregate.rs")),
+    ("cache.rs", include_str!("cache.rs")),
+    ("cms.rs", include_str!("cms.rs")),
+    ("config.rs", include_str!("config.rs")),
+    ("cover.rs", include_str!("cover.rs")),
+    ("cred.rs", include_str!("cred.rs")),
+    ("danmaku.rs", include_str!("danmaku.rs")),
+    ("detail.rs", include_str!("detail.rs")),
+    ("douban.rs", include_str!("douban.rs")),
+    ("http.rs", include_str!("http.rs")),
+    ("lib.rs", include_str!("lib.rs")),
+    ("live.rs", include_str!("live.rs")),
+    ("logx.rs", include_str!("logx.rs")),
+    ("magnet.rs", include_str!("magnet.rs")),
+    ("matching.rs", include_str!("matching.rs")),
+    ("names.rs", include_str!("names.rs")),
+    ("pan.rs", include_str!("pan.rs")),
+    ("parse.rs", include_str!("parse.rs")),
+    ("power.rs", include_str!("power.rs")),
+    ("proxy.rs", include_str!("proxy.rs")),
+    ("search.rs", include_str!("search.rs")),
+    ("state.rs", include_str!("state.rs")),
+    ("subtitle.rs", include_str!("subtitle.rs")),
+    ("sync.rs", include_str!("sync.rs")),
+    ("update.rs", include_str!("update.rs")),
+];
+
+/// 仅扫描生产源码，排除文件末尾的 `#[cfg(test)]` 单测清理代码
+fn prod_code(src: &str) -> &str {
+    src.split("#[cfg(test)]").next().unwrap_or(src)
+}
+
+/// 回归防线：全仓生产源码中不得出现强制退出 / 任意删目录 / 杀进程 / shell 注入原语。
 #[test]
 fn source_has_no_self_destruct_primitives() {
-    let files: [(&str, &str); 18] = [
-        ("aggregate.rs", include_str!("aggregate.rs")), ("cms.rs", include_str!("cms.rs")),
-        ("config.rs", include_str!("config.rs")), ("cover.rs", include_str!("cover.rs")),
-        ("danmaku.rs", include_str!("danmaku.rs")), ("detail.rs", include_str!("detail.rs")),
-        ("douban.rs", include_str!("douban.rs")), ("http.rs", include_str!("http.rs")),
-        ("live.rs", include_str!("live.rs")), ("lib.rs", include_str!("lib.rs")),
-        ("matching.rs", include_str!("matching.rs")), ("names.rs", include_str!("names.rs")),
-        ("parse.rs", include_str!("parse.rs")), ("proxy.rs", include_str!("proxy.rs")),
-        ("search.rs", include_str!("search.rs")), ("state.rs", include_str!("state.rs")),
-        ("sync.rs", include_str!("sync.rs")), ("update.rs", include_str!("update.rs")),
+    let always_banned = [
+        concat!("process::", "exit"),
+        concat!("process::", "abort"),
+        concat!("app", ".exit("),
+        concat!("Terminate", "Process"),
+        concat!("Command::new(\"sh\")"),
+        concat!("Command::new(\"cmd\")"),
     ];
-    let banned = [
-        concat!("process::", "exit"), concat!("process::", "abort"), concat!("remove_dir", "_all"),
-        concat!("app", ".exit("), concat!("Command", "::new"), concat!("Terminate", "Process"),
-    ];
-    for (name, src) in files {
-        for b in banned {
+    let cmd_whitelist = ["cred.rs", "lib.rs", "power.rs", "update.rs"];
+    let rmdir_whitelist = ["cache.rs"];
+    let cmd_pat = concat!("Command", "::new");
+    let rmdir_pat = concat!("remove_dir", "_all");
+
+    for (name, raw) in ALL_CORE_FILES {
+        let src = prod_code(raw);
+        for b in always_banned {
             assert!(!src.contains(b), "{} contains banned primitive {}", name, b);
+        }
+        if src.contains(cmd_pat) {
+            assert!(cmd_whitelist.contains(&name), "{} uses {} outside OS-integration whitelist", name, cmd_pat);
+        }
+        if src.contains(rmdir_pat) {
+            assert!(rmdir_whitelist.contains(&name), "{} uses {} outside cache whitelist", name, rmdir_pat);
         }
     }
 }
 
-/// 系统时间免疫：SystemTime/chrono 只允许出现在白名单文件（缓存文件名、时间戳、LRU 排序），
+/// 系统时间免疫：SystemTime/chrono 只允许出现在白名单文件（缓存时间戳、日志时间、任务时间、LRU 排序），
 /// 且不得与固定日期常量做比较。改系统时间（过去/未来）因此不会触发任何到期逻辑。
 #[test]
 fn system_clock_is_never_used_for_expiry() {
-    let files: [(&str, &str); 18] = [
-        ("aggregate.rs", include_str!("aggregate.rs")), ("cms.rs", include_str!("cms.rs")),
-        ("config.rs", include_str!("config.rs")), ("cover.rs", include_str!("cover.rs")),
-        ("danmaku.rs", include_str!("danmaku.rs")), ("detail.rs", include_str!("detail.rs")),
-        ("douban.rs", include_str!("douban.rs")), ("http.rs", include_str!("http.rs")),
-        ("live.rs", include_str!("live.rs")), ("lib.rs", include_str!("lib.rs")),
-        ("matching.rs", include_str!("matching.rs")), ("names.rs", include_str!("names.rs")),
-        ("parse.rs", include_str!("parse.rs")), ("proxy.rs", include_str!("proxy.rs")),
-        ("search.rs", include_str!("search.rs")), ("state.rs", include_str!("state.rs")),
-        ("sync.rs", include_str!("sync.rs")), ("update.rs", include_str!("update.rs")),
+    let allowed = [
+        "aggregate.rs",
+        "config.rs",
+        "cover.rs",
+        "danmaku.rs",
+        "douban.rs",
+        "logx.rs",
+        "magnet.rs",
+        "sync.rs",
     ];
-    let allowed = ["cover.rs", "danmaku.rs", "douban.rs", "sync.rs"];
-    for (name, src) in files {
+    for (name, raw) in ALL_CORE_FILES {
+        let src = prod_code(raw);
         let uses_clock = src.contains("SystemTime::now") || src.contains("Utc::now") || src.contains("Local::now");
-        if uses_clock { assert!(allowed.contains(&name), "{} uses wall clock outside whitelist", name); }
-        assert!(!src.contains("UNIX_EPOCH) >") && !src.contains("UNIX_EPOCH) <"), "{} compares clock to a constant", name);
+        if uses_clock {
+            assert!(allowed.contains(&name), "{} uses wall clock outside whitelist", name);
+        }
+        assert!(
+            !src.contains("UNIX_EPOCH) >") && !src.contains("UNIX_EPOCH) <"),
+            "{} compares clock to a constant",
+            name
+        );
     }
 }

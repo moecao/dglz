@@ -218,27 +218,22 @@ mod imp {
 
 #[cfg(target_os = "android")]
 mod imp {
-    use std::process::{Child, Command};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    static CHILD: Mutex<Option<Child>> = Mutex::new(None);
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
 
     pub fn apply(on: bool) {
-        let mut g = CHILD.lock().unwrap();
-        if on {
-            if g.is_none() {
-                // 通过 Tauri 的 JNI 插件调用 PowerManager 获取 WakeLock（见 android 目录 Java 代码）
-                let _ = Command::new("sh").arg("-c").arg("echo siyecao-wakelock-on").spawn().map(|c| *g = Some(c));
-                log::info!("[power] android wakelock acquire");
-            }
-        } else if let Some(mut c) = g.take() {
-            let _ = c.kill(); let _ = c.wait();
-            log::info!("[power] android wakelock release");
+        let prev = ACTIVE.swap(on, Ordering::SeqCst);
+        if on && !prev {
+            // Android 端屏幕常亮由 MainActivity / WebView 桥接 FLAG_KEEP_SCREEN_ON 实现（见 FEAT-4）
+            log::info!("[power] android keep-screen-on enabled");
+        } else if !on && prev {
+            log::info!("[power] android keep-screen-on disabled");
         }
     }
 
     pub fn shutdown() {
-        if let Some(mut c) = CHILD.lock().unwrap().take() { let _ = c.kill(); let _ = c.wait(); }
+        ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 

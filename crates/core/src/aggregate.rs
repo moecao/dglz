@@ -955,6 +955,7 @@ mod cancel_tests {
     /// 而不是在后台悄悄跑完。
     #[tokio::test]
     async fn aborting_probe_task_stops_in_flight_request_before_server_completes_it() {
+        let _allow = crate::http::allow_local_mock_in_tests();
         let (api, counters) = spawn_mock_server().await;
         let site = mock_site(&api);
         let fallback: Arc<Mutex<Option<Vec<Value>>>> = Arc::new(Mutex::new(None));
@@ -980,6 +981,7 @@ mod cancel_tests {
     /// 始终为 0 是因为 abort 真的掐断了请求，而不是 mock 服务器本来就从不响应。
     #[tokio::test]
     async fn without_aborting_the_same_slow_request_completes_normally() {
+        let _allow = crate::http::allow_local_mock_in_tests();
         let (api, counters) = spawn_mock_server().await;
         let site = mock_site(&api);
         let fallback: Arc<Mutex<Option<Vec<Value>>>> = Arc::new(Mutex::new(None));

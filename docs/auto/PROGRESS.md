@@ -37,4 +37,13 @@
 | 2026-12-05 16:53 | P1-3 | `0d17160` | 修复 `logx.rs` `SIYECAO_LOG_KEEP_PATHS` 反转条件与短密钥/提取码/Unix 路径脱敏漏判 | `logx::tests` 3/3 通过，`cargo check` 0 warning |
 | 2026-12-05 16:59 | P1-4 | `3661bae` | `panCookies` 迁入 `cred.rs`（Win 自动分片/macOS stdin 防暴露/落盘抹除明文）、`http.rs`/`pan.rs` 统一异步首跳+重定向+`SafeResolver` 防 SSRF、Linux `power.rs` 去 `sh -c` 并恢复 DPMS（Linux/macOS 目标待 CI 验证） | `cred`/`state`/`http`/`power`/`update` 27/27 单测通过，`cargo check` 0 warning |
 | 2026-12-05 17:02 | P1-5 | `0d0db5c` | `lib.rs` 文件/目录选择器移入 `spawn_blocking` 并补移动端 `#[cfg]`；`state.rs` 恢复全平台 `default_device_name` 与 `data_dir` 默认缓存（兼容旧同级缓存目录）；`sync.rs` 补 iOS `DEVICE_TYPE` | `state::cred_tests` 8/8 通过，`cargo check` 0 warning |
-| 2026-12-05 17:06 | P1-6 | pending | `detail.rs` 恢复当前源首排、`live.rs` 修 `CCTV_NUM_RE` 中文边界、`danmaku.rs` 支持多位中文集数、`parse.rs` 放行 `http://`、`proxy.rs` 防子播放列表误入 `SEGS`+保 200 `Content-Length`+有界流式读、`magnet.rs` 去 Sukebei/修 YTS/支持 `.torrent` 链接/超时 `abort` | 6 模块 20/20 单测通过，`cargo check` 0 warning |
+| 2026-12-05 17:06 | P1-6 | `4473761` | `detail.rs` 恢复当前源首排、`live.rs` 修 `CCTV_NUM_RE` 中文边界、`danmaku.rs` 支持多位中文集数、`parse.rs` 放行 `http://`、`proxy.rs` 防子播放列表误入 `SEGS`+保 200 `Content-Length`+有界流式读、`magnet.rs` 去 Sukebei/修 YTS/支持 `.torrent` 链接/超时 `abort` | 6 模块 20/20 单测通过，`cargo check` 0 warning |
+| 2026-12-05 17:09 | P1-7 | pending | 清除 Android `power.rs` 无效 `sh -c` 占位、`immunity_tests.rs` 扩展至全仓 25 个生产源码文件并新增 `sh`/`cmd` 禁令（见 D-003）、`http.rs`/`aggregate.rs` 补测试态本地 Mock RAII 守卫 | **全量门禁 100% 全绿**：`siyecao-core` 138/138 通过（0 失败），前端 3/3 通过，`cargo check` 0 warning |
+
+### 阶段 2 小结（P1 全部清零，全量单测首次 100% 全绿，2026-12-05 17:09）
+- **基线 vs 现状**：
+  - `cargo check --workspace`：2 warnings → **0 warnings**
+  - `cargo test -p siyecao-core`：111 passed / 8 failed / 4 ignored → **138 passed / 0 failed / 4 ignored**（净增 27 项通过，清零全部 8 项存量失败，新增 19 项回归测试）
+  - 前端校验：`node --check` 双壳通过；Node 单测 1 passed / 1 failed → **3 passed / 0 failed**
+- **已修问题**：`P1-1` ~ `P1-7`（全部 7 项 P1 已清零）
+- **剩余队列**：阶段 3（P2-1 ~ P2-5）、阶段 4（FEAT-1 ~ FEAT-8）、阶段 5（OPT-LOOP）

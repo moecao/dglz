@@ -140,6 +140,30 @@ async fn redirect_target_ok(base: &url::Url, initial_origin: &str, location: &st
     Ok(next)
 }
 
+#[cfg(test)]
+static LOCAL_MOCK_ALLOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) struct LocalMockGuard;
+
+#[cfg(test)]
+impl Drop for LocalMockGuard {
+    fn drop(&mut self) {
+        LOCAL_MOCK_ALLOW.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn allow_local_mock_in_tests() -> LocalMockGuard {
+    LOCAL_MOCK_ALLOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    LocalMockGuard
+}
+
+#[cfg(test)]
+fn local_allowed(opts: &Opts) -> bool {
+    opts.allow_local_in_tests || LOCAL_MOCK_ALLOW.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
 async fn validate_first_hop(u: &url::Url, _opts: &Opts) -> Result<(), String> {
     match u.scheme() {
         "http" | "https" => {}
@@ -193,10 +217,16 @@ pub async fn send(url: &str, opts: &Opts) -> Result<reqwest::Response, String> {
     for hop in 0..=MAX_REDIRECTS {
         let parsed = url::Url::parse(&current).map_err(|_| "无效的 URL".to_string())?;
         if hop == 0 {
-            validate_first_hop(&parsed, opts).await?;
+            #[cfg(test)]
+            let skip_ssrf = local_allowed(opts);
+            #[cfg(not(test))]
+            let skip_ssrf = false;
+            if !skip_ssrf {
+                validate_first_hop(&parsed, opts).await?;
+            }
         }
         #[cfg(test)]
-        let client: &reqwest::Client = if opts.allow_local_in_tests { &TEST_LOCAL_CLIENT } else { &CLIENT };
+        let client: &reqwest::Client = if local_allowed(opts) { &TEST_LOCAL_CLIENT } else { &CLIENT };
         #[cfg(not(test))]
         let client: &reqwest::Client = &CLIENT;
         let mut rb = if post_body.is_some() { client.post(current.as_str()) } else { client.get(current.as_str()) };
@@ -218,7 +248,7 @@ pub async fn send(url: &str, opts: &Opts) -> Result<reqwest::Response, String> {
             if let Some(loc) = res.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
                 if hop < MAX_REDIRECTS {
                     #[cfg(test)]
-                    let next = if opts.allow_local_in_tests {
+                    let next = if local_allowed(opts) {
                         parsed.join(loc).map_err(|_| "无效的重定向地址".to_string())?
                     } else {
                         redirect_target_ok(&parsed, &initial_origin, loc).await?
