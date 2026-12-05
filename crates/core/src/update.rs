@@ -185,7 +185,10 @@ pub fn install() -> Value {
             tauri_plugin_opener::open_path(&name, None::<&str>).map_err(|e| e.to_string())
         }
     } else if cfg!(target_os = "android") {
-        std::process::Command::new("pm").args(["install", "-r", &name]).spawn().map(|_| ()).map_err(|e| e.to_string())
+        if !name.to_lowercase().ends_with(".apk") {
+            return json!({ "ok": false, "error": "该更新包不是 APK 安装包" });
+        }
+        return json!({ "ok": true, "useAndroidInstaller": true, "androidApkPath": name });
     } else {
         let lower = name.to_lowercase();
         if lower.ends_with(".tar.gz") || lower.ends_with(".zip") {

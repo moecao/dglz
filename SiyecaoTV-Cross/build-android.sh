@@ -26,6 +26,8 @@ fi
 echo "== [5/8] 覆盖 Android 定制文件 =="
 cp -f android-overlay/app/src/main/AndroidManifest.xml src-tauri/gen/android/app/src/main/AndroidManifest.xml
 cp -f android-overlay/app/src/main/res/values/styles.xml src-tauri/gen/android/app/src/main/res/values/styles.xml
+mkdir -p src-tauri/gen/android/app/src/main/res/xml
+cp -f android-overlay/app/src/main/res/xml/file_paths.xml src-tauri/gen/android/app/src/main/res/xml/file_paths.xml
 mkdir -p src-tauri/gen/android/app/src/main/java/com/siyecao/tv
 cp -f android-overlay/app/src/main/java/com/siyecao/tv/MainActivity.kt src-tauri/gen/android/app/src/main/java/com/siyecao/tv/MainActivity.kt
 

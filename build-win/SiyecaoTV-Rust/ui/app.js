@@ -354,6 +354,12 @@ async function downloadAppUpdate() {
     if (confirm('更新包已下载并通过 SHA256 校验。现在运行安装程序吗？\n（安装程序将覆盖升级当前版本，请先保存正在进行的操作）')) {
       const i = await API.updateInstall();
       if (!i.ok) toast('启动安装失败：' + i.error, 4000);
+      else if (i.useAndroidInstaller && i.androidApkPath) {
+        const ok = window.SiyecaoAndroid && typeof window.SiyecaoAndroid.installApk === 'function'
+          ? window.SiyecaoAndroid.installApk(i.androidApkPath)
+          : false;
+        if (!ok) toast('请授予「安装未知应用」权限后重试安装', 4500);
+      }
     } else {
       toast('更新包已下载并校验，可稍后在「设置 → 版本更新」重新下载安装', 4000);
     }
@@ -4559,11 +4565,15 @@ function renderLibrary() {
 
 let lastPlayingReport = 0;
 function reportPlaying(force) {
+  const isPlayingNow = !!(P.active && (P.live || P.video));
+  if (window.SiyecaoAndroid && typeof window.SiyecaoAndroid.setKeepScreenOn === 'function') {
+    try { window.SiyecaoAndroid.setKeepScreenOn(isPlayingNow); } catch (_) {}
+  }
   if (!API.reportPlaying) return;
   const now = Date.now();
   if (!force && now - lastPlayingReport < 4000) return;
   lastPlayingReport = now;
-  if (!P.active || P.live || !P.video) { API.reportPlaying(null); return; }
+  if (!P.active || P.live || !P.video) { API.reportPlaying(P.active && P.live ? { live: true } : null); return; }
   const line = P.lines[P.lineIndex];
   const ep = line && line.episodes[P.epIndex];
   API.reportPlaying({
