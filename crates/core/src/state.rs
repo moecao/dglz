@@ -142,8 +142,8 @@ fn sanitize_preferences(patch: &serde_json::Map<String, Value>) -> serde_json::M
     out
 }
 
-/// 合并 patch（preferences 浅合并，history/favorites 整体替换）并落盘
-pub fn save(patch: &Value) -> Value {
+/// 合并 patch（preferences 浅合并，history/favorites 整体替换）到内存 STATE（不落盘）
+fn apply_save_patch(patch: &Value) -> Value {
     {
         let mut st = STATE.lock();
         if let Some(p) = patch.get("preferences").and_then(|v| v.as_object()) {
@@ -162,11 +162,17 @@ pub fn save(patch: &Value) -> Value {
     if let Some(t) = patch.get("preferences").and_then(|p| p.get("syncToken")).and_then(|v| v.as_str()) {
         CRED_OK.store(crate::cred::set(crate::cred::SYNC_TOKEN, t), std::sync::atomic::Ordering::Relaxed);
     }
-    schedule_persist();
     snapshot()
 }
 
-pub fn persist() {
+/// 合并 patch（preferences 浅合并，history/favorites 整体替换）并触发防抖落盘
+pub fn save(patch: &Value) -> Value {
+    let snap = apply_save_patch(patch);
+    schedule_persist();
+    snap
+}
+
+fn persist_inner() {
     let dir = DIR.lock().clone();
     if dir.as_os_str().is_empty() {
         return;
@@ -183,6 +189,10 @@ pub fn persist() {
     if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &dst)) {
         log::error!("[state] 保存失败: {}", e);
     }
+}
+
+pub fn persist() {
+    PERSISTER.flush_now();
 }
 
 pub fn data_dir() -> PathBuf {
@@ -261,28 +271,110 @@ pub fn pan_cookie(provider: &str) -> String {
     STATE.lock()["preferences"]["panCookies"][provider].as_str().unwrap_or("").trim().to_string()
 }
 
-static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// 防抖落盘的单写盘任务标记：同一时刻只允许一个写盘线程在跑，避免多个线程并发写盘。
-static PERSISTER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Default)]
+struct PersistCoord {
+    dirty: bool,
+    running: bool,
+}
+
+/// 防抖写盘协调器。
+///
+/// 不变量（由 `coord` 互斥锁严格维护）：
+/// 1. 任何时候若 `dirty == true`，则 `running == true`（绝对不会丢失唤醒或永久卡死）；
+/// 2. 同一时刻至多只有 1 个后台写盘线程处于 `running == true`；
+/// 3. `io_lock` 串行化所有真实磁盘写操作（后台防抖写盘与 `flush_now`），避免 `state.json.tmp` 并发冲突；
+/// 4. 后台线程仅在持有 `coord` 锁且确认 `dirty == false` 时，才将 `running` 置为 `false` 并退出。
+struct DebouncedPersister {
+    coord: Mutex<PersistCoord>,
+    io_lock: Mutex<()>,
+    debounce: std::time::Duration,
+    flush: Box<dyn Fn() + Send + Sync>,
+}
+
+impl DebouncedPersister {
+    fn new(debounce: std::time::Duration, flush: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            coord: Mutex::new(PersistCoord::default()),
+            io_lock: Mutex::new(()),
+            debounce,
+            flush: Box::new(flush),
+        }
+    }
+
+    fn schedule(self: &std::sync::Arc<Self>) {
+        let should_spawn = {
+            let mut c = self.coord.lock();
+            c.dirty = true;
+            if c.running {
+                false
+            } else {
+                c.running = true;
+                true
+            }
+        };
+        if should_spawn {
+            let me = std::sync::Arc::clone(self);
+            std::thread::spawn(move || me.run_loop());
+        }
+    }
+
+    fn run_loop(&self) {
+        loop {
+            std::thread::sleep(self.debounce);
+            {
+                let _io = self.io_lock.lock();
+                {
+                    let mut c = self.coord.lock();
+                    if !c.dirty {
+                        c.running = false;
+                        return;
+                    }
+                    c.dirty = false;
+                }
+                (self.flush)();
+            }
+            // 若写盘期间又有新写入把 dirty 置回 true，继续循环而绝不提前退出
+            let mut c = self.coord.lock();
+            if !c.dirty {
+                c.running = false;
+                return;
+            }
+        }
+    }
+
+    fn flush_now(&self) {
+        let _io = self.io_lock.lock();
+        {
+            let mut c = self.coord.lock();
+            c.dirty = false;
+        }
+        (self.flush)();
+    }
+
+    #[cfg(test)]
+    fn is_clean_and_idle(&self) -> bool {
+        let c = self.coord.lock();
+        !c.dirty && !c.running
+    }
+}
+
+static PERSISTER: Lazy<std::sync::Arc<DebouncedPersister>> = Lazy::new(|| {
+    std::sync::Arc::new(DebouncedPersister::new(
+        std::time::Duration::from_millis(300),
+        persist_inner,
+    ))
+});
 
 /// 防抖落盘：300ms 内的多次保存合并为一次写盘（播放进度频繁更新时避免整份 JSON 反复写）。
 fn schedule_persist() {
-    use std::sync::atomic::Ordering;
-    if DIRTY.swap(true, Ordering::AcqRel) { return; }
-    if PERSISTER_RUNNING.swap(true, Ordering::AcqRel) { return; }
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        DIRTY.store(false, Ordering::Release);
-        persist();
-        PERSISTER_RUNNING.store(false, Ordering::Release);
-    });
+    PERSISTER.schedule();
 }
 
 /// 立即落盘版本：令牌、登录登出等不能丢的变更使用。
 pub fn save_now(patch: &Value) -> Value {
-    let r = save(patch);
-    persist();
-    r
+    let snap = apply_save_patch(patch);
+    PERSISTER.flush_now();
+    snap
 }
 
 /// 令牌已安全存入凭据库时为 true；此时落盘内容里不再包含 syncToken
@@ -383,5 +475,74 @@ mod cred_tests {
         assert!(src.contains("state.json.bak"), "解析失败应备份原始字节");
         assert!(src.contains("ErrorKind::NotFound"), "首次启动（无文件）仍应正常 persist");
         assert!(src.contains("log::error!(\"[state] 读取 state.json 失败"), "读取失败必须留痕");
+    }
+
+    /// P0-4 回归：模拟「写盘进行中不断涌入新修改」的并发压测，验证防抖协调器绝不陷入
+    /// `dirty == true && running == false` 死锁态，且最后一次写入必定落盘可见。
+    #[test]
+    fn debounced_persister_never_drops_writes_under_concurrent_load() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let latest_mem = Arc::new(AtomicU64::new(0));
+        let latest_disk = Arc::new(AtomicU64::new(0));
+        let flush_count = Arc::new(AtomicU64::new(0));
+
+        let m_c = Arc::clone(&latest_mem);
+        let d_c = Arc::clone(&latest_disk);
+        let f_c = Arc::clone(&flush_count);
+
+        let persister = Arc::new(DebouncedPersister::new(Duration::from_millis(5), move || {
+            let v = m_c.load(Ordering::SeqCst);
+            // 故意拉长写盘耗时，放大“写盘中途再次 schedule”的竞态窗口
+            std::thread::sleep(Duration::from_millis(12));
+            d_c.store(v, Ordering::SeqCst);
+            f_c.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // 8 个线程高频并发触发 200 次更新，紧接着验证：每次停止后磁盘必定追平内存
+        let mut handles = Vec::new();
+        for tid in 0..8u64 {
+            let p = Arc::clone(&persister);
+            let m = Arc::clone(&latest_mem);
+            handles.push(std::thread::spawn(move || {
+                for step in 1..=25u64 {
+                    let seq = tid * 1000 + step;
+                    m.fetch_max(seq, Ordering::SeqCst);
+                    p.schedule();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // 等待后台线程收敛
+        for _ in 0..100 {
+            if persister.is_clean_and_idle() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(persister.is_clean_and_idle(), "防抖器必须回到干净空闲态");
+        assert_eq!(
+            latest_disk.load(Ordering::SeqCst),
+            latest_mem.load(Ordering::SeqCst),
+            "最后一次并发变更必须已落盘"
+        );
+
+        // 额外验证在收敛后再发新写请求仍可正常唤醒（旧实现一旦卡死，后续永远不再落盘）
+        latest_mem.store(999_999, Ordering::SeqCst);
+        persister.schedule();
+        for _ in 0..50 {
+            if persister.is_clean_and_idle() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(latest_disk.load(Ordering::SeqCst), 999_999);
+        assert!(flush_count.load(Ordering::SeqCst) >= 2);
     }
 }
