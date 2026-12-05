@@ -4740,7 +4740,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "siyecao-core"
-version = "6.4.3"
+version = "6.4.4"
 dependencies = [
  "aes",
  "axum 0.7.9",
@@ -4769,7 +4769,7 @@ dependencies = [
 
 [[package]]
 name = "siyecao-tv"
-version = "6.4.3"
+version = "6.4.4"
 dependencies = [
  "log",
  "serde_json",
@@ -4782,7 +4782,7 @@ dependencies = [
 
 [[package]]
 name = "siyecao-tv-win"
-version = "6.4.3"
+version = "6.4.4"
 dependencies = [
  "log",
  "serde_json",

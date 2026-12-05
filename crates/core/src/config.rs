@@ -344,6 +344,11 @@ pub fn current_sites() -> Vec<Site> {
     }
 }
 
+pub fn status() -> (bool, usize, String) {
+    let loaded = CONFIG.lock().is_some();
+    (loaded, if loaded { current_sites().len() } else { 0 }, LABEL.lock().clone())
+}
+
 pub fn site_for_key(key: &str) -> Option<Site> {
     current_sites().into_iter().find(|s| s.key == key)
 }

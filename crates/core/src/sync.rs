@@ -1,7 +1,7 @@
 //! 本地状态 IPC、窗口置顶恢复与播放态电源防息屏上报。
 //! 云端账号同步与跨端远程投屏已彻底移除，不再运行任何后台网络轮询。
 
-use crate::state;
+use crate::{config, proxy, state};
 use once_cell::sync::{Lazy, OnceCell};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -31,7 +31,15 @@ pub fn start(app: &AppHandle) {
 }
 
 pub fn ipc_state_get() -> Value {
-    state::snapshot()
+    let (loaded, count, label) = config::status();
+    json!({
+        "state": state::snapshot(),
+        "proxyBase": proxy::base(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "configLoaded": loaded,
+        "siteCount": count,
+        "configSource": label
+    })
 }
 
 pub fn ipc_state_set(patch: &Value) -> Value {
@@ -72,5 +80,19 @@ mod tests {
         let r2 = ipc("device:playing", &Value::Null).await.unwrap();
         assert_eq!(r2["ok"], json!(true));
         assert!(PLAYING.lock().is_none());
+    }
+
+    #[test]
+    fn ipc_state_get_returns_full_boot_envelope() {
+        let resp = ipc_state_get();
+        assert!(resp["state"].is_object(), "state 字段必须是对象，供前端 boot() 读取 st.state.preferences");
+        assert!(resp["state"]["preferences"].is_object());
+        assert!(resp["state"]["history"].is_array());
+        assert!(resp["state"]["favorites"].is_array());
+        assert!(resp["proxyBase"].is_string());
+        assert_eq!(resp["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert!(resp["configLoaded"].is_boolean());
+        assert!(resp["siteCount"].is_u64());
+        assert!(resp["configSource"].is_string());
     }
 }

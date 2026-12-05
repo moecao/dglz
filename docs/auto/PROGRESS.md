@@ -86,3 +86,4 @@
 | 时间 | 编号 | 提交哈希 | 改动摘要 | 验证结果 |
 | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-05 17:43 | OPT-1+2 | `880ceaa` | 消除全仓生产源码残留 `.unwrap()`（`cred.rs`/`power.rs`/`update.rs`），清零全仓全部 32 条存量 `clippy::all` 警告（新增 `http::Opts::new`、消除冗余 update/complex type/too-many-args/manual-checked-div） | `cargo clippy --workspace --no-deps -- -D warnings` 零警告，`siyecao-core` 141/141 通过，前端 4/4 + CI 3 脚本全绿 |
+| 2026-12-05 18:04 | HOTFIX | pending | 恢复 `sync::ipc_state_get` 完整启动信封（`state`/`proxyBase`/`version`/`configLoaded`/`siteCount`/`configSource`）与 `config::status()`，修复 `boot()` 读取 `st.state.preferences` 报错并补充回归单测，发布 `v6.4.4` | `sync::tests` 2/2、`cargo clippy -D warnings` 零警告、UI 零差异 |
