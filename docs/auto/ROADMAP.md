@@ -6,7 +6,7 @@
 
 ## 阶段 0：工程初始化与门禁基础设施
 - [x] **INIT-1**：创建 `auto/optimize` 分支，建立 `docs/auto/{RULES,ROADMAP,PROGRESS,DECISIONS}.md` 并记录全量门禁基线
-- [ ] **INIT-2**：修复 Windows 下 `cargo test -p siyecao-core` 因缺少 Common-Controls v6 清单触发 `0xc0000139` 无法直接运行的问题（`crates/core/build.rs`）
+- [x] **INIT-2**：修复 Windows 下 `cargo test -p siyecao-core` 因缺少 Common-Controls v6 清单触发 `0xc0000139` 无法直接运行的问题，并消除双壳子 `Cargo.toml` 的 2 条 workspace profile 警告
 
 ---
 

@@ -34,6 +34,13 @@ mod update;
 #[cfg(test)]
 mod immunity_tests;
 
+// Windows MSVC 单元测试可执行文件不经过 tauri-build，需通过链接器指令嵌入 Common-Controls v6 清单，
+// 否则加载 comctl32.dll (TaskDialogIndirect) 时回退至 v5.82 触发 0xc0000139 异常退出。
+#[cfg(all(test, target_os = "windows", target_env = "msvc"))]
+#[used]
+#[link_section = ".drectve"]
+static TEST_COMCTL6_DIRECTIVE: [u8; 168] = *b" /MANIFESTDEPENDENCY:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\" ";
+
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
