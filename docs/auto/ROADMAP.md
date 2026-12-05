@@ -16,7 +16,7 @@
 - [x] **P0-3**：修复 `crates/core/src/proxy.rs` 跨域与防重绑定漏洞：白名单补齐 `tauri://localhost`，`cors()` 动态回显合法请求 `Origin`，为全部 8 条路由统一接入常量时间 Token 校验与 `request_allowed`（Host + Origin）校验
 - [x] **P0-4**：修复 `crates/core/src/state.rs` 防抖持久化 `schedule_persist` 并发竞态死锁（`DIRTY` 永久卡死丢数据问题），明确循环写盘状态机不变量并补充多线程并发压测回归测试
 - [x] **P0-5**：迁移完整版 8,275 字节 `douban_catalog.json` 至 `crates/core/assets/douban_catalog.json`（对比双壳 `assets/` 确认无遗漏），恢复豆瓣离线/限流兜底与单测
-- [ ] **P0-6**：修复 `crates/core/src/subtitle.rs` 与 `crates/core/src/magnet.rs` 中 UTF-8 多字节字符串按字节下标切片导致 `panic = "abort"` 闪退的问题，并排查全仓所有潜在字节切片点，补充中文/Emoji 边界回归测试
+- [x] **P0-6**：修复 `crates/core/src/subtitle.rs` 与 `crates/core/src/magnet.rs` 中 UTF-8 多字节字符串按字节下标切片导致 `panic = "abort"` 闪退的问题，并排查全仓所有潜在字节切片点，补充中文/Emoji 边界回归测试
 - [ ] **P0-7**：修复桌面独立小窗三重故障：`mini.html` 内联 `<style>` 抽离为外部 `mini.css` 兼容严格 CSP、`openExternalMiniPlayer` 识别 `/hls-cache/` 与 `/authed/` 避免二次代理 403、双壳 `capabilities/default.json` 补齐 `core:window:allow-set-always-on-top`（同步双壳 UI）
 
 ---

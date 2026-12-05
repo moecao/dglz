@@ -433,6 +433,15 @@ fn extract_btih(magnet: &str) -> String {
     String::new()
 }
 
+fn extract_year_prefix(raw: &str) -> String {
+    let head: String = raw.trim().chars().take(4).collect();
+    if head.len() == 4 && head.chars().all(|c| c.is_ascii_digit()) {
+        head
+    } else {
+        String::new()
+    }
+}
+
 fn format_size(bytes: u64) -> String {
     if bytes == 0 {
         return "未知大小".into();
@@ -784,7 +793,7 @@ async fn resolve_media_metadata(kw: &str, extra_en: &str, extra_year: &str) -> V
         if summary.is_empty() { summary = sv(&it["longDescription"]); }
         if year.is_empty() {
             let rd = sv(&it["releaseDate"]);
-            if rd.len() >= 4 { year = rd[..4].to_string(); }
+            year = extract_year_prefix(&rd);
         }
         if directors.is_empty() {
             let dir = sv(&it["artistName"]);
@@ -807,7 +816,7 @@ async fn resolve_media_metadata(kw: &str, extra_en: &str, extra_year: &str) -> V
         }
         if year.is_empty() {
             let y = sv(&im["y"]);
-            if y.len() == 4 { year = y; }
+            year = extract_year_prefix(&y);
         }
         if cover.is_empty() {
             let iu = sv(&im["i"]["imageUrl"]);
@@ -2332,5 +2341,16 @@ mod tests {
             extract_btih("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test"),
             "0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    /// P0-6 回归：非 ASCII / 中文 / emoji 发行日期字符串不能按字节切片触发 UTF-8 panic
+    #[test]
+    fn extract_year_prefix_handles_utf8_and_emoji_safely() {
+        assert_eq!(extract_year_prefix("2024-05-01T00:00:00Z"), "2024");
+        assert_eq!(extract_year_prefix(" 2026年上映 "), "2026");
+        assert_eq!(extract_year_prefix("暂无日期"), "");
+        assert_eq!(extract_year_prefix("🎬2024"), "");
+        assert_eq!(extract_year_prefix("中"), "");
+        assert_eq!(extract_year_prefix("20中4"), "");
     }
 }

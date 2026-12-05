@@ -102,13 +102,11 @@ fn ass_time_to_vtt(t: &str) -> Option<String> {
     let h: u32 = parts[0].parse().ok()?;
     let m: u32 = parts[1].parse().ok()?;
     let s: u32 = parts[2].parse().ok()?;
-    let ms = if frac.len() == 2 {
-        format!("{}0", frac)
-    } else if frac.len() >= 3 {
-        frac[..3].to_string()
-    } else {
-        format!("{:0<3}", frac)
-    };
+    let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).take(3).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let ms = format!("{:0<3}", digits);
     Some(format!("{:02}:{:02}:{:02}.{}", h, m, s, ms))
 }
 
@@ -373,4 +371,29 @@ pub async fn ipc_search(args: &Value) -> Value {
     }
     let items = auto_match_chinese(title, file_name).await;
     json!({ "ok": true, "items": items })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P0-6 回归：含中文 / emoji / 非 ASCII 的异常 ASS 时间戳绝不能按字节切片触发 UTF-8 panic
+    #[test]
+    fn ass_time_handles_utf8_and_emoji_without_panic() {
+        assert_eq!(ass_time_to_vtt("0:01:02.34").as_deref(), Some("00:01:02.340"));
+        assert_eq!(ass_time_to_vtt("1:23:45.6789").as_deref(), Some("01:23:45.678"));
+        assert_eq!(ass_time_to_vtt("0:00:05.12中").as_deref(), Some("00:00:05.120"));
+        assert_eq!(ass_time_to_vtt("0:00:05.中文"), None);
+        assert_eq!(ass_time_to_vtt("0:00:05.🎬12"), None);
+        assert_eq!(ass_time_to_vtt("0:00:05.1🎬"), Some("00:00:05.100".to_string()));
+    }
+
+    #[test]
+    fn to_vtt_parses_chinese_ass_and_rejects_corrupt_timestamps() {
+        let ass = "[Script Info]\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.2中,0:00:03.50,Default,,0,0,0,,你好世界🎬\nDialogue: 0,0:00:04.中文,0:00:05.00,Default,,0,0,0,,坏行\n";
+        let vtt = to_vtt(ass.as_bytes()).expect("有效行应成功转为 VTT");
+        assert!(vtt.contains("00:00:01.200 --> 00:00:03.500"));
+        assert!(vtt.contains("你好世界🎬"));
+        assert!(!vtt.contains("坏行"));
+    }
 }

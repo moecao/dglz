@@ -18,4 +18,5 @@
 | 2026-12-05 16:44 | P0-2 | `78d4551` | 修复 `update.rs` SHA256 128位格式错、新增 `http::send` 流式验证下载突破 64MB 限制、修复多资产哈希误匹配与 macOS/多端按架构选包、`release.yml` 全资产生成 `.sha256` | `update::tests` 9/9 通过，`cargo check` 0 warning |
 | 2026-12-05 16:46 | P0-3 | `e182f03` | `proxy.rs` 白名单增加 `tauri://localhost`，`cors_for` 动态回显白名单 `Origin`，抽出 `guard_route` 为全 8 条路由统一接入常量时间 Token + Host/Origin 防重绑定校验 | `proxy::tests` 16/16 通过，`cargo check` 0 warning |
 | 2026-12-05 16:47 | P0-4 | `aa96629` | `state.rs` 用 `DebouncedPersister` 互斥协调状态机与 `io_lock` 替换无锁双原子变量，消除防抖写盘永久死锁竞态 | `state::cred_tests` 6/6 通过（含 8 线程压测），`cargo check` 0 warning |
-| 2026-12-05 16:48 | P0-5 | pending | 迁移 8,275B 完整 `douban_catalog.json` 至 `crates/core/assets/`，对比双壳 assets 仅余图标资源 | `douban::tests` 6/6 通过，`cargo check` 0 warning |
+| 2026-12-05 16:48 | P0-5 | `a8e52d6` | 迁移 8,275B 完整 `douban_catalog.json` 至 `crates/core/assets/`，对比双壳 assets 仅余图标资源 | `douban::tests` 6/6 通过，`cargo check` 0 warning |
+| 2026-12-05 16:49 | P0-6 | pending | 全仓扫描字节切片，修复 `subtitle.rs` 小数位与 `magnet.rs` 年份 UTF-8 多字节切片 panic 风险并补中文/Emoji 边界单测 | `subtitle::tests` 2/2、`magnet::tests` 3/3 通过，`cargo check` 0 warning |
