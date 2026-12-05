@@ -37,7 +37,7 @@ static TRAILING_TAG_RE: Lazy<Regex> = Lazy::new(|| {
     crate::logx::re(r#"(?i)\s*[\(\[（【](?:720p|1080p|4k|hd|sd|geo-blocked|not 24/7|ipv[46]|高清|标清|备用|测试)[\)\]）】]\s*"#)
 });
 static CCTV_NUM_RE: Lazy<Regex> = Lazy::new(|| {
-    crate::logx::re(r#"(?i)^cctv[\s\-_]*(\d+\+?|4k|8k)\b"#)
+    crate::logx::re(r#"(?i)^cctv[\s\-_]*(4k|8k|\d+\+?)(?:$|[^\da-zA-Z])"#)
 });
 
 fn has_cjk(s: &str) -> bool {
@@ -538,6 +538,8 @@ mod tests {
         let links = g[0]["items"][0]["links"].as_array().unwrap();
         assert_eq!(links.len(), 2);
         assert_eq!(links[0], "http://1.2.3.4/1.m3u8");
+        assert_eq!(normalize_channel_name("CCTV4K超高清").as_deref(), Some("CCTV-4K 超高清"));
+        assert_eq!(normalize_channel_name("CCTV5+体育").as_deref(), Some("CCTV-5+ 体育赛事"));
     }
 
     #[test]

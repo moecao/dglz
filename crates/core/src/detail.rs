@@ -116,12 +116,17 @@ pub fn merge_line(lines: &mut Vec<Value>, vod: &Value, speed: i64, order: i64) {
             "flag": flag, "episodes": episodes, "speedMs": speed, "order": order, "vod": vod, "referer": referer
         }));
     }
-    // 直连可播流优先，其次按延迟从低到高排序：把最快且能直接播放的源放最前面
+    // 直连可播流优先；同级别时 order==0（当前点击源）优先，再按延迟升序、语言、order 排序
     lines.sort_by(|a, b| {
         let da = is_direct_playable_line(a);
         let db = is_direct_playable_line(b);
         if da != db {
             return if da { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+        }
+        let oa = a["order"].as_i64().unwrap_or(0);
+        let ob = b["order"].as_i64().unwrap_or(0);
+        if (oa == 0 || ob == 0) && oa != ob {
+            return if oa == 0 { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
         }
         let sa_raw = a["speedMs"].as_i64().unwrap_or(0);
         let sb_raw = b["speedMs"].as_i64().unwrap_or(0);
@@ -129,7 +134,7 @@ pub fn merge_line(lines: &mut Vec<Value>, vod: &Value, speed: i64, order: i64) {
         let sb = if sb_raw > 0 { sb_raw } else { i64::MAX };
         sa.cmp(&sb)
             .then_with(|| line_lang_rank(a).cmp(&line_lang_rank(b)))
-            .then_with(|| a["order"].as_i64().unwrap_or(0).cmp(&b["order"].as_i64().unwrap_or(0)))
+            .then_with(|| oa.cmp(&ob))
     });
 }
 

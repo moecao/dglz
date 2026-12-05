@@ -18,21 +18,67 @@ pub fn strip_html(s: &str) -> String {
     TAG.replace_all(s, "").replace("&amp;", "&")
 }
 
+fn cn_digit(ch: char) -> Option<i64> {
+    match ch {
+        '零' | '〇' => Some(0),
+        '一' | '壹' => Some(1),
+        '二' | '两' | '贰' => Some(2),
+        '三' | '叁' => Some(3),
+        '四' | '肆' => Some(4),
+        '五' | '伍' => Some(5),
+        '六' | '陆' => Some(6),
+        '七' | '柒' => Some(7),
+        '八' | '捌' => Some(8),
+        '九' | '玖' => Some(9),
+        _ => None,
+    }
+}
+
+fn cn_unit(ch: char) -> Option<i64> {
+    match ch {
+        '十' | '拾' => Some(10),
+        '百' | '佰' => Some(100),
+        '千' | '仟' => Some(1000),
+        _ => None,
+    }
+}
+
+fn parse_cn_number(text: &str) -> i64 {
+    let mut started = false;
+    let mut total: i64 = 0;
+    let mut current: i64 = 0;
+    let mut has_current = false;
+    for ch in text.chars() {
+        if let Some(d) = cn_digit(ch) {
+            started = true;
+            if has_current {
+                current = current.saturating_mul(10).saturating_add(d);
+            } else {
+                current = d;
+                has_current = true;
+            }
+        } else if let Some(u) = cn_unit(ch) {
+            started = true;
+            let mult = if has_current { current } else { 1 };
+            total = total.saturating_add(mult.saturating_mul(u));
+            current = 0;
+            has_current = false;
+        } else if started {
+            break;
+        }
+    }
+    if started {
+        total.saturating_add(if has_current { current } else { 0 })
+    } else {
+        0
+    }
+}
+
 pub fn parse_episode_number(text: &str) -> i64 {
     if let Some(m) = DIGITS.find(text) {
         return m.as_str().parse().unwrap_or(0);
     }
-    for ch in text.chars() {
-        let n = match ch {
-            '一' => 1, '二' => 2, '三' => 3, '四' => 4, '五' => 5,
-            '六' => 6, '七' => 7, '八' => 8, '九' => 9, '十' => 10,
-            _ => 0,
-        };
-        if n > 0 {
-            return n;
-        }
-    }
-    0
+    parse_cn_number(text)
 }
 
 pub fn extract_episode_number(norm: &str) -> i64 {
@@ -235,8 +281,16 @@ mod tests {
     fn episode_numbers() {
         assert_eq!(parse_episode_number("第12集"), 12);
         assert_eq!(parse_episode_number("第三集"), 3);
+        assert_eq!(parse_episode_number("第十集"), 10);
+        assert_eq!(parse_episode_number("第十二集"), 12);
+        assert_eq!(parse_episode_number("第二十集"), 20);
+        assert_eq!(parse_episode_number("第二十一集"), 21);
+        assert_eq!(parse_episode_number("第三十五集"), 35);
+        assert_eq!(parse_episode_number("第一百零五集"), 105);
+        assert_eq!(parse_episode_number("两百零八"), 208);
         assert_eq!(parse_episode_number(""), 0);
         assert_eq!(extract_episode_number("某剧第5集"), 5);
+        assert_eq!(extract_episode_number("某剧第十二集"), 12);
         assert_eq!(extract_episode_number("某剧 07"), 7);
         assert_eq!(extract_episode_number("某剧"), 0);
     }

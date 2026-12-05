@@ -72,8 +72,41 @@ fn seg_put(key: String, buf: Vec<u8>, ct: String) {
     }
 }
 
-/// 纯函数：取媒体播放列表前 n 个分片的绝对地址（跳过标签行与子播放列表）
+fn is_playlist_payload(ct: &str, bytes: &[u8]) -> bool {
+    if IS_M3U8_TYPE.is_match(ct) {
+        return true;
+    }
+    let head = bytes.get(..bytes.len().min(64)).unwrap_or(bytes);
+    let trimmed = head
+        .iter()
+        .copied()
+        .skip_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0xEF | 0xBB | 0xBF))
+        .take(7)
+        .collect::<Vec<u8>>();
+    trimmed.as_slice() == b"#EXTM3U"
+}
+
+async fn read_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    if resp.content_length().map(|l| l as usize > max_bytes).unwrap_or(false) {
+        return Ok(None);
+    }
+    let mut stream = resp.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Ok(None);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Some(out))
+}
+
+/// 纯函数：取媒体播放列表前 n 个分片的绝对地址（跳过标签行、主播放列表与子播放列表）
 pub fn segment_targets(text: &str, base_url: &str, n: usize) -> Vec<String> {
+    if text.contains("#EXT-X-STREAM-INF") {
+        return vec![];
+    }
     let base = match Url::parse(base_url) { Ok(b) => b, Err(_) => return vec![] };
     text.lines()
         .map(|l| l.trim())
@@ -93,13 +126,13 @@ async fn fetch_segment(target: &str, referer: &str, key: &str) {
     let referer_hdr = if referer.is_empty() { url.origin().ascii_serialization() } else { referer.to_string() };
     let res = CLIENT.get(url.as_str()).header("Accept", "*/*").header("Referer", referer_hdr).timeout(Duration::from_secs(10)).send().await;
     let r = match res { Ok(r) if r.status().as_u16() == 200 => r, _ => return };
-    if r.content_length().map(|l| l as usize > SEG_MAX_ONE).unwrap_or(false) {
+    let ct = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("video/mp2t").to_string();
+    if IS_M3U8_TYPE.is_match(&ct) {
         return;
     }
-    let ct = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("video/mp2t").to_string();
-    if let Ok(b) = r.bytes().await {
-        if !b.is_empty() && b.len() <= SEG_MAX_ONE {
-            seg_put(key.to_string(), b.to_vec(), ct);
+    if let Ok(Some(buf)) = read_bounded(r, SEG_MAX_ONE).await {
+        if !buf.is_empty() && !is_playlist_payload(&ct, &buf) {
+            seg_put(key.to_string(), buf, ct);
         }
     }
 }
@@ -514,11 +547,13 @@ async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashM
     if want_cache {
         let hit = SEGS.lock().map.get(&cache_key).cloned();
         if let Some(h) = hit {
-            return cors_for(Some(&headers), Response::builder().status(200))
-                .header(header::CONTENT_TYPE, h.1.clone())
-                .header(header::CACHE_CONTROL, "public, max-age=120")
-                .body(Body::from(h.0.clone()))
-                .unwrap_or_default();
+            if !is_playlist_payload(&h.1, &h.0) {
+                return cors_for(Some(&headers), Response::builder().status(200))
+                    .header(header::CONTENT_TYPE, h.1.clone())
+                    .header(header::CACHE_CONTROL, "public, max-age=120")
+                    .body(Body::from(h.0.clone()))
+                    .unwrap_or_default();
+            }
         }
     }
     let referer_hdr = if referer.is_empty() { url.origin().ascii_serialization() } else { referer.clone() };
@@ -538,11 +573,11 @@ async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashM
     let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
     let final_url = up.url().to_string();
 
-    if want_cache && status == 200 && ct.to_lowercase().starts_with("image/") {
-        return match up.bytes().await {
-            Ok(b) => {
-                let buf = b.to_vec();
-                if !buf.is_empty() && buf.len() <= IMAGE_MAX_ONE {
+    let img_within_cap = up.content_length().map(|l| l as usize <= IMAGE_MAX_ONE).unwrap_or(true);
+    if want_cache && status == 200 && ct.to_lowercase().starts_with("image/") && img_within_cap {
+        return match read_bounded(up, IMAGE_MAX_ONE).await {
+            Ok(Some(buf)) => {
+                if !buf.is_empty() {
                     cache_put(cache_key, buf.clone(), ct.clone());
                 }
                 cors_for(Some(&headers), Response::builder().status(200))
@@ -551,6 +586,7 @@ async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashM
                     .body(Body::from(buf))
                     .unwrap_or_default()
             }
+            Ok(None) => plain(Some(&headers), StatusCode::PAYLOAD_TOO_LARGE, "image too large"),
             Err(e) => plain(Some(&headers), StatusCode::BAD_GATEWAY, format!("image read error: {}", e)),
         };
     }
@@ -580,10 +616,8 @@ async fn handle(method: Method, Path(token): Path<String>, Query(q): Query<HashM
     if let Some(cr) = up.headers().get(header::CONTENT_RANGE) {
         b = b.header(header::CONTENT_RANGE, cr.clone());
     }
-    if status == 206 {
-        if let Some(l) = up.headers().get(header::CONTENT_LENGTH) {
-            b = b.header(header::CONTENT_LENGTH, l.clone());
-        }
+    if let Some(l) = up.headers().get(header::CONTENT_LENGTH) {
+        b = b.header(header::CONTENT_LENGTH, l.clone());
     }
     if is_head {
         return b.body(Body::empty()).unwrap_or_default();
@@ -1410,6 +1444,16 @@ mod seg_prefetch_tests {
         let v = segment_targets(t, "https://h.com/v/p.m3u8", 3);
         assert_eq!(v, vec!["https://h.com/v/a/1.ts", "https://h.com/b/2.ts?x=1", "https://c.com/3.ts"]);
         assert!(segment_targets(t, "not a url", 3).is_empty());
+    }
+
+    #[test]
+    fn master_playlist_and_extensionless_m3u8_are_never_treated_as_segments() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000\nchunklist?token=abc\n";
+        assert!(segment_targets(master, "https://h.com/master.m3u8", 3).is_empty());
+        assert!(is_playlist_payload("application/vnd.apple.mpegurl", b"anything"));
+        assert!(is_playlist_payload("text/plain", b"#EXTM3U\n#EXTINF:4,\n1.ts\n"));
+        assert!(is_playlist_payload("application/octet-stream", b"\xEF\xBB\xBF#EXTM3U\n"));
+        assert!(!is_playlist_payload("video/mp2t", b"\x47\x40\x11\x10"));
     }
 
     #[test]

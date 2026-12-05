@@ -127,7 +127,7 @@ struct SearchSite {
 /// 实测全网可用的 100 个磁力 / BT 搜索站点与镜像源（涵盖 APIBay、Torrents-CSV、TheRARBG、YTS、
 /// Nyaa/Sukebei、DMHY/Mikan/ACG.RIP/Bangumi.moe 中文站、Rutor/NNMClub、LimeTorrents、OxTorrent、
 /// TPB 镜像、Archive.org 及 Torrentio/MediaFusion/Jackettio/Peerflix/KnightCrawler/Orion/Nuvio）
-const MAGNET_SEARCH_SITES: [SearchSite; 100] = [
+const MAGNET_SEARCH_SITES: &[SearchSite] = &[
     // Wave 1: 毫秒级 API / Stremio / 核心中文与国际源 (20)
     SearchSite { name: "TPB-APIBay", url_tpl: "https://apibay.org/q.php?q={q}&cat=200", kind: SiteKind::Apibay, wave: 1, supports_cjk: true },
     SearchSite { name: "TPB-APIBay-All", url_tpl: "https://apibay.org/q.php?q={q}&cat=0", kind: SiteKind::Apibay, wave: 1, supports_cjk: true },
@@ -177,7 +177,6 @@ const MAGNET_SEARCH_SITES: [SearchSite; 100] = [
     SearchSite { name: "Nyaa-NonEn", url_tpl: "https://nyaa.si/?page=rss&q={q}&c=1_3", kind: SiteKind::Nyaa, wave: 2, supports_cjk: true },
     SearchSite { name: "Nyaa-Raw", url_tpl: "https://nyaa.si/?page=rss&q={q}&c=1_4", kind: SiteKind::Nyaa, wave: 2, supports_cjk: true },
     SearchSite { name: "Nyaa-LiveAction", url_tpl: "https://nyaa.si/?page=rss&q={q}&c=4_0", kind: SiteKind::Nyaa, wave: 2, supports_cjk: true },
-    SearchSite { name: "Sukebei-Nyaa", url_tpl: "https://sukebei.nyaa.si/?page=rss&q={q}", kind: SiteKind::Nyaa, wave: 2, supports_cjk: true },
     SearchSite { name: "DMHY-HTML", url_tpl: "https://share.dmhy.org/topics/list?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
     SearchSite { name: "DMHY-Net", url_tpl: "https://www.dmhy.org/topics/list?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
     SearchSite { name: "DMHY-Net-RSS", url_tpl: "https://www.dmhy.org/topics/rss/rss.xml?keyword={q}", kind: SiteKind::HtmlMagnet, wave: 2, supports_cjk: true },
@@ -200,8 +199,8 @@ const MAGNET_SEARCH_SITES: [SearchSite; 100] = [
     SearchSite { name: "YTS-BZ-1080", url_tpl: "https://yts.bz/api/v2/list_movies.json?query_term={q}&quality=1080p&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
     SearchSite { name: "YTS-DO-1080", url_tpl: "https://yts.do/api/v2/list_movies.json?query_term={q}&quality=1080p&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
     SearchSite { name: "YTS-MS", url_tpl: "https://yts.ms/api/v2/list_movies.json?query_term={q}&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
-    SearchSite { name: "YTS-TO", url_tpl: "https://yts.to/api/v2/list_movies.json?query_term={q}&limit=15", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
-    SearchSite { name: "YTS-Movie", url_tpl: "https://yts.movie/api/v2/list_movies.json?query_term={q}&limit=15", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
+    SearchSite { name: "YTS-TO", url_tpl: "https://yts.to/api/v2/list_movies.json?query_term={q}&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
+    SearchSite { name: "YTS-Movie", url_tpl: "https://yts.movie/api/v2/list_movies.json?query_term={q}&limit=15", kind: SiteKind::Yts, wave: 3, supports_cjk: false },
     SearchSite { name: "TPB-Org-Search", url_tpl: "https://thepiratebay.org/search.php?q={q}&cat=200", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
     SearchSite { name: "TPB-Bays", url_tpl: "https://thepiratebays.com/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
     SearchSite { name: "TPB-Surf", url_tpl: "https://tpb.surf/search/{q}/1/99/200", kind: SiteKind::HtmlMagnet, wave: 3, supports_cjk: false },
@@ -1369,6 +1368,7 @@ async fn run_wave_queries(
     total_budget_ms: u64,
 ) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Value>>(64);
+    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut total_tasks = 0usize;
     for site in sites {
         if site_in_cooldown(site.name) {
@@ -1381,10 +1381,10 @@ async fn run_wave_queries(
             let ic = imdb_id.to_string();
             let tx_c = tx.clone();
             total_tasks += 1;
-            tokio::spawn(async move {
+            handles.push(tokio::spawn(async move {
                 let res = query_site(s, &qc, &ic).await;
                 let _ = tx_c.send(res).await;
-            });
+            }));
             continue;
         }
         for q in queries {
@@ -1396,10 +1396,10 @@ async fn run_wave_queries(
             let ic = imdb_id.to_string();
             let tx_c = tx.clone();
             total_tasks += 1;
-            tokio::spawn(async move {
+            handles.push(tokio::spawn(async move {
                 let res = query_site(s, &qc, &ic).await;
                 let _ = tx_c.send(res).await;
-            });
+            }));
         }
     }
     drop(tx);
@@ -1446,6 +1446,9 @@ async fn run_wave_queries(
                 break;
             }
         }
+    }
+    for h in handles {
+        h.abort();
     }
     if dirty && !all_raw.is_empty() {
         let ranked = filter_and_rank(all_raw.clone(), query_variants, target_year, media_info);
@@ -1825,12 +1828,36 @@ async fn read_torrent_subtitles(handle: &Arc<ManagedTorrent>, subs: &[(usize, St
     join_all(futs).await.into_iter().flatten().collect()
 }
 
+fn is_supported_torrent_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.starts_with("magnet:?") {
+        return true;
+    }
+    let low = trimmed.to_lowercase();
+    (low.starts_with("https://") || low.starts_with("http://")) && low.contains(".torrent")
+}
+
+async fn resolve_add_torrent(uri: &str, btih: &str) -> Result<AddTorrent<'static>, String> {
+    if uri.starts_with("magnet:?") {
+        if let Some(torrent_bytes) = fetch_torrent_bytes(btih).await {
+            return Ok(AddTorrent::from_bytes(torrent_bytes));
+        }
+        return Ok(AddTorrent::from_url(uri.to_string()));
+    }
+    let opts = http::Opts { timeout_secs: 15, ..Default::default() };
+    let resp = http::request(uri, &opts).await.map_err(|e| format!("下载种子文件失败: {}", e))?;
+    if !resp.ok() || resp.body.len() < 16 || resp.body[0] != b'd' {
+        return Err(format!("无效的种子文件响应 (HTTP {})", resp.status));
+    }
+    Ok(AddTorrent::from_bytes(resp.body))
+}
+
 pub async fn play(args: &Value) -> Value {
     let magnet = sv(&args["magnet"]).trim().to_string();
     let episode_hint = sv(&args["episode"]).trim().to_string();
     let explicit_file_id = args["fileId"].as_u64().map(|v| v as usize);
-    if !magnet.starts_with("magnet:?") {
-        return json!({ "ok": false, "error": "无效的磁力链接" });
+    if !is_supported_torrent_uri(&magnet) {
+        return json!({ "ok": false, "error": "无效的磁力或种子链接" });
     }
     let sess = match get_session().await {
         Ok(s) => s,
@@ -1860,10 +1887,9 @@ pub async fn play(args: &Value) -> Value {
             ..Default::default()
         };
 
-        let add_source = if let Some(torrent_bytes) = fetch_torrent_bytes(&btih).await {
-            AddTorrent::from_bytes(torrent_bytes)
-        } else {
-            AddTorrent::from_url(&magnet)
+        let add_source = match resolve_add_torrent(&magnet, &btih).await {
+            Ok(src) => src,
+            Err(e) => return json!({ "ok": false, "error": e }),
         };
 
         let added = match sess.add_torrent(add_source, Some(opts)).await {
@@ -2030,8 +2056,8 @@ pub async fn add_download(args: &Value) -> Value {
     let magnet = sv(&args["magnet"]).trim().to_string();
     let title_in = sv(&args["title"]).trim().to_string();
     let episode_hint = sv(&args["episode"]).trim().to_string();
-    if !magnet.starts_with("magnet:?") {
-        return json!({ "ok": false, "error": "无效的磁力链接" });
+    if !is_supported_torrent_uri(&magnet) {
+        return json!({ "ok": false, "error": "无效的磁力或种子链接" });
     }
     let sess = match get_session().await {
         Ok(s) => s,
@@ -2076,10 +2102,18 @@ pub async fn add_download(args: &Value) -> Value {
             trackers: Some(TRACKERS.iter().map(|s| s.to_string()).collect()),
             ..Default::default()
         };
-        let add_src = if let Some(tb) = fetch_torrent_bytes(&btih).await {
-            AddTorrent::from_bytes(tb)
-        } else {
-            AddTorrent::from_url(&magnet)
+        let add_src = match resolve_add_torrent(&magnet, &btih).await {
+            Ok(src) => src,
+            Err(e) => {
+                let mut list = DOWNLOADS.lock();
+                if let Some(t) = list.iter_mut().find(|x| x.id == id_c) {
+                    t.status = "error".into();
+                    t.error = e;
+                }
+                drop(list);
+                persist_downloads();
+                return;
+            }
         };
         let added = match sess.add_torrent(add_src, Some(opts)).await {
             Ok(r) => r,
@@ -2353,5 +2387,21 @@ mod tests {
         assert_eq!(extract_year_prefix("🎬2024"), "");
         assert_eq!(extract_year_prefix("中"), "");
         assert_eq!(extract_year_prefix("20中4"), "");
+    }
+
+    #[test]
+    fn search_sites_clean_and_torrent_uri_validation() {
+        assert!(
+            MAGNET_SEARCH_SITES.iter().all(|s| !s.name.to_lowercase().contains("sukebei")),
+            "不应内置成人磁力站点 Sukebei"
+        );
+        for name in ["YTS-TO", "YTS-Movie"] {
+            let site = MAGNET_SEARCH_SITES.iter().find(|s| s.name == name).expect("YTS site exists");
+            assert!(site.kind == SiteKind::Yts, "{} 应使用 Yts JSON 解析器", name);
+        }
+        assert!(is_supported_torrent_uri("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
+        assert!(is_supported_torrent_uri("https://archive.org/download/foo/foo_archive.torrent"));
+        assert!(!is_supported_torrent_uri("https://example.com/page.html"));
+        assert!(!is_supported_torrent_uri("file:///etc/passwd.torrent"));
     }
 }

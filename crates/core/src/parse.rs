@@ -50,10 +50,14 @@ pub fn encode_component(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>().replace('+', "%20")
 }
 
+fn is_http_or_https(s: &str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
 /// 从解析接口返回文本中取出播放地址
 pub fn extract_from_response(text: &str) -> Option<String> {
     let text = text.trim();
-    if text.starts_with("https://") && playable(text) {
+    if is_http_or_https(text) && playable(text) {
         return Some(text.to_string());
     }
     if let Some(m) = SNIFF_ANY.find(text) {
@@ -61,7 +65,7 @@ pub fn extract_from_response(text: &str) -> Option<String> {
     }
     let obj: Value = serde_json::from_str(text).ok()?;
     let keys = ["url", "play_url", "video", "m3u8"];
-    let ok = |c: &str| c.starts_with("https://") && playable(c);
+    let ok = |c: &str| is_http_or_https(c) && playable(c);
     if obj.is_object() {
         let mut cands: Vec<String> = keys.iter().map(|k| flex(&obj[*k])).collect();
         match &obj["data"] {
@@ -161,6 +165,8 @@ mod tests {
         assert_eq!(extract_from_response(r#"{"data":{"play_url":"http://a/3.m3u8"}}"#).unwrap(), "http://a/3.m3u8");
         assert_eq!(extract_from_response(r#"{"data":"http://a/4.m3u8"}"#).unwrap(), "http://a/4.m3u8");
         assert_eq!(extract_from_response(r#"[{"url":"http://a/5.m3u8"}]"#).unwrap(), "http://a/5.m3u8");
+        assert_eq!(extract_from_response(r#"{"url":"http://cdn.example.com/live/stream?m3u8=1"}"#).unwrap(), "http://cdn.example.com/live/stream?m3u8=1");
+        assert_eq!(extract_from_response("https://cdn.example.com/play.mp4").unwrap(), "https://cdn.example.com/play.mp4");
         assert!(extract_from_response(r#"{"msg":"fail"}"#).is_none());
     }
 
