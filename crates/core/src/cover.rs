@@ -407,13 +407,14 @@ pub fn placeholder_svg(title: &str) -> Vec<u8> {
 }
 
 pub async fn serve(req: Request<Vec<u8>>) -> Response<Vec<u8>> {
-    let (mut target, mut referer, mut title, mut w) = (String::new(), String::new(), String::new(), 0u32);
+    let (mut target, mut referer, mut title, mut w, mut strict) = (String::new(), String::new(), String::new(), 0u32, false);
     for (k, v) in url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()) {
         match k.as_ref() {
             "url" => target = v.into_owned(),
             "ref" => referer = v.into_owned(),
             "t" => title = v.into_owned(),
             "w" => w = v.parse::<u32>().unwrap_or(0),
+            "strict" => strict = v == "1" || v.eq_ignore_ascii_case("true"),
             _ => {}
         }
     }
@@ -453,12 +454,24 @@ pub async fn serve(req: Request<Vec<u8>>) -> Response<Vec<u8>> {
                     let etag = format!("\"{}-{}\"", &key_of(&target, &referer)[..16], img.0.len());
                     reply(StatusCode::OK, img.1, img.0.as_ref().clone(), "public, max-age=86400", Some(&etag))
                 }
-                // 彻底失败：200 + 本地 SVG，<img 永不触发 onerror；短缓存便于上游恢复后重试
-                None => reply(StatusCode::OK, "image/svg+xml", placeholder_svg(&title), "public, max-age=60", None),
+                // strict=1 时返回 404 以便前端触发豆瓣封面自愈；默认返回 200 本地 SVG
+                None => {
+                    if strict {
+                        reply(StatusCode::NOT_FOUND, "text/plain", Vec::new(), "no-store", None)
+                    } else {
+                        reply(StatusCode::OK, "image/svg+xml", placeholder_svg(&title), "public, max-age=60", None)
+                    }
+                }
             }
         }
-        // 彻底失败：200 + 本地 SVG，<img 永不触发 onerror；短缓存便于上游恢复后重试
-        None => reply(StatusCode::OK, "image/svg+xml", placeholder_svg(&title), "public, max-age=60", None),
+        // strict=1 时返回 404 以便前端触发豆瓣封面自愈；默认返回 200 本地 SVG
+        None => {
+            if strict {
+                reply(StatusCode::NOT_FOUND, "text/plain", Vec::new(), "no-store", None)
+            } else {
+                reply(StatusCode::OK, "image/svg+xml", placeholder_svg(&title), "public, max-age=60", None)
+            }
+        }
     }
 }
 
@@ -588,6 +601,13 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers().get("Content-Type").unwrap(), "image/svg+xml");
         assert!(String::from_utf8_lossy(r.body()).contains("三体"));
+    }
+
+    #[tokio::test]
+    async fn failed_cover_with_strict_returns_404_for_douban_heal() {
+        let uri = "cover://localhost/?url=http%3A%2F%2F127.0.0.1%2Fx.jpg&t=%E4%B8%89%E4%BD%93&strict=1";
+        let r = serve(Request::builder().uri(uri).body(Vec::new()).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
     /// P1-1 回归：with_width 必须保留原有签名查询串，且绝不生成 `??w=` 或 `?&w=`

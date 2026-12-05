@@ -54,7 +54,7 @@
 | 2026-12-05 17:14 | P2-2 | `49b334c` | 合并设置页重复预加速卡片，为 `preloadHome`/`preloadPan`/`preloadActor`/`prefetchAccel` 接入真实预热与下一集 HLS 预取逻辑，为 `#player-magnet-hot` 接入热搜词渲染并补回归断言，同步双壳 UI | `node --check` 双壳通过，前端 3/3 单测通过 |
 | 2026-12-05 17:15 | P2-3 | `335128c` | 删除双壳 `src-tauri/src/` 42 个未引用旧 `.rs`、2 个子 `Cargo.lock`、旧版 `douban_catalog.json` 及各 13+ 冗余依赖（改用 `version.workspace = true`），补齐 Win 壳 `opener:default`，全量同步双壳 `ui/` 至零差异 | `cargo check --workspace` 0 warning，双壳前端 3/3 单测通过 |
 | 2026-12-05 17:16 | P2-4 | `b96c80b` | 新增 `scripts/sync-version.mjs` 以根 `Cargo.toml` `6.4.0` 为唯一真源同步 `package.json`/`tauri.conf.json`/`release.yml`，修复 `build-android.sh` 覆盖 `MainActivity.kt`、`build-linux/macos.sh` 产物路径及 `build-windows-installer.bat` 外部 `CARGO_TARGET_DIR` | `node scripts/sync-version.mjs --check` 通过 |
-| 2026-12-05 17:18 | P2-5 | pending | 新增 `scripts/check-ipc-contract.mjs`（76 通道 1:1 + 6 事件校验）与 `scripts/check-ui-parity.mjs`（双壳 13 文件 SHA-256 零差异校验），接入 `.github/workflows/release.yml` CI 门禁；同步修正 `immunity_tests.rs` `prod_code` 不误切 `lib.rs` 顶部测试模块声明 | 全套 CI 门禁脚本 + `immunity_tests` 5/5 + 前端 3/3 + `cargo check` 0 warning 全绿 |
+| 2026-12-05 17:18 | P2-5 | `56f928d` | 新增 `scripts/check-ipc-contract.mjs`（76 通道 1:1 + 6 事件校验）与 `scripts/check-ui-parity.mjs`（双壳 13 文件 SHA-256 零差异校验），接入 `.github/workflows/release.yml` CI 门禁；同步修正 `immunity_tests.rs` `prod_code` 不误切 `lib.rs` 顶部测试模块声明 | 全套 CI 门禁脚本 + `immunity_tests` 5/5 + 前端 3/3 + `cargo check` 0 warning 全绿 |
 
 ### 阶段 3 小结（P2 全部清零，工程化与 CI 门禁就绪，2026-12-05 17:18）
 - **基线 vs 现状**：
@@ -63,3 +63,7 @@
   - 三大自动化门禁脚本（`sync-version.mjs` / `check-ipc-contract.mjs` / `check-ui-parity.mjs`）已入库并接入 `release.yml`
 - **已修问题**：`P2-1` ~ `P2-5`（全部 5 项 P2 已清零）
 - **剩余队列**：阶段 4（`FEAT-1` ~ `FEAT-8`）、阶段 5（`OPT-LOOP`）
+
+| 时间 | 编号 | 提交哈希 | 改动摘要 | 验证结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| 2026-12-05 17:21 | FEAT-1 | pending | 修复前端 6 大交互硬伤：触屏点屏先唤控制栏不误暂停、聚合第 5 页后触屏/高分屏续载、`goBack`/`Escape` 全层级关闭弹窗与全屏、触屏历史/收藏删除按钮常显、全屏自动锁横屏、`cover://?strict=1` 配合前端真实豆瓣封面自愈，同步双壳 UI | `cover::tests` 8/8、前端 3/3、`check-ui-parity` 13/13、`cargo check` 0 warning |

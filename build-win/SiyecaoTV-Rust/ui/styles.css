@@ -208,6 +208,11 @@ main { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-
 .card:hover .remove { opacity: 1; }
 /* 删除按钮在左上角，悬停时暂时让位给左上角的时间角标 */
 .card:has(.remove):hover .badge { opacity: 0; }
+/* 触屏设备无 hover，历史/收藏删除按钮常显，并让角标右移防重叠 */
+@media (hover: none), (pointer: coarse) {
+  .card .remove { opacity: 0.92; }
+  .card:has(.remove) .badge { left: 38px; }
+}
 .card .progress {
   position: absolute; left: 0; right: 0; bottom: 0; height: 3px;
   background: rgba(255,255,255,0.16);

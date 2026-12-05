@@ -34,4 +34,12 @@ assert(appJs.includes('S.prefs.preloadActor !== false'), 'preloadActor 开关必
 assert(appJs.includes('S.prefs.prefetchAccel === true'), 'prefetchAccel 开关必须接入下一集预取逻辑');
 assert(appJs.includes("renderHotMagnetKeywords('#player-magnet-hot'"), '#player-magnet-hot 必须接入真实热搜词渲染');
 
+// FEAT-1: 前端交互硬伤修复护栏
+const stylesCss = fs.readFileSync(path.join(uiDir, 'styles.css'), 'utf8');
+assert(appJs.includes('isTouch && pl.classList.contains(\'idle\')'), '触屏点屏应先唤出控制栏不误暂停');
+assert(appJs.includes("mainEl.addEventListener('touchmove'"), '聚合首页第5页后触屏应可继续加载');
+assert(appJs.includes('screen.orientation.lock(\'landscape\')'), '全屏应尝试自动锁定横屏');
+assert(appJs.includes('&strict=1'), '卡片封面应带 strict=1 以触发真实豆瓣封面自愈');
+assert(stylesCss.includes('@media (hover: none), (pointer: coarse)'), '触屏设备历史/收藏删除按钮必须常显');
+
 console.log('mini-player tests passed');

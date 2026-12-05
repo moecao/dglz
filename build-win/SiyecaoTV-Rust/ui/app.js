@@ -423,7 +423,11 @@ function makeCard(item, opts = {}) {
   card._item = item;
   card._opts = opts;
   card._pic = pic;
-  const coverSrc = pic ? coverUrl(pic, '', title) : '';
+  const rawCoverSrc = pic ? coverUrl(pic, '', title) : '';
+  // 为卡片封面附加 strict=1：上游封面失效时返回 404，触发 <img> error 事件执行真实豆瓣封面自愈
+  const coverSrc = rawCoverSrc && (rawCoverSrc.startsWith('cover://') || rawCoverSrc.startsWith('http://cover.localhost'))
+    ? (rawCoverSrc + (rawCoverSrc.includes('?') ? '&strict=1' : '?strict=1'))
+    : rawCoverSrc;
   // 已缓存的封面用 dataURL 同步赋值，首次渲染就带 loaded，避免占位图闪一下
   const coverEntry = coverSrc ? warmCover(coverSrc) : null;
   const coverData = coverEntry && coverEntry.dataURL;
@@ -642,19 +646,34 @@ function bindAutoLoadMore(wrapId, btnId) {
       autoBatch = 0;
     }
   });
+  let touchStartY = null;
   mainEl.addEventListener('scroll', () => {
-    if (mainEl.scrollTop <= 40 || !isVisible() || btn.disabled) return;
+    if (!isVisible() || btn.disabled) return;
+    if (mainEl.scrollTop <= 0 && mainEl.scrollHeight > mainEl.clientHeight + 80) return;
     if (distToBottom() < 260 && autoBatch < 5) {
       if (kick()) autoBatch++;
     }
   }, { passive: true });
   mainEl.addEventListener('wheel', e => {
     if (e.deltaY <= 0 || !isVisible() || btn.disabled) return;
-    if (autoBatch >= 5 && distToBottom() < 140) {
+    if (autoBatch >= 5 && distToBottom() < 160) {
       autoBatch = 0;
       if (kick()) autoBatch = 1;
     }
   }, { passive: true });
+  mainEl.addEventListener('touchstart', e => {
+    touchStartY = e.touches && e.touches.length ? e.touches[0].clientY : null;
+  }, { passive: true });
+  mainEl.addEventListener('touchmove', e => {
+    if (touchStartY == null || !isVisible() || btn.disabled) return;
+    const curY = e.touches && e.touches.length ? e.touches[0].clientY : touchStartY;
+    if (touchStartY - curY > 36 && autoBatch >= 5 && distToBottom() < 180) {
+      touchStartY = curY;
+      autoBatch = 0;
+      if (kick()) autoBatch = 1;
+    }
+  }, { passive: true });
+  mainEl.addEventListener('touchend', () => { touchStartY = null; }, { passive: true });
 }
 
 function renderAggregateCards() {
@@ -3992,10 +4011,29 @@ function armControlsHide() {
 function bindPlayerControls() {
   const pl = $('#player');
   const v = $('#video');
+  let lastPointerType = 'mouse';
+  pl.addEventListener('pointerdown', e => {
+    lastPointerType = e.pointerType || 'mouse';
+  }, { passive: true });
   pl.addEventListener('mousemove', armControlsHide);
   pl.addEventListener('click', e => {
     if (e.target.closest('.player-controls') || e.target.closest('.player-top') || e.target.closest('.drawer')) return;
+    const openDrawer = ['#line-drawer', '#ep-drawer', '#cache-drawer', '#magnet-drawer', '#pan-login-drawer']
+      .find(sel => $(sel) && !$(sel).classList.contains('hidden'));
+    if (openDrawer) {
+      $(openDrawer).classList.add('hidden');
+      armControlsHide();
+      return;
+    }
+    const isTouch = lastPointerType === 'touch' || lastPointerType === 'pen'
+      || (window.matchMedia && window.matchMedia('(hover: none)').matches);
+    if (isTouch && pl.classList.contains('idle')) {
+      // 触屏控制栏隐藏时，单击先唤出控制栏而不误暂停
+      armControlsHide();
+      return;
+    }
     if ($('#video').paused) v.play().catch(() => {}); else v.pause();
+    armControlsHide();
   });
 
   $('#btn-play').addEventListener('click', () => {
@@ -4067,8 +4105,26 @@ function bindPlayerControls() {
     $('#btn-mute').textContent = v.muted ? '静' : '音';
   });
   $('#btn-fullscreen').addEventListener('click', async () => {
-    if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
-    else await pl.requestFullscreen().catch(() => {});
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+      if (screen.orientation && screen.orientation.unlock) {
+        try { screen.orientation.unlock(); } catch (_) {}
+      }
+    } else {
+      await pl.requestFullscreen().catch(() => {});
+      if (screen.orientation && screen.orientation.lock) {
+        screen.orientation.lock('landscape').catch(() => {});
+      }
+    }
+  });
+  document.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement) {
+      if (screen.orientation && screen.orientation.lock) {
+        screen.orientation.lock('landscape').catch(() => {});
+      }
+    } else if (screen.orientation && screen.orientation.unlock) {
+      try { screen.orientation.unlock(); } catch (_) {}
+    }
   });
   $('#btn-prev').addEventListener('click', () => {
     if (P.epIndex > 0) { P.failed.clear(); playEpisode(P.lines[P.lineIndex], P.epIndex - 1, 0); }
@@ -4239,9 +4295,8 @@ function bindPlayerControls() {
     else if (e.code === 'ArrowRight') { v.currentTime = Math.min(v.duration || Infinity, v.currentTime + 10); armControlsHide(); }
     else if (e.key === 'f' || e.key === 'F') $('#btn-fullscreen').click();
     else if (e.key === 'Escape') {
-      if (!$('#line-drawer').classList.contains('hidden')) $('#line-drawer').classList.add('hidden');
-      else if (!$('#ep-drawer').classList.contains('hidden')) $('#ep-drawer').classList.add('hidden');
-      else hidePlayer();
+      e.preventDefault();
+      goBack();
     }
   });
 }
@@ -5692,6 +5747,26 @@ function pushNavStep() {
 }
 
 function goBack() {
+  const lb = $('#photo-lightbox');
+  if (lb && !lb.classList.contains('hidden')) {
+    closePhotoLightbox();
+    return true;
+  }
+  const magModal = $('#magnet-preview-modal');
+  if (magModal && !magModal.classList.contains('hidden')) {
+    if (typeof closeMagnetPreview === 'function') closeMagnetPreview();
+    else magModal.classList.add('hidden');
+    return true;
+  }
+  const panModal = $('#pan-share-modal');
+  if (panModal && !panModal.classList.contains('hidden')) {
+    panModal.classList.add('hidden');
+    return true;
+  }
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+    return true;
+  }
   if (P.active) {
     const openDrawer = ['#line-drawer', '#ep-drawer', '#cache-drawer', '#magnet-drawer', '#pan-login-drawer'].find(sel => $(sel) && !$(sel).classList.contains('hidden'));
     if (openDrawer) { $(openDrawer).classList.add('hidden'); return true; }
@@ -6181,8 +6256,8 @@ function bindNav() {
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
-      if (!$('#player').classList.contains('hidden')) return;
-      if (!$('#detail').classList.contains('hidden')) closeDetail();
+      if (P.active) return; // 播放态由播放器 keydown 统一调用 goBack()
+      if (goBack()) e.preventDefault();
     }
   });
 }
