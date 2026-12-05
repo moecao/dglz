@@ -42,4 +42,15 @@ assert(appJs.includes('screen.orientation.lock(\'landscape\')'), '全屏应尝�
 assert(appJs.includes('&strict=1'), '卡片封面应带 strict=1 以触发真实豆瓣封面自愈');
 assert(stylesCss.includes('@media (hover: none), (pointer: coarse)'), '触屏设备历史/收藏删除按钮必须常显');
 
+// FEAT-5: Android TV 遥控器全链路适配护栏
+const manifestPath = path.join(uiDir, '..', 'android-overlay', 'app', 'src', 'main', 'AndroidManifest.xml');
+if (fs.existsSync(manifestPath)) {
+  const manifestXml = fs.readFileSync(manifestPath, 'utf8');
+  assert(manifestXml.includes('android.intent.category.LEANBACK_LAUNCHER'), 'AndroidManifest 必须声明 LEANBACK_LAUNCHER');
+  assert(manifestXml.includes('android.hardware.touchscreen" android:required="false"'), 'AndroidManifest 必须声明非触屏兼容');
+}
+assert(stylesCss.includes('.card:focus-visible'), 'styles.css 必须为遥控器/键盘提供高对比焦点框');
+assert(appJs.includes('function bindSpatialNavigation()'), 'app.js 必须实现二维方向键空间焦点导航');
+assert(appJs.includes("e.key === 'MediaPlayPause'"), '播放器必须支持遥控器媒体播放/暂停键');
+
 console.log('mini-player tests passed');

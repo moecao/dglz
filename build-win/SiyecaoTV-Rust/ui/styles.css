@@ -213,6 +213,25 @@ main { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-
   .card .remove { opacity: 0.92; }
   .card:has(.remove) .badge { left: 38px; }
 }
+/* Android TV / 键盘遥控器高对比焦点框 */
+.card:focus-visible,
+.channel:focus-visible,
+.ep:focus-visible,
+.btn:focus-visible,
+.nav-btn:focus-visible,
+.chip:focus-visible,
+.hot-chip:focus-visible,
+.actor-card:focus-visible,
+.live-group:focus-visible,
+.magnet-list-item:focus-visible,
+.pan-share-file:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(74, 224, 146, 0.28);
+}
+.card:focus-visible {
+  transform: translateY(-3px);
+}
 .card .progress {
   position: absolute; left: 0; right: 0; bottom: 0; height: 3px;
   background: rgba(255,255,255,0.16);

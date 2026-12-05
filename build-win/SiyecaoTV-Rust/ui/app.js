@@ -421,6 +421,7 @@ const coverQueue = SiQueue.create(document, window);
 function makeCard(item, opts = {}) {
   const card = document.createElement('div');
   card.className = 'card';
+  card.tabIndex = 0;
   if (item && item.id) card.dataset.itemId = String(item.id);
   const title = opts.title || item.name || '';
   const sub = opts.sub != null ? opts.sub : [item.year, item.typeName, item.remarks].filter(Boolean).join(' · ');
@@ -2423,6 +2424,7 @@ async function loadDetailActors(video, token) {
     for (const a of r.actors) {
       const card = document.createElement('div');
       card.className = 'actor-card';
+      card.tabIndex = 0;
       card.title = `${a.name}${a.role ? ' · ' + a.role : ''}（点击查看全部作品）`;
       const initialRaw = (a.name || '?').slice(0, 1);
       const initial = escapeHtml(initialRaw);
@@ -4296,9 +4298,17 @@ function bindPlayerControls() {
   document.addEventListener('keydown', e => {
     if (!P.active) return;
     if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
-    if (e.code === 'Space') { e.preventDefault(); if (v.paused) v.play().catch(() => {}); else v.pause(); }
-    else if (e.code === 'ArrowLeft') { v.currentTime = Math.max(0, v.currentTime - 10); armControlsHide(); }
-    else if (e.code === 'ArrowRight') { v.currentTime = Math.min(v.duration || Infinity, v.currentTime + 10); armControlsHide(); }
+    if (e.code === 'Space' || e.key === 'MediaPlayPause' || (e.key === 'Enter' && (!document.activeElement || document.activeElement === document.body || document.activeElement === pl || document.activeElement === v))) {
+      e.preventDefault();
+      if (v.paused) v.play().catch(() => {}); else v.pause();
+      armControlsHide();
+    }
+    else if (e.code === 'ArrowLeft' || e.key === 'MediaRewind') { e.preventDefault(); v.currentTime = Math.max(0, v.currentTime - (e.key === 'MediaRewind' ? 30 : 10)); armControlsHide(); }
+    else if (e.code === 'ArrowRight' || e.key === 'MediaFastForward') { e.preventDefault(); v.currentTime = Math.min(v.duration || Infinity, v.currentTime + (e.key === 'MediaFastForward' ? 30 : 10)); armControlsHide(); }
+    else if (e.code === 'ArrowUp') { e.preventDefault(); armControlsHide(); if ($('#ep-drawer') && !P.live) $('#player-eps-btn').click(); }
+    else if (e.code === 'ArrowDown') { e.preventDefault(); armControlsHide(); }
+    else if (e.key === 'PageUp' || e.key === 'ChannelUp') { e.preventDefault(); $('#btn-prev').click(); }
+    else if (e.key === 'PageDown' || e.key === 'ChannelDown') { e.preventDefault(); if (P.lines[P.lineIndex] && P.epIndex < P.lines[P.lineIndex].episodes.length - 1) playEpisode(P.lines[P.lineIndex], P.epIndex + 1, 0); }
     else if (e.key === 'f' || e.key === 'F') $('#btn-fullscreen').click();
     else if (e.key === 'Escape') {
       e.preventDefault();
@@ -4374,6 +4384,7 @@ function renderLiveChannels() {
     const h = S.live.health[c.title];
     const div = document.createElement('div');
     div.className = 'channel' + (h && !h.playable ? ' dead' : '');
+    div.tabIndex = 0;
     let statusHtml = `${c.links.length} 条线路`;
     if (h) {
       statusHtml = h.playable
@@ -6273,8 +6284,77 @@ function bindNav() {
   });
 }
 
+function bindSpatialNavigation() {
+  const FOCUS_SEL = 'button:not(:disabled), [tabindex="0"], a[href], input:not([type="hidden"]):not(:disabled), select:not(:disabled)';
+  const activeScope = () => {
+    for (const sel of ['#photo-lightbox', '#magnet-preview-modal', '#pan-share-modal', '#detail']) {
+      const el = $(sel);
+      if (el && !el.classList.contains('hidden')) return el;
+    }
+    return document.body;
+  };
+  document.addEventListener('keydown', e => {
+    if (P.active) return;
+    const tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.key === 'Enter' || e.key === 'NumpadEnter') {
+      const ae = document.activeElement;
+      if (ae && ae !== document.body && ae.getAttribute('tabindex') === '0') {
+        e.preventDefault();
+        ae.click();
+      }
+      return;
+    }
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    const scope = activeScope();
+    const list = Array.from(scope.querySelectorAll(FOCUS_SEL)).filter(el => {
+      if (el.offsetParent === null) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    if (!list.length) return;
+    const cur = document.activeElement;
+    if (!cur || !scope.contains(cur) || !list.includes(cur)) {
+      e.preventDefault();
+      list[0].focus();
+      list[0].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      return;
+    }
+    const cr = cur.getBoundingClientRect();
+    const cx = cr.left + cr.width / 2;
+    const cy = cr.top + cr.height / 2;
+    let best = null;
+    let bestScore = Infinity;
+    for (const el of list) {
+      if (el === cur) continue;
+      const r = el.getBoundingClientRect();
+      const ex = r.left + r.width / 2;
+      const ey = r.top + r.height / 2;
+      const dx = ex - cx;
+      const dy = ey - cy;
+      let primary = 0;
+      let ortho = 0;
+      if (e.key === 'ArrowRight') { if (dx <= 6) continue; primary = dx; ortho = Math.abs(dy); }
+      else if (e.key === 'ArrowLeft') { if (dx >= -6) continue; primary = -dx; ortho = Math.abs(dy); }
+      else if (e.key === 'ArrowDown') { if (dy <= 6) continue; primary = dy; ortho = Math.abs(dx); }
+      else if (e.key === 'ArrowUp') { if (dy >= -6) continue; primary = -dy; ortho = Math.abs(dx); }
+      const score = primary + ortho * 2.5;
+      if (score < bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    if (best) {
+      e.preventDefault();
+      best.focus();
+      best.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  });
+}
+
 bindNav();
 bindSettings();
 bindPlayerControls();
+bindSpatialNavigation();
 bindTopbarAutoHide();
 boot();
