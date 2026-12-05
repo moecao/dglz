@@ -44,7 +44,7 @@
 ## 阶段 4：八大待完善功能按序攻坚（每项独立提交与测试）
 - [x] **FEAT-1**：前端交互硬伤全面修复（触屏点屏先唤出控制栏不误暂停、聚合首页第 5 页后触屏/高分屏可继续加载、`goBack` 与 `Escape` 按层级关闭所有顶层弹窗与全屏、历史/收藏删除按钮触屏可见、全屏自动锁定横屏、`cover://` 配合前端实现真实豆瓣封面自愈）
 - [x] **FEAT-2**：缓存与下载引擎升级（支持 `#EXT-X-KEY` AES-128 加密 HLS 分片解密缓存与导出、8GB 配额覆盖 HLS 子目录并真实统计失败分片、磁力离线任务持久化续传且已完成任务断网直读本地文件、切换播放及时释放 `STREAMS` 句柄）
-- [ ] **FEAT-3**：夸克/UC 云播深度完善与阿里云盘可用登录方案（云播临时目录自动容量/生命周期清理、多层子目录递归与分页、修复子目录视频转存 `pdir_fid`、阿里云盘支持通过 WebView `localStorage`/扫码接口提取 `refresh_token`）
+- [x] **FEAT-3**：夸克/UC 云播深度完善与阿里云盘可用登录方案（云播临时目录自动容量/生命周期清理、多层子目录递归与分页、修复子目录视频转存 `pdir_fid`、阿里云盘支持通过 WebView `localStorage`/扫码接口提取 `refresh_token`）
 - [ ] **FEAT-4**：Android 原生能力真实现（`MainActivity.kt` + WebView 桥接真实屏幕常亮 `FLAG_KEEP_SCREEN_ON`、Android Keystore 加密存储凭据、APK 更新改走 `FileProvider` + `ACTION_VIEW` 系统安装器与 `REQUEST_INSTALL_PACKAGES`）
 - [ ] **FEAT-5**：Android TV 遥控器全链路适配（`LEANBACK_LAUNCHER` 与非触屏声明、卡片/频道/按钮 `tabindex` 与高对比焦点框、方向键二维空间焦点导航、播放器遥控器按键控制）
 - [ ] **FEAT-6**：弹幕与字幕源升级（B 站 Web 搜索接入实时 WBI 签名防 `-412`、OpenSubtitles 切换可用接口并支持 `.gz`/`.zip` 压缩字幕流内存解压）

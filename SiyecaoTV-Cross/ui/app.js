@@ -5137,6 +5137,7 @@ async function playPanCloudFile(shareCtx, file, epIndex = 0) {
       pwdId: shareCtx.pwdId,
       stoken: shareCtx.stoken,
       fid: file.fid,
+      pdirFid: file.pdirFid || '0',
       shareFidToken: file.shareFidToken || '',
       fileName: file.name || 'video.mp4'
     });

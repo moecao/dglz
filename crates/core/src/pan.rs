@@ -887,6 +887,9 @@ fn extract_window_cookies(win: &tauri::WebviewWindow, url_str: &str) -> (String,
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn has_auth_cookie(provider: &str, cookie_str: &str) -> bool {
     let Some((_, _, _, keys)) = provider_login_info(provider) else { return false; };
+    if provider == "aliyun" && extract_alipan_refresh_token(cookie_str).is_some() {
+        return true;
+    }
     if provider == "pan115" {
         return keys.iter().all(|k| cookie_str.contains(&format!("{}=", k)));
     }
@@ -944,6 +947,12 @@ pub async fn ipc_open_login(app: &AppHandle, args: &Value) -> Value {
                 for _ in 0..150 {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     let Some(w) = app_c.get_webview_window(&lbl_c) else { break; };
+                    // 阿里云盘登录态存放在 localStorage.token 中，主动桥接到同域 Cookie 供采集
+                    if prov_c == "aliyun" {
+                        let _ = w.eval(
+                            "try{var t=JSON.parse(localStorage.getItem('token')||'{}');if(t&&t.refresh_token){document.cookie='refresh_token='+encodeURIComponent(t.refresh_token)+'; path=/; SameSite=Lax';}}catch(e){}"
+                        );
+                    }
                     let cur_url = w.url().map(|u| u.to_string()).unwrap_or_else(|_| url_c.clone());
                     let cookie_str = extract_merged_window_cookies(&w, &[&url_c, &cur_url]);
                     // 必须真正发生了登录变化（新增了鉴权 Cookie），才自动填入并关闭窗口
@@ -980,6 +989,12 @@ pub async fn ipc_capture_cookies(app: &AppHandle, args: &Value) -> Value {
     let Some(w) = app.get_webview_window(&win_label) else {
         return json!({ "ok": false, "error": format!("请先点击打开「{}」登录窗口", label_cn) });
     };
+    if provider == "aliyun" {
+        let _ = w.eval(
+            "try{var t=JSON.parse(localStorage.getItem('token')||'{}');if(t&&t.refresh_token){document.cookie='refresh_token='+encodeURIComponent(t.refresh_token)+'; path=/; SameSite=Lax';}}catch(e){}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
     let cur_url = w.url().map(|u| u.to_string()).unwrap_or_else(|_| login_url.to_string());
     let cookie_str = extract_merged_window_cookies(&w, &[login_url, &cur_url]);
     if cookie_str.is_empty() {
@@ -1103,6 +1118,35 @@ async fn pan_json_get(url: &str, cookie: &str, referer: &str, ua: &str) -> Resul
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
 
+/// 提取阿里云盘 refresh_token（兼容 Cookie 串 `refresh_token=...`、localStorage JSON 或裸 token）
+pub(crate) fn extract_alipan_refresh_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(rt) = v["refresh_token"].as_str().map(|s| s.trim()).filter(|s| s.len() >= 16) {
+                return Some(rt.to_string());
+            }
+        }
+    }
+    for part in trimmed.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("refresh_token") {
+                let val = v.trim();
+                if val.len() >= 16 {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    if !trimmed.contains('=') && !trimmed.contains(' ') && trimmed.len() >= 24 {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
 async fn fetch_quark_uc_dir(
     api: &str,
     pr: &str,
@@ -1114,13 +1158,22 @@ async fn fetch_quark_uc_dir(
     ua: &str,
 ) -> Result<Vec<Value>, String> {
     let enc_stoken: String = url::form_urlencoded::byte_serialize(stoken.as_bytes()).collect();
-    let url = format!(
-        "{}/1/clouddrive/share/sharepage/detail?pr={}&fr=pc&pwd_id={}&stoken={}&pdir_fid={}&force=0&_page=1&_size=100&_fetch_banner=0&_fetch_share=1&_fetch_total=1&_sort=file_type:asc,file_name:asc",
-        api, pr, pwd_id, enc_stoken, pdir_fid
-    );
-    let v = pan_json_get(&url, cookie, referer, ua).await?;
-    let list = v["data"]["list"].as_array().cloned().unwrap_or_default();
-    Ok(list)
+    let mut all = Vec::new();
+    const PAGE_SIZE: usize = 100;
+    for page in 1..=5 {
+        let url = format!(
+            "{}/1/clouddrive/share/sharepage/detail?pr={}&fr=pc&pwd_id={}&stoken={}&pdir_fid={}&force=0&_page={}&_size={}&_fetch_banner=0&_fetch_share=1&_fetch_total=1&_sort=file_type:asc,file_name:asc",
+            api, pr, pwd_id, enc_stoken, pdir_fid, page, PAGE_SIZE
+        );
+        let v = pan_json_get(&url, cookie, referer, ua).await?;
+        let list = v["data"]["list"].as_array().cloned().unwrap_or_default();
+        let count = list.len();
+        all.extend(list);
+        if count < PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(all)
 }
 
 /// 解析网盘分享内容：夸克/UC 原生拉取分享内全部视频文件清单，其它网盘执行测活与标题提取
@@ -1187,61 +1240,46 @@ pub async fn ipc_list_share(args: &Value) -> Value {
     }
     let share_title = tok_res["data"]["title"].as_str().unwrap_or("").to_string();
 
-    let root_list = fetch_quark_uc_dir(api, pr, &pwd_id, &stoken, "0", &cookie, referer, ua)
-        .await
-        .unwrap_or_default();
+    // BFS 多层子目录递归（最多 4 层、最多 24 个子目录、最多 200 个视频），记录真实 pdirFid 供转存使用
     let mut videos: Vec<Value> = Vec::new();
-    let mut sub_dirs: Vec<String> = Vec::new();
-    for item in &root_list {
-        let is_dir = item["dir"].as_bool().unwrap_or(false) || item["file_type"].as_i64().unwrap_or(1) == 0;
-        let fid = item["fid"].as_str().unwrap_or("").to_string();
-        if is_dir && !fid.is_empty() {
-            sub_dirs.push(fid);
-            continue;
+    let mut queue: std::collections::VecDeque<(String, u8)> = std::collections::VecDeque::new();
+    let mut visited_dirs: HashSet<String> = HashSet::new();
+    queue.push_back(("0".to_string(), 0));
+    visited_dirs.insert("0".to_string());
+    let mut scanned_dirs = 0usize;
+
+    while let Some((cur_pdir, depth)) = queue.pop_front() {
+        if scanned_dirs >= 24 || videos.len() >= 200 {
+            break;
         }
-        let name = item["file_name"].as_str().unwrap_or("").to_string();
-        let is_vid = is_pan_video_name(&name) || item["category"].as_i64() == Some(1);
-        if is_vid && !fid.is_empty() {
-            let size = item["size"].as_u64().unwrap_or(0);
-            videos.push(json!({
-                "fid": fid,
-                "shareFidToken": item["share_fid_token"].as_str().unwrap_or(""),
-                "name": name,
-                "sizeBytes": size,
-                "size": format_pan_size(size),
-                "quality": pan_quality_label(&name),
-            }));
-        }
-    }
-    // 分享根目录常有一层剧集文件夹，自动并发下钻最多 4 个子目录
-    if !sub_dirs.is_empty() && videos.len() < 80 {
-        let futs = sub_dirs.into_iter().take(4).map(|dfid| {
-            let pwd_c = pwd_id.clone();
-            let stk_c = stoken.clone();
-            let ck_c = cookie.clone();
-            async move {
-                fetch_quark_uc_dir(api, pr, &pwd_c, &stk_c, &dfid, &ck_c, referer, ua)
-                    .await
-                    .unwrap_or_default()
+        scanned_dirs += 1;
+        let items = fetch_quark_uc_dir(api, pr, &pwd_id, &stoken, &cur_pdir, &cookie, referer, ua)
+            .await
+            .unwrap_or_default();
+        for item in items {
+            let is_dir = item["dir"].as_bool().unwrap_or(false) || item["file_type"].as_i64().unwrap_or(1) == 0;
+            let fid = item["fid"].as_str().unwrap_or("").to_string();
+            if is_dir && !fid.is_empty() {
+                if depth < 4 && visited_dirs.insert(fid.clone()) {
+                    queue.push_back((fid, depth + 1));
+                }
+                continue;
             }
-        });
-        for batch in join_all(futs).await {
-            for item in batch {
-                let is_dir = item["dir"].as_bool().unwrap_or(false) || item["file_type"].as_i64().unwrap_or(1) == 0;
-                if is_dir { continue; }
-                let fid = item["fid"].as_str().unwrap_or("").to_string();
-                let name = item["file_name"].as_str().unwrap_or("").to_string();
-                let is_vid = is_pan_video_name(&name) || item["category"].as_i64() == Some(1);
-                if is_vid && !fid.is_empty() {
-                    let size = item["size"].as_u64().unwrap_or(0);
-                    videos.push(json!({
-                        "fid": fid,
-                        "shareFidToken": item["share_fid_token"].as_str().unwrap_or(""),
-                        "name": name,
-                        "sizeBytes": size,
-                        "size": format_pan_size(size),
-                        "quality": pan_quality_label(&name),
-                    }));
+            let name = item["file_name"].as_str().unwrap_or("").to_string();
+            let is_vid = is_pan_video_name(&name) || item["category"].as_i64() == Some(1);
+            if is_vid && !fid.is_empty() {
+                let size = item["size"].as_u64().unwrap_or(0);
+                videos.push(json!({
+                    "fid": fid,
+                    "pdirFid": cur_pdir,
+                    "shareFidToken": item["share_fid_token"].as_str().unwrap_or(""),
+                    "name": name,
+                    "sizeBytes": size,
+                    "size": format_pan_size(size),
+                    "quality": pan_quality_label(&name),
+                }));
+                if videos.len() >= 200 {
+                    break;
                 }
             }
         }
@@ -1289,7 +1327,51 @@ async fn ensure_quark_uc_temp_dir(api: &str, pr: &str, cookie: &str, referer: &s
         .ok_or_else(|| created["message"].as_str().unwrap_or("创建云播临时目录失败（Cookie可能已过期）").to_string())
 }
 
-/// 夸克 / UC 分享视频应用内直链云播：自动转存至临时目录 → 获取直链 → 挂载至本地认证代理
+/// 选择云播临时目录中超出保留数量上限的旧文件 fid（列表已按 updated_at 降序）
+fn select_temp_cleanup_fids(items: &[Value], keep_recent: usize) -> Vec<String> {
+    items
+        .iter()
+        .skip(keep_recent)
+        .filter_map(|it| it["fid"].as_str().map(|s| s.to_string()))
+        .filter(|fid| !fid.is_empty())
+        .collect()
+}
+
+async fn cleanup_quark_uc_temp_dir(
+    api: String,
+    pr: String,
+    folder_fid: String,
+    cookie: String,
+    referer: String,
+    ua: String,
+) {
+    const KEEP_RECENT: usize = 12;
+    let list_url = format!(
+        "{}/1/clouddrive/file/sort?pr={}&fr=pc&pdir_fid={}&_page=1&_size=100&_fetch_total=0&_sort=updated_at:desc",
+        api, pr, folder_fid
+    );
+    let Ok(v) = pan_json_get(&list_url, &cookie, &referer, &ua).await else { return; };
+    let Some(arr) = v["data"]["list"].as_array() else { return; };
+    let stale = select_temp_cleanup_fids(arr, KEEP_RECENT);
+    if stale.is_empty() {
+        return;
+    }
+    let del_url = format!("{}/1/clouddrive/file/delete?pr={}&fr=pc", api, pr);
+    let _ = pan_json_post(
+        &del_url,
+        &json!({ "action_type": 2, "filelist": stale, "exclude_fids": [] }),
+        &cookie,
+        &referer,
+        &ua,
+    )
+    .await;
+}
+
+fn normalize_pdir_fid(raw: Option<&str>) -> &str {
+    raw.map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("0")
+}
+
+/// 夸克 / UC 分享视频应用内直链云播：自动转存至临时目录 → 清理历史临时文件 → 获取直链 → 挂载至本地认证代理
 pub async fn ipc_play_share(args: &Value) -> Value {
     let provider = args["provider"].as_str().unwrap_or("quark").trim().to_lowercase();
     let is_uc = provider == "uc";
@@ -1299,6 +1381,7 @@ pub async fn ipc_play_share(args: &Value) -> Value {
     let pwd_id = args["pwdId"].as_str().unwrap_or("").trim();
     let stoken = args["stoken"].as_str().unwrap_or("").trim();
     let fid = args["fid"].as_str().unwrap_or("").trim();
+    let pdir_fid = normalize_pdir_fid(args["pdirFid"].as_str());
     let share_fid_token = args["shareFidToken"].as_str().unwrap_or("").trim();
     let file_name = args["fileName"].as_str().unwrap_or("video.mp4").trim();
     if pwd_id.is_empty() || stoken.is_empty() || fid.is_empty() {
@@ -1338,7 +1421,7 @@ pub async fn ipc_play_share(args: &Value) -> Value {
             "to_pdir_fid": folder_fid,
             "pwd_id": pwd_id,
             "stoken": stoken,
-            "pdir_fid": "0",
+            "pdir_fid": pdir_fid,
             "scene": "link"
         }),
         &cookie,
@@ -1409,7 +1492,7 @@ pub async fn ipc_play_share(args: &Value) -> Value {
     let stream_url = proxy::register_authed_stream(
         raw_url,
         vec![
-            ("Cookie".into(), cookie),
+            ("Cookie".into(), cookie.clone()),
             ("Referer".into(), referer.into()),
             ("User-Agent".into(), ua.into()),
         ],
@@ -1418,6 +1501,16 @@ pub async fn ipc_play_share(args: &Value) -> Value {
     if stream_url.is_empty() {
         return json!({ "ok": false, "error": "本地代理未就绪" });
     }
+
+    // 后台清理「四叶草TV云播」临时目录中超出上限的历史转存文件，防止占满网盘空间
+    tauri::async_runtime::spawn(cleanup_quark_uc_temp_dir(
+        api.to_string(),
+        pr.to_string(),
+        folder_fid,
+        cookie,
+        referer.to_string(),
+        ua.to_string(),
+    ));
 
     json!({
         "ok": true,
@@ -1456,5 +1549,30 @@ mod tests {
         configured.insert("quark".to_string());
         rank_pan_items(&mut items, "沙丘2", &configured);
         assert_eq!(items[0]["panProvider"], "quark");
+    }
+
+    #[test]
+    fn alipan_token_and_temp_cleanup_and_pdir_fid() {
+        assert_eq!(
+            extract_alipan_refresh_token(r#"{"refresh_token":"rt_1234567890abcdef123456","access_token":"x"}"#).as_deref(),
+            Some("rt_1234567890abcdef123456")
+        );
+        assert_eq!(
+            extract_alipan_refresh_token("foo=1; refresh_token=rt_abcdef0123456789; bar=2").as_deref(),
+            Some("rt_abcdef0123456789")
+        );
+        assert_eq!(
+            extract_alipan_refresh_token("0123456789abcdef0123456789abcdef").as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert!(extract_alipan_refresh_token("short").is_none());
+
+        let files: Vec<Value> = (0..15).map(|i| json!({ "fid": format!("f{}", i) })).collect();
+        let stale = select_temp_cleanup_fids(&files, 12);
+        assert_eq!(stale, vec!["f12", "f13", "f14"]);
+
+        assert_eq!(normalize_pdir_fid(None), "0");
+        assert_eq!(normalize_pdir_fid(Some("  ")), "0");
+        assert_eq!(normalize_pdir_fid(Some("sub_fid_42")), "sub_fid_42");
     }
 }
