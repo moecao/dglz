@@ -39,3 +39,11 @@
   2. 引入 RustCrypto 官方纯 Rust crate `aes = "0.8"` + `cbc = "0.1"`（MIT/Apache-2.0 双许可、零 OpenSSL / C 依赖、支持 Android 交叉编译、体积极小）。
 - **选择**：选项 2。
 - **理由**：符合 Android 零 OpenSSL 约束与纯 Rust 加密最佳实践，且在分片落盘前完成解密，使本地播放与导出合并自动同时兼容加密 HLS。
+
+## D-005：TVBox `drpy` / JS 源内嵌 JS 引擎可行性评估与治理策略
+- **问题**：评估是否在 `crates/core` 中内嵌 JS 引擎以运行 TVBox `drpy` / JS 源。
+- **选项**：
+  1. 接入 `rquickjs`（依赖 C/QuickJS 原生编译，违反 Android 跨平台纯 Rust 轻量化约束）或 `boa_engine`（纯 Rust 但显著增大包体积与编译耗时，且仍需完整维护 `drpy2.min.js` + DOM/Cheerio/CryptoJS/同步网络沙箱，执行不受信任远端 JS 脚本还存在安全面扩张）；
+  2. 暂不引入 JS 引擎，转而彻底清理内置纯 Spider/drpy 不可用仓库（5 个），并通过 `external_site_count` 让纯 spider/drpy 配置的告警分支真正可达，同时保留内置直连站群兜底。
+- **选择**：选项 2。
+- **理由**：兼顾跨平台包体积、零 C 工具链约束、安全性与用户可感知体验（不让用户勾选后白等）。

@@ -261,6 +261,15 @@ fn clean_site_title(name: &str) -> String {
     RE.replace(n, "").into_owned()
 }
 
+/// 统计配置本身提供的有效非 Spider/drpy 站点数（不含自动追加的 BUILTIN_EXTRA_SITES），
+/// 让「纯 spider/drpy 源告警」分支真正可达。
+pub fn external_site_count(cfg: &Value, adult_filter: bool) -> usize {
+    sites_from(cfg, adult_filter)
+        .into_iter()
+        .filter(|s| !BUILTIN_EXTRA_SITES.iter().any(|(k, _, _)| *k == s.key))
+        .count()
+}
+
 pub fn sites_from(cfg: &Value, adult_filter: bool) -> Vec<Site> {
     let list = match cfg["sites"].as_array() {
         Some(l) => l,
@@ -612,17 +621,18 @@ async fn load_config_inner(force: bool, exact_url: Option<String>, fallback: boo
                     state::save(&json!({ "preferences": { "exactConfigURL": exact } }));
                     write_cache(&text);
                     let count = sites_from(&cfg, adult_filter_on()).len();
+                    let ext_count = external_site_count(&cfg, adult_filter_on());
                     set_config(cfg, &label);
                     // 内置镜像站点过少：本次会话内临时改走自动择优，但不清除持久化锁定
-                    if idx.is_some() && count < 2 {
+                    if idx.is_some() && ext_count < 2 {
                         let mut r = load_config_fallback().await;
                         if r["ok"] == json!(true) {
                             r["warning"] = json!("该源站点过少，本次已临时切到自动模式（你的选择仍被保留）");
                         }
                         return r;
                     }
-                    let warn = if count == 0 {
-                        Some("已选择该源，但它的站点依赖 spider / drpy，本端暂无法播放，已保留你的选择".to_string())
+                    let warn = if ext_count == 0 {
+                        Some("已选择该源，但它的站点依赖 spider / drpy，本端暂无法直接解析，已保留内置直连源兜底".to_string())
                     } else {
                         None
                     };
@@ -652,8 +662,9 @@ async fn load_config_inner(force: bool, exact_url: Option<String>, fallback: boo
                     let label = format!("自定义 · {}", url);
                     write_cache(&text);
                     let count = sites_from(&cfg, adult_filter_on()).len();
+                    let ext_count = external_site_count(&cfg, adult_filter_on());
                     set_config(cfg, &label);
-                    let warn = if count == 0 { Some("已加载该配置，但它的站点依赖 spider / drpy，本端暂无法播放".to_string()) } else { None };
+                    let warn = if ext_count == 0 { Some("已加载该配置，但它的站点依赖 spider / drpy，已保留内置直连源兜底".to_string()) } else { None };
                     ok_result(count, &label, warn)
                 }
                 None => json!({ "ok": false, "error": "自定义配置解析失败，请确认 JSON 格式" }),
@@ -773,7 +784,7 @@ pub fn ipc_sites() -> Value {
 
 // ------------------------------------------------------------ 多源管理、本地缓存与百源合并
 
-const BUILTIN_TVBOX_SOURCES: [(&str, &str, &str, &str, bool); 101] = [
+const BUILTIN_TVBOX_SOURCES: &[(&str, &str, &str, &str, bool)] = &[
     // 内置智能源（4K 直连站群 + 智能镜像主源，统一管理与检测）(2)
     ("builtin_smart_4k", "内置智能源 · 4K 直连站群", "builtin://smart-4k", "内置智能源", true),
     ("gh_gao_0827", "内置智能源 · gaotianliuyun / 0827", "https://fastly.jsdelivr.net/gh/gaotianliuyun/gao@master/0827.json", "内置智能源", true),
@@ -797,7 +808,6 @@ const BUILTIN_TVBOX_SOURCES: [(&str, &str, &str, &str, bool); 101] = [
     ("gh_hkuc_meow_gcore", "hkuc / anaer_meow (gcore)", "https://gcore.jsdelivr.net/gh/hkuc/tvbox-config@main/tv/0/anaer_meow.json", "GitHub精选", false),
     ("gh_liu673cn_fastly", "liu673cn / box (fastly)", "https://fastly.jsdelivr.net/gh/liu673cn/box@main/m.json", "GitHub精选", true),
     ("gh_xyq_fastly", "xyq / XYQTVBox (fastly)", "https://fastly.jsdelivr.net/gh/xyq254245/xyqonlinerule@main/XYQTVBox.json", "GitHub精选", true),
-    ("gh_fongmi_fastly", "FongMi / CatVodSpider (fastly)", "https://fastly.jsdelivr.net/gh/FongMi/CatVodSpider@main/json/config.json", "GitHub精选", false),
     // hkuc/tvbox-config 实测可用源 (26)
     ("hkuc_0_0821", "hkuc / 0821", "https://fastly.jsdelivr.net/gh/hkuc/tvbox-config@main/tv/0/0821.json", "hkuc仓", false),
     ("hkuc_0_0825", "hkuc / 0825", "https://fastly.jsdelivr.net/gh/hkuc/tvbox-config@main/tv/0/0825.json", "hkuc仓", false),
@@ -866,10 +876,6 @@ const BUILTIN_TVBOX_SOURCES: [(&str, &str, &str, &str, bool); 101] = [
     ("dong_19_f", "Dong-learn9 / 19", "https://fastly.jsdelivr.net/gh/Dong-learn9/TVBox-zyjk@main/19.json", "社区精选仓", false),
     ("xiaohui_f", "xiaohui98 / tvbox (fastly)", "https://fastly.jsdelivr.net/gh/xiaohui98/TvBox@main/tvbox.json", "社区精选仓", false),
     ("xiaohui_gh", "xiaohui98 / tvbox (ghfast)", "https://ghfast.top/https://raw.githubusercontent.com/xiaohui98/TvBox/main/tvbox.json", "社区精选仓", false),
-    ("huya_gh", "huya1121 / spider-jar", "https://ghfast.top/https://raw.githubusercontent.com/huya1121/spider-jar/main/tvbox-config.json", "社区精选仓", false),
-    ("fongmi_ex_f", "FongMi / examples", "https://fastly.jsdelivr.net/gh/FongMi/CatVodSpider@main/examples/config.json", "社区精选仓", false),
-    ("fongmi_g", "FongMi / config (gcore)", "https://gcore.jsdelivr.net/gh/FongMi/CatVodSpider@main/json/config.json", "社区精选仓", false),
-    ("hjdhnx_e8_f", "hjdhnx / dr_py E8plus", "https://fastly.jsdelivr.net/gh/hjdhnx/dr_py@main/txt/json/E8plus.json", "社区精选仓", false),
     ("liu673cn_g", "liu673cn / box (gcore)", "https://gcore.jsdelivr.net/gh/liu673cn/box@main/m.json", "社区精选仓", false),
     ("xyq_g", "xyq / XYQTVBox (gcore)", "https://gcore.jsdelivr.net/gh/xyq254245/xyqonlinerule@main/XYQTVBox.json", "社区精选仓", false),
     ("frank_box_g", "franksun1211 / box (gcore)", "https://gcore.jsdelivr.net/gh/franksun1211/TVBOX@main/box.json", "社区精选仓", false),
@@ -1332,6 +1338,17 @@ mod tests {
         let keys: Vec<_> = sites_from(&c, false).into_iter().map(|s| s.key).collect();
         assert!(keys.contains(&"k".to_string()));
         assert!(!keys.contains(&"j".to_string()));
+        assert_eq!(external_site_count(&c, false), 1);
+
+        let pure_spider = parse_config_text(r#"{"sites":[{"key":"j","type":3,"api":"csp_X"}]}"#).unwrap();
+        assert_eq!(external_site_count(&pure_spider, false), 0, "纯 spider 源应触发 external_site_count == 0 告警");
+        assert!(
+            BUILTIN_TVBOX_SOURCES.iter().all(|(_, _, u, _, _)| {
+                let low = u.to_lowercase();
+                !low.contains("catvodspider") && !low.contains("spider-jar") && !low.contains("dr_py")
+            }),
+            "内置 TVBox 源不应包含纯 spider/drpy 仓库"
+        );
     }
 
     #[test]
