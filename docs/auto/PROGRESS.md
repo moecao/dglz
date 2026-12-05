@@ -85,4 +85,4 @@
 
 | 时间 | 编号 | 提交哈希 | 改动摘要 | 验证结果 |
 | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-05 17:43 | OPT-1+2 | pending | 消除全仓生产源码残留 `.unwrap()`（`cred.rs`/`power.rs`/`update.rs`），清零全仓全部 32 条存量 `clippy::all` 警告（新增 `http::Opts::new`、消除冗余 update/complex type/too-many-args/manual-checked-div） | `cargo clippy --workspace --no-deps -- -D warnings` 零警告，`siyecao-core` 141/141 通过，前端 4/4 + CI 3 脚本全绿 |
+| 2026-12-05 17:43 | OPT-1+2 | `880ceaa` | 消除全仓生产源码残留 `.unwrap()`（`cred.rs`/`power.rs`/`update.rs`），清零全仓全部 32 条存量 `clippy::all` 警告（新增 `http::Opts::new`、消除冗余 update/complex type/too-many-args/manual-checked-div） | `cargo clippy --workspace --no-deps -- -D warnings` 零警告，`siyecao-core` 141/141 通过，前端 4/4 + CI 3 脚本全绿 |
