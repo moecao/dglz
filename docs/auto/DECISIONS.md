@@ -31,3 +31,11 @@
   2. 先清除 `power.rs` Android 分支中无意义的 `Command::new("sh")`，再将 `immunity_tests.rs` 扫描范围从 18 个文件扩展至全部 25 个生产源码文件，保留对 `process::exit`/`process::abort`/`app.exit`/`TerminateProcess`/`Command::new("sh")`/`Command::new("cmd")` 的全仓零容忍禁止、仅对合法 OS 集成模块开放 `Command::new` 与 `cache.rs` 开放 `remove_dir_all`，并同步更新 `syncToken == ""` 断言与时间白名单（仍严禁 `UNIX_EPOCH` 常量到期比较）。
 - **选择**：选项 2。
 - **理由**：在满足现行规格与安全设计的前提下，不仅没有弱化守护测试，反而将安全扫描覆盖率从 18 个文件提升到 100%（25/25 生产文件），并新增了对 `sh`/`cmd` shell 注入原语的全仓封禁。
+
+## D-004：引入纯 Rust `aes = "0.8"` 与 `cbc = "0.1"` 支持 `#EXT-X-KEY` AES-128 HLS 解密缓存与导出
+- **问题**：现行 HLS 缓存与本地导出仅拼接原始分片字节，遇到 `#EXT-X-KEY:METHOD=AES-128` 加密片源时本地缓存与导出的 `.ts` 无法播放。
+- **选项**：
+  1. 自行手写 AES-128-CBC 算法（易引入安全/填充边界缺陷）；
+  2. 引入 RustCrypto 官方纯 Rust crate `aes = "0.8"` + `cbc = "0.1"`（MIT/Apache-2.0 双许可、零 OpenSSL / C 依赖、支持 Android 交叉编译、体积极小）。
+- **选择**：选项 2。
+- **理由**：符合 Android 零 OpenSSL 约束与纯 Rust 加密最佳实践，且在分片落盘前完成解密，使本地播放与导出合并自动同时兼容加密 HLS。

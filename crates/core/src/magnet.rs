@@ -272,9 +272,62 @@ pub struct OfflineTask {
     pub added_at: u64,
     #[serde(default)]
     pub stream_id: String,
+    #[serde(default)]
+    pub local_path: String,
 }
 
 static STREAMS: Lazy<Mutex<HashMap<String, P2pStreamEntry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static STREAM_ORDER: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
+static OFFLINE_FILES: Lazy<Mutex<HashMap<String, (PathBuf, String)>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+pub fn get_offline_file(id: &str) -> Option<(PathBuf, String)> {
+    OFFLINE_FILES.lock().get(id).cloned()
+}
+
+fn register_offline_file(id: &str, path: PathBuf, file_name: String) {
+    let mut map = OFFLINE_FILES.lock();
+    if map.len() >= 64 {
+        map.clear();
+    }
+    map.insert(id.to_string(), (path, file_name));
+}
+
+fn resolve_local_video_path(file_name: &str) -> Option<PathBuf> {
+    if file_name.trim().is_empty() {
+        return None;
+    }
+    let direct = p2p_dir().join(file_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    None
+}
+
+async fn insert_stream_bounded(stream_id: String, entry: P2pStreamEntry) {
+    const MAX_ACTIVE_STREAMS: usize = 4;
+    let evicted = {
+        let mut map = STREAMS.lock();
+        let mut order = STREAM_ORDER.lock();
+        order.retain(|k| k != &stream_id);
+        order.push(stream_id.clone());
+        map.insert(stream_id, entry);
+        let mut to_pause = Vec::new();
+        while order.len() > MAX_ACTIVE_STREAMS {
+            let oldest = order.remove(0);
+            if let Some(old) = map.remove(&oldest) {
+                to_pause.push(old.handle);
+            }
+        }
+        to_pause
+    };
+    if !evicted.is_empty() {
+        if let Ok(sess) = get_session().await {
+            for h in evicted {
+                let _ = sess.pause(&h).await;
+            }
+        }
+    }
+}
 static DOWNLOADS: Lazy<Mutex<Vec<OfflineTask>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static DOWNLOADS_LOADED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
 
@@ -1946,7 +1999,10 @@ pub async fn play(args: &Value) -> Value {
         file_name: file_name.clone(),
         file_len,
     };
-    STREAMS.lock().insert(stream_id.clone(), entry);
+    insert_stream_bounded(stream_id.clone(), entry).await;
+    let resolved_local = resolve_local_video_path(&file_name)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
 
     // 边看边缓存的 P2P 磁力任务同步登记到离线下载列表，方便在下载页面统一管理（暂停/继续/播放/删除）
     {
@@ -1960,6 +2016,9 @@ pub async fn play(args: &Value) -> Value {
             ex.stream_id = stream_id.clone();
             ex.file_name = file_name.clone();
             ex.total_bytes = file_len;
+            if !resolved_local.is_empty() {
+                ex.local_path = resolved_local.clone();
+            }
             if ex.status == "paused" || ex.status == "queued" {
                 ex.status = "downloading".into();
             }
@@ -1976,6 +2035,7 @@ pub async fn play(args: &Value) -> Value {
                 error: String::new(),
                 added_at: now,
                 stream_id: stream_id.clone(),
+                local_path: resolved_local,
             });
         }
         drop(dl);
@@ -2088,6 +2148,7 @@ pub async fn add_download(args: &Value) -> Value {
         error: String::new(),
         added_at: now_secs(),
         stream_id: String::new(),
+        local_path: String::new(),
     };
     {
         let mut list = DOWNLOADS.lock();
@@ -2354,6 +2415,41 @@ pub async fn play_download(args: &Value) -> Value {
             });
         }
     }
+    // 已完成的离线任务支持断网直读本地文件（无需重连 Tracker/DHT）
+    let local_candidate = if !t.local_path.is_empty() {
+        Some(PathBuf::from(&t.local_path))
+    } else {
+        resolve_local_video_path(&t.file_name)
+    };
+    if let Some(local_p) = local_candidate.filter(|p| p.is_file()) {
+        let fsize = std::fs::metadata(&local_p).map(|m| m.len()).unwrap_or(0);
+        let is_complete = t.status == "completed" || (t.total_bytes > 0 && fsize >= t.total_bytes);
+        if is_complete && fsize > 0 {
+            let base = proxy::base();
+            if !base.is_empty() {
+                let offline_id = format!("offline_{}", t.id);
+                let fname = if t.file_name.is_empty() {
+                    local_p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "video.mp4".into())
+                } else {
+                    t.file_name.clone()
+                };
+                register_offline_file(&offline_id, local_p, fname.clone());
+                return json!({
+                    "ok": true,
+                    "streamUrl": format!("{}/p2p/{}", base, offline_id),
+                    "streamId": offline_id,
+                    "hash": t.hash,
+                    "fileName": fname,
+                    "size": fsize,
+                    "magnet": t.magnet,
+                    "title": t.title,
+                    "offline": true,
+                    "subtitles": [],
+                    "cacheDir": p2p_dir().to_string_lossy()
+                });
+            }
+        }
+    }
     play(&json!({ "magnet": t.magnet, "title": t.title })).await
 }
 
@@ -2403,5 +2499,14 @@ mod tests {
         assert!(is_supported_torrent_uri("https://archive.org/download/foo/foo_archive.torrent"));
         assert!(!is_supported_torrent_uri("https://example.com/page.html"));
         assert!(!is_supported_torrent_uri("file:///etc/passwd.torrent"));
+    }
+
+    #[test]
+    fn offline_file_registry_roundtrip() {
+        let p = PathBuf::from("test_movie.mkv");
+        register_offline_file("offline_test_1", p.clone(), "test_movie.mkv".into());
+        let got = get_offline_file("offline_test_1").expect("registered offline file");
+        assert_eq!(got.0, p);
+        assert_eq!(got.1, "test_movie.mkv");
     }
 }

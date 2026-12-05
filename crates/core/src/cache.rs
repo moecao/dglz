@@ -22,6 +22,12 @@ const MEDIA_CACHE_MAX: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB 磁盘配额
 struct HlsSeg {
     url: String,
     dur: f64,
+    #[serde(default)]
+    key_uri: Option<String>,
+    #[serde(default)]
+    iv_hex: Option<String>,
+    #[serde(default)]
+    seq: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +44,7 @@ struct HlsSession {
     focus_idx: AtomicUsize,
     cached_mask: Mutex<Vec<bool>>,
     inflight: Mutex<HashMap<usize, Arc<tokio::sync::Notify>>>,
+    key_cache: Mutex<HashMap<String, [u8; 16]>>,
 }
 
 static HLS_SESSIONS: Lazy<Mutex<HashMap<String, Arc<HlsSession>>>> =
@@ -123,6 +130,7 @@ fn load_or_init_hls_session(key: &str) -> Option<(Arc<HlsSession>, u64, u64)> {
         focus_idx: AtomicUsize::new(0),
         cached_mask: Mutex::new(mask),
         inflight: Mutex::new(HashMap::new()),
+        key_cache: Mutex::new(HashMap::new()),
     });
     HLS_SESSIONS.lock().insert(key.to_string(), sess.clone());
     Some((sess, done, bytes))
@@ -211,12 +219,23 @@ async fn ensure_segment_cached(sess: &Arc<HlsSession>, idx: usize) -> Result<Vec
         sess.inflight.lock().entry(idx).or_insert_with(|| Arc::new(tokio::sync::Notify::new()));
     }
 
-    // 3. 下载并原子写入分片
+    // 3. 下载、按需 AES-128-CBC 解密并原子写入明文分片（同时兼容本地播放与另存导出）
     let parsed_url = Url::parse(&seg.url).map_err(|e| format!("分片地址无效: {}", e));
-    let fetch_res = match parsed_url {
+    let mut fetch_res = match parsed_url {
         Ok(u) => fetch_bytes(&u, &sess.manifest.referer).await.map(|(b, _)| b),
         Err(e) => Err(e),
     };
+    if let (Ok(raw_bytes), Some(key_uri)) = (&fetch_res, seg.key_uri.as_deref()) {
+        match fetch_hls_key(sess, key_uri).await {
+            Ok(aes_key) => {
+                let iv = parse_iv_bytes(seg.iv_hex.as_deref(), seg.seq);
+                fetch_res = decrypt_aes128_cbc(raw_bytes, &aes_key, &iv);
+            }
+            Err(e) => {
+                fetch_res = Err(format!("拉取 AES-128 密钥失败: {}", e));
+            }
+        }
+    }
 
     let result = match fetch_res {
         Ok(bytes) if !bytes.is_empty() => {
@@ -296,15 +315,20 @@ async fn run_hls_shared(key: String, gen: u64, sess: Arc<HlsSession>) {
         };
 
         if batch.is_empty() {
-            let all_done = sess.cached_mask.lock().iter().all(|b| *b);
+            let actual_done = sess.cached_mask.lock().iter().filter(|b| **b).count() as u64;
+            let failed = (total as u64).saturating_sub(actual_done);
             let mut jobs = JOBS.lock();
             if let Some(e) = jobs.get_mut(&key) {
                 if e.gen == gen {
-                    if all_done || e.done > 0 {
+                    e.done = actual_done;
+                    e.total = total as u64;
+                    e.speed_bps = 0;
+                    if failed == 0 && actual_done > 0 {
                         e.status = "ready".into();
-                        e.done = e.total.max(e.done);
-                        e.speed_bps = 0;
                         e.error.clear();
+                    } else if actual_done > 0 {
+                        e.status = "ready".into();
+                        e.error = format!("已缓存 {}/{} 分片（{} 片失败）", actual_done, total, failed);
                     } else {
                         e.status = "error".into();
                         e.error = "所有视频分片下载失败".into();
@@ -486,6 +510,151 @@ fn parse_master_best(text: &str, base: &Url) -> Option<Url> {
         }
     }
     best_url
+}
+
+fn parse_ext_x_key(line: &str, base: &Url) -> Option<(Option<String>, Option<String>)> {
+    let rest = line.strip_prefix("#EXT-X-KEY:")?;
+    let method = rest
+        .split(',')
+        .find_map(|p| p.trim().strip_prefix("METHOD="))
+        .unwrap_or("")
+        .trim()
+        .to_uppercase();
+    if method == "NONE" {
+        return Some((None, None));
+    }
+    if method != "AES-128" {
+        return None;
+    }
+    let uri_raw = rest.split("URI=\"").nth(1)?.split('"').next()?.trim();
+    let key_url = base.join(uri_raw).ok()?.to_string();
+    let iv_hex = rest
+        .split(',')
+        .find_map(|p| p.trim().strip_prefix("IV="))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    Some((Some(key_url), iv_hex))
+}
+
+fn parse_iv_bytes(iv_hex: Option<&str>, seq: u64) -> [u8; 16] {
+    if let Some(raw) = iv_hex {
+        let hex = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+        let padded = if hex.len() < 32 {
+            format!("{:0>32}", hex)
+        } else {
+            hex[hex.len() - 32..].to_string()
+        };
+        let mut out = [0u8; 16];
+        let mut ok = true;
+        for i in 0..16 {
+            if let Ok(b) = u8::from_str_radix(&padded[i * 2..i * 2 + 2], 16) {
+                out[i] = b;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return out;
+        }
+    }
+    (seq as u128).to_be_bytes()
+}
+
+fn decrypt_aes128_cbc(ciphertext: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
+    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+        return Err("AES-128 分片长度不是 16 字节倍数".into());
+    }
+    let mut buf = ciphertext.to_vec();
+    let pt = Aes128CbcDec::new(key.into(), iv.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| "AES-128-CBC 解密或 PKCS7 填充校验失败".to_string())?;
+    Ok(pt.to_vec())
+}
+
+async fn fetch_hls_key(sess: &Arc<HlsSession>, key_uri: &str) -> Result<[u8; 16], String> {
+    if let Some(cached) = sess.key_cache.lock().get(key_uri).copied() {
+        return Ok(cached);
+    }
+    let u = Url::parse(key_uri).map_err(|e| format!("密钥地址无效: {}", e))?;
+    let (bytes, _) = fetch_bytes(&u, &sess.manifest.referer).await?;
+    if bytes.len() != 16 {
+        return Err(format!("AES-128 密钥长度异常: {} 字节", bytes.len()));
+    }
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&bytes);
+    sess.key_cache.lock().insert(key_uri.to_string(), key);
+    Ok(key)
+}
+
+fn parse_segments_with_keys(text: &str, base: &Url) -> Vec<HlsSeg> {
+    let mut segs = Vec::new();
+    let mut pending_dur = 10.0_f64;
+    let mut seq: u64 = 0;
+    let mut cur_key: Option<String> = None;
+    let mut cur_iv: Option<String> = None;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                seq = n;
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-KEY:") {
+            if let Some((k, iv)) = parse_ext_x_key(line, base) {
+                cur_key = k;
+                cur_iv = iv;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let num_str = rest.split(',').next().unwrap_or("").trim();
+            if let Ok(d) = num_str.parse::<f64>() {
+                if d > 0.0 && d.is_finite() {
+                    pending_dur = d;
+                }
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            if let Some(rest) = line.split("URI=\"").nth(1) {
+                if let Some(uri) = rest.split('"').next() {
+                    if let Ok(u) = base.join(uri) {
+                        segs.push(HlsSeg {
+                            url: u.to_string(),
+                            dur: 0.0,
+                            key_uri: None,
+                            iv_hex: None,
+                            seq,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Ok(u) = base.join(line) {
+            segs.push(HlsSeg {
+                url: u.to_string(),
+                dur: pending_dur,
+                key_uri: cur_key.clone(),
+                iv_hex: cur_iv.clone(),
+                seq,
+            });
+            seq = seq.saturating_add(1);
+            pending_dur = 10.0;
+        }
+    }
+    segs
 }
 
 fn parse_segments(text: &str, base: &Url) -> Vec<(Url, f64)> {
@@ -693,40 +862,57 @@ fn write_meta(key: &str, title: &str, url: &str, ext: &str) {
     let _ = std::fs::write(meta_path_for(key), payload.to_string());
 }
 
-fn evict_if_over_quota() {
-    let dir = cache_dir();
-    let mut used = dir_bytes(&dir);
-    if used <= MEDIA_CACHE_MAX {
+fn evict_in_dir(dir: &std::path::Path, max_bytes: u64) {
+    let mut used = dir_bytes(dir);
+    if used <= max_bytes {
         return;
     }
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+    let target = max_bytes.saturating_mul(8) / 10;
+    // 同时覆盖单文件缓存与 HLS 分片子目录，按最久未修改优先淘汰
+    let mut entries: Vec<(std::time::SystemTime, u64, PathBuf, bool)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                continue;
-            }
-            if let Ok(m) = entry.metadata() {
-                if m.is_file() {
+            let Ok(m) = entry.metadata() else { continue };
+            if m.is_file() {
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    continue;
+                }
+                let mt = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                entries.push((mt, m.len(), p, false));
+            } else if m.is_dir() {
+                let sz = dir_bytes(&p);
+                if sz > 0 {
                     let mt = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    files.push((mt, m.len(), p));
+                    entries.push((mt, sz, p, true));
                 }
             }
         }
     }
-    files.sort_by_key(|f| f.0);
-    for (_, len, p) in files {
-        if used <= MEDIA_CACHE_MAX * 8 / 10 {
+    entries.sort_by_key(|f| f.0);
+    for (_, len, p, is_dir) in entries {
+        if used <= target {
             break;
         }
-        if std::fs::remove_file(&p).is_ok() {
+        if is_dir {
+            if let Some(id) = p.file_name().and_then(|s| s.to_str()) {
+                if remove_in(dir, id).is_ok() {
+                    used = used.saturating_sub(len);
+                    HLS_SESSIONS.lock().remove(id);
+                }
+            }
+        } else if std::fs::remove_file(&p).is_ok() {
             used = used.saturating_sub(len);
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                let _ = std::fs::remove_file(meta_path_for(stem));
+                let _ = std::fs::remove_file(dir.join(format!("{}.meta.json", stem)));
                 let _ = std::fs::remove_file(dir.join(format!("{}.segs.json", stem)));
             }
         }
     }
+}
+
+fn evict_if_over_quota() {
+    evict_in_dir(&cache_dir(), MEDIA_CACHE_MAX);
 }
 
 pub async fn start(args: &Value) -> Value {
@@ -852,18 +1038,14 @@ pub async fn start(args: &Value) -> Value {
                             media_url = next_url;
                         }
                     }
-                    let parsed_segs = parse_segments(&text, &media_url);
-                    if parsed_segs.is_empty() {
+                    let segs = parse_segments_with_keys(&text, &media_url);
+                    if segs.is_empty() {
                         return Err("未在播放列表中找到视频分片".to_string());
                     }
                     let mut max_dur = 1.0_f64;
-                    let segs: Vec<HlsSeg> = parsed_segs
-                        .into_iter()
-                        .map(|(u, d)| {
-                            if d > max_dur { max_dur = d; }
-                            HlsSeg { url: u.to_string(), dur: d }
-                        })
-                        .collect();
+                    for s in &segs {
+                        if s.dur > max_dur { max_dur = s.dur; }
+                    }
                     let manifest = HlsManifest {
                         referer: referer.clone(),
                         target_duration: max_dur.ceil().max(1.0) as u64,
@@ -882,6 +1064,7 @@ pub async fn start(args: &Value) -> Value {
                         focus_idx: AtomicUsize::new(0),
                         cached_mask: Mutex::new(vec![false; total]),
                         inflight: Mutex::new(HashMap::new()),
+                        key_cache: Mutex::new(HashMap::new()),
                     });
                     HLS_SESSIONS.lock().insert(key.clone(), sess.clone());
                     Ok((sess, 0u64, 0u64))
@@ -1717,5 +1900,53 @@ mod tests {
             assert_eq!(remove(&json!({ "id": bad }))["ok"], json!(false));
             assert_eq!(play_url(&json!({ "id": bad }))["ok"], json!(false));
         }
+    }
+
+    #[test]
+    fn parse_segments_with_aes128_keys_and_media_sequence() {
+        let m3u8 = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-KEY:METHOD=AES-128,URI=\"enc.key\",IV=0x0000000000000000000000000000000a\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:5.0,\nseg1.ts\n";
+        let base = Url::parse("https://cdn.example.com/hls/index.m3u8").unwrap();
+        let segs = parse_segments_with_keys(m3u8, &base);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].seq, 10);
+        assert_eq!(segs[0].key_uri.as_deref(), Some("https://cdn.example.com/hls/enc.key"));
+        assert_eq!(parse_iv_bytes(segs[0].iv_hex.as_deref(), segs[0].seq), 10u128.to_be_bytes());
+        assert_eq!(segs[1].seq, 11);
+        assert!(segs[1].key_uri.is_none());
+    }
+
+    #[test]
+    fn aes128_cbc_decrypt_roundtrip() {
+        use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+        type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+        let key = *b"0123456789abcdef";
+        let iv = *b"fedcba9876543210";
+        let plain = b"\x47\x40\x11\x10hello encrypted ts payload!";
+        let mut buf = [0u8; 64];
+        buf[..plain.len()].copy_from_slice(plain);
+        let ct = Aes128CbcEnc::new(&key.into(), &iv.into())
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len())
+            .unwrap()
+            .to_vec();
+        let dec = decrypt_aes128_cbc(&ct, &key, &iv).expect("decrypt ok");
+        assert_eq!(dec, plain);
+    }
+
+    #[test]
+    fn evict_in_dir_covers_hls_subdirectories() {
+        let root = std::env::temp_dir().join(format!("siyecao-evict-hls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let d1 = root.join("hls_old");
+        let d2 = root.join("hls_new");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::write(d1.join("seg_000000.ts"), vec![1u8; 4096]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::write(d2.join("seg_000000.ts"), vec![2u8; 4096]).unwrap();
+
+        evict_in_dir(&root, 6000);
+        assert!(!d1.exists(), "超配额时应淘汰较旧的 HLS 子目录");
+        assert!(d2.exists(), "未超目标阈值后应保留较新的 HLS 子目录");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

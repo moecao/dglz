@@ -674,6 +674,73 @@ fn parse_range_hdr(val: &str, total: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
+async fn serve_local_video_file(
+    method: Method,
+    path: std::path::PathBuf,
+    file_name: &str,
+    headers: &HeaderMap,
+) -> Response {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return cors_for(Some(headers), Response::builder().status(StatusCode::NOT_FOUND))
+            .body(Body::empty())
+            .unwrap_or_default();
+    };
+    let total = meta.len();
+    let ct = p2p_content_type(file_name);
+    let raw_range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let (status, start, end) = match raw_range {
+        Some(r) => match parse_range_hdr(r, total) {
+            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+            None => {
+                return cors_for(Some(headers), Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE))
+                    .header(header::CONTENT_RANGE, format!("bytes */{}", total))
+                    .body(Body::empty())
+                    .unwrap_or_default();
+            }
+        },
+        None => (StatusCode::OK, 0, total.saturating_sub(1)),
+    };
+    let len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
+    let mut b = cors_for(Some(headers), Response::builder().status(status))
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::CACHE_CONTROL, "no-store");
+    if status == StatusCode::PARTIAL_CONTENT {
+        b = b.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, total));
+    }
+    if method == Method::HEAD || len == 0 {
+        return b.body(Body::empty()).unwrap_or_default();
+    }
+    let Ok(mut f) = tokio::fs::File::open(&path).await else {
+        return cors_for(Some(headers), Response::builder().status(StatusCode::NOT_FOUND))
+            .body(Body::empty())
+            .unwrap_or_default();
+    };
+    if start > 0 && f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return cors_for(Some(headers), Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR))
+            .body(Body::empty())
+            .unwrap_or_default();
+    }
+    let stream = futures_util::stream::unfold((f, len), |(mut file, rem)| async move {
+        if rem == 0 {
+            return None;
+        }
+        let want = rem.min(256 * 1024) as usize;
+        let mut buf = vec![0u8; want];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(buf)), (file, rem - n as u64)))
+            }
+            Err(e) => Some((Err(e), (file, 0))),
+        }
+    });
+    b.body(Body::from_stream(stream)).unwrap_or_default()
+}
+
 async fn handle_p2p(
     method: Method,
     Path((token, id)): Path<(String, String)>,
@@ -683,6 +750,9 @@ async fn handle_p2p(
         return resp;
     }
     let Some(entry) = crate::magnet::get_stream(&id) else {
+        if let Some((path, file_name)) = crate::magnet::get_offline_file(&id) {
+            return serve_local_video_file(method, path, &file_name, &headers).await;
+        }
         return cors_for(Some(&headers), Response::builder().status(StatusCode::NOT_FOUND)).body(Body::empty()).unwrap_or_default();
     };
     let total = entry.file_len;
